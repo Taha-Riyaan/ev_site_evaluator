@@ -1,3 +1,5 @@
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-08). Do not edit this copy; ask the user to update the original, then refresh this file.
+
 # Agent 3 (Grid Agent): Design Record
 
 2026-11-02 · Taha Riyaan (with John Lopes) · prototype spec v0.1.0

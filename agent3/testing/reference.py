@@ -4,7 +4,7 @@ Calls the PowerMCP OpenDSS tool functions directly (in-process, no MCP, no LLM),
 using exactly Agent 3's settings. Rerun it whenever the settings or the feeder
 change. It must run with the Python that has PowerMCP's dependencies (mcp>=2), e.g.
 
-    <powermcp-python> testing/reference.py --powermcp <path-to-PowerMCP> --feeder <IEEE123Master.dss>
+    <powermcp-python> -m agent3.testing.reference --powermcp <path-to-PowerMCP> --feeder <IEEE123Master.dss>
 """
 
 from __future__ import annotations
@@ -17,10 +17,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parent)]
+sys.path[:0] = [str(HERE.parent.parent)]  # repo root. Runs with the PowerMCP Python: no config / agent3.settings here
 
-from models import PROCEDURE_VERSION, ChargerSpec, GridRequest  # noqa: E402
-from testing import compare as C  # noqa: E402
+from agent3.models import PROCEDURE_VERSION, ChargerSpec, GridRequest  # noqa: E402
+from agent3.testing import compare as C  # noqa: E402
 
 CASES = {"ok_600": ("60", 600.0), "ok_3000": ("60", 3000.0)}
 

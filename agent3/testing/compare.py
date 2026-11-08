@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 
-from models import (
+from agent3.models import (
     THERMAL_WORSE_THRESHOLD_PCT, VOLTAGE_WORSE_THRESHOLD_PU, WORST_N_PER_LABEL,
     Comparison, Limits, Snapshot, TapChange, ViolationRow, VoltageChange,
 )

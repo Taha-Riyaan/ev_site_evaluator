@@ -1,7 +1,9 @@
-"""Agent 3 configuration.
+"""Shared settings for the whole EV site evaluator (all agents).
 
-All machine-specific values come from environment variables or a `.env` file, so
-nothing is hard-coded to one machine. See `.env.example`.
+Shared values use the FLOW_ prefix; each agent adds its own settings in
+`agentN/settings.py` with its own prefix (e.g. AGENT3_). All machine-specific
+values come from environment variables or the repo-root `.env` file, so nothing
+is hard-coded to one machine. See `.env.example`.
 
 API key: the Anthropic key is read by LangChain from ANTHROPIC_API_KEY. Put it in
 this project's `.env`, NOT as a system-wide variable, otherwise Claude Code would
@@ -13,17 +15,17 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-HERE = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent
+FILTER_SCRIPT = ROOT / "mcp_stdio_filter.py"
 
 
-class Settings(BaseSettings):
+class FlowSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="AGENT3_", env_file=HERE / ".env", env_file_encoding="utf-8", extra="ignore"
+        env_prefix="FLOW_", env_file=ROOT / ".env", env_file_encoding="utf-8", extra="ignore"
     )
 
     # --- LLM (provider-neutral: any LangChain "provider:model" string) ---
@@ -44,21 +46,21 @@ class Settings(BaseSettings):
         description="JSON list of folders the server may read. Passed as POWERIO_MCP_ALLOWED_ROOTS.",
     )
 
-    # --- Agent rules ---
-    max_tool_calls: int = 40
-    max_attempts: int = 3  # shared counter: failed submissions count here too
-    skill_path: Path = HERE / "SKILL.md"
-
     # --- Study limits used to build requests (ANSI C84.1 Range A; normal rating) ---
     v_min_pu: float = 0.95
     v_max_pu: float = 1.05
     thermal_limit_pct: float = 100.0
 
-    # --- Logs: one folder per run with the transcript and tool-call log ---
-    runs_dir: Path = HERE / "runs"
+    # --- Logs: one folder per run, runs/<run_id>/<agent>/... ---
+    runs_dir: Path = ROOT / "runs"
 
-    # --- Testing: the IEEE 123-bus master file used by testing/checklist.py ---
-    test_feeder: Optional[Path] = None
+    @field_validator("runs_dir")
+    @classmethod
+    def _runs_dir_relative_to_root(cls, v: Path) -> Path:
+        """A relative FLOW_RUNS_DIR means relative to the project root, not the folder the command runs in."""
+        if not Path(v).is_absolute():
+            return ROOT / v  # module global, read at call time (tests can monkeypatch config.ROOT)
+        return v
 
     def server_env(self) -> dict[str, str]:
         """Environment for the MCP server process (inherits the current env, adds allowed roots)."""
@@ -68,10 +70,9 @@ class Settings(BaseSettings):
         return env
 
 
-def load_settings(**overrides) -> Settings:
+def load_env() -> None:
     # Put provider keys from .env (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) into this
     # process only, where LangChain looks for them. Existing variables win. Nothing
     # is set system-wide, so Claude Code in other terminals keeps using your Pro plan.
     from dotenv import load_dotenv
-    load_dotenv(HERE / ".env", override=False)
-    return Settings(**overrides)
+    load_dotenv(ROOT / ".env", override=False)  # ROOT read at call time so tests can monkeypatch it

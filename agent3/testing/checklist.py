@@ -3,9 +3,9 @@
 Runs the test cases through the real runner and checks each result against the
 answer key (testing/answer_key.json, made by testing/reference.py).
 
-    python testing/checklist.py --mode live      # real LLM from config (costs ~$3-4 for all cases)
-    python testing/checklist.py --mode standin   # scripted stand-in, no API key (tests the plumbing only)
-    python testing/checklist.py --mode live --cases ok_600 bad_bus
+    python -m agent3.testing.checklist --mode live      # real LLM from config (costs ~$3-4 for all cases)
+    python -m agent3.testing.checklist --mode standin   # scripted stand-in, no API key (tests the plumbing only)
+    python -m agent3.testing.checklist --mode live --cases ok_600 bad_bus
 
 Writes a Markdown and JSON report to the runs folder.
 """
@@ -15,16 +15,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parent)]
+from agent3.settings import load_settings
+from agent3.models import ChargerSpec, GridRequest
+from agent3.runner import AgentRun, run_grid_agent
 
-from config import load_settings  # noqa: E402
-from models import ChargerSpec, GridRequest  # noqa: E402
-from runner import AgentRun, run_grid_agent  # noqa: E402
+HERE = Path(__file__).resolve().parent
 
 KEY = json.loads((HERE / "answer_key.json").read_text())
 TOL = KEY["tolerances"]
@@ -168,7 +166,7 @@ async def run_cases(cases: list[str], mode: str, settings) -> dict:
     for case in cases:
         llm = None
         if mode == "standin":
-            from testing.standin import ProcedureStandIn
+            from agent3.testing.standin import ProcedureStandIn
             llm = ProcedureStandIn()
         print(f"running {case} ...", flush=True)
         runs[case] = await run_grid_agent(make_request(case, settings), settings, llm=llm)

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(python -m pytest *)",
+      "PowerShell(python -m pytest *)",
+      "Bash(python -m agent3.testing.checklist --mode standin *)",
+      "PowerShell(python -m agent3.testing.checklist --mode standin *)",
+      "Bash(python -m agent3.run_case * --standin)",
+      "PowerShell(python -m agent3.run_case * --standin)"
+    ],
+    "ask": [
+      "Bash(* --mode live*)",
+      "PowerShell(* --mode live*)",
+      "Edit(**/models.py)",
+      "Edit(**/SKILL.md)",
+      "Edit(**/answer_key.json)",
+      "Edit(/docs/**)"
+    ],
+    "deny": [
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(!**/.env.example)",
+      "Edit(**/.env)",
+      "Edit(**/.env.*)"
+    ]
+  }
+}

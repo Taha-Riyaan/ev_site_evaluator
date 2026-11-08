@@ -21,10 +21,9 @@ env/
 # --- Run outputs (transcripts, results, checklist reports) ---
 runs/
 
-# --- Claude Code (dev tool only; the EV siting system doesn't use these) ---
-# All Claude Code config is kept out of git for now.
-**/.claude/
-**/CLAUDE.md
+# --- Claude Code: personal files only (shared .claude/ files are committed) ---
+**/.claude/settings.local.json
+**/.claude/agent-memory-local/
 **/CLAUDE.local.md
 
 # --- Editors / OS ---

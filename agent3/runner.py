@@ -33,8 +33,9 @@ from typing import Any, Optional
 
 from pydantic import ValidationError
 
-from config import Settings, load_settings
-from models import PROCEDURE_VERSION, AgentSubmission, GridRequest, GridResult, RunFacts
+from config import FILTER_SCRIPT
+from agent3.settings import Agent3Settings, load_settings
+from agent3.models import PROCEDURE_VERSION, AgentSubmission, GridRequest, GridResult, RunFacts
 
 SUBMIT_TOOL = "submit_result"
 
@@ -156,7 +157,7 @@ def _under_roots(path: Path, roots: list[str]) -> bool:
     return False
 
 
-def preflight_model(request: GridRequest, settings: Settings) -> Optional[str]:
+def preflight_model(request: GridRequest, settings: Agent3Settings) -> Optional[str]:
     """Return a reason string if the model can't be run, else None. No LLM involved."""
     master = Path(request.model_file)
     if not master.is_file():
@@ -169,15 +170,15 @@ def preflight_model(request: GridRequest, settings: Settings) -> Optional[str]:
     return None
 
 
-def server_command_problem(settings: Settings) -> Optional[str]:
+def server_command_problem(settings: Agent3Settings) -> Optional[str]:
     """Check the PowerMCP server command and script exist before launching anything."""
     import shutil
     cmd = settings.mcp_command
     if not (shutil.which(cmd) or Path(cmd).is_file()):
-        return f"MCP server command not found: {cmd!r}. Check AGENT3_MCP_COMMAND in .env."
+        return f"MCP server command not found: {cmd!r}. Check FLOW_MCP_COMMAND in .env."
     for a in settings.mcp_args:
         if a.lower().endswith(".py") and not Path(a).is_file():
-            return f"MCP server script not found: {a!r}. Check AGENT3_MCP_ARGS in .env."
+            return f"MCP server script not found: {a!r}. Check FLOW_MCP_ARGS in .env."
     return None
 
 
@@ -202,7 +203,7 @@ def _first_message(request: GridRequest) -> str:
 # --------------------------------------------------------------------------
 
 
-async def run_loop(request: GridRequest, llm, tools: list, settings: Settings, log) -> AgentRun:
+async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Settings, log) -> AgentRun:
     """Plain loop: model -> tools -> model, with the submit/attempt/reminder/cap rules.
 
     `llm` is any LangChain chat model (or a test stand-in) with .bind_tools().ainvoke().
@@ -299,14 +300,19 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Settings, l
 # --------------------------------------------------------------------------
 
 
-async def run_grid_agent(request: GridRequest, settings: Optional[Settings] = None, llm=None) -> AgentRun:
-    """Run Agent 3 for one request. Starts its own PowerMCP OpenDSS server and session."""
+async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings] = None, llm=None,
+                         run_id: Optional[str] = None) -> AgentRun:
+    """Run Agent 3 for one request. Starts its own PowerMCP OpenDSS server and session.
+
+    `run_id` is the system run's ID (the orchestrator passes it); one is generated if not given.
+    Logs go to runs/<run_id>/agent3/.
+    """
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools
 
     settings = settings or load_settings()
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:6]
-    run_dir = Path(settings.runs_dir) / run_id
+    run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:6]
+    run_dir = Path(settings.runs_dir) / run_id / "agent3"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_file = (run_dir / "transcript.jsonl").open("a", encoding="utf-8")
 
@@ -327,7 +333,7 @@ async def run_grid_agent(request: GridRequest, settings: Optional[Settings] = No
             return AgentRun(_failure(request, "unexpected_error", "agent_loop", bad, settings), run_dir=run_dir)
         command, args = settings.mcp_command, list(settings.mcp_args)
         if settings.filter_server_stdout:  # OpenDSS prints plain text on the MCP channel
-            command, args = sys.executable, [str(Path(__file__).with_name("mcp_stdio_filter.py")), command, *args]
+            command, args = sys.executable, [str(FILTER_SCRIPT), command, *args]
         client = MultiServerMCPClient({
             "opendss": {"transport": "stdio", "command": command, "args": args, "env": settings.server_env()}
         })
@@ -348,5 +354,5 @@ async def run_grid_agent(request: GridRequest, settings: Optional[Settings] = No
         log_file.close()
 
 
-def run_sync(request: GridRequest, settings: Optional[Settings] = None, llm=None) -> AgentRun:
+def run_sync(request: GridRequest, settings: Optional[Agent3Settings] = None, llm=None) -> AgentRun:
     return asyncio.run(run_grid_agent(request, settings, llm))

@@ -16,8 +16,8 @@ from typing import Generator
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from models import PROCEDURE_VERSION, Limits
-from testing import compare as C
+from agent3.models import PROCEDURE_VERSION, Limits
+from agent3.testing import compare as C
 
 _ids = itertools.count(1)
 
@@ -55,7 +55,7 @@ class _GeneratorStandIn:
 
     async def ainvoke(self, messages):
         if self.gen is None:
-            from models import GridRequest
+            from agent3.models import GridRequest
             req_json = messages[1].content.split("GridRequest:\n", 1)[1]
             self.gen = self.script(GridRequest.model_validate_json(req_json))
             call = next(self.gen)

@@ -1,7 +1,7 @@
 """Offline tests for the runner rules, the preflight, the checklist itself and the
 Anthropic request format. No API key or LLM call needed.
 
-    python -m pytest testing/test_runner.py -q
+    python -m pytest agent3/testing/test_runner.py -q
 """
 
 from __future__ import annotations
@@ -9,19 +9,17 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import sys
 from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parent)]
+from agent3.settings import load_settings
+from agent3.models import ChargerSpec, GridRequest
+from agent3.runner import AgentRun, ToolCallRecord, preflight_model, run_grid_agent, run_loop, submit_tool_spec
+from agent3.testing import checklist as CL
+from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn
 
-from config import load_settings  # noqa: E402
-from models import ChargerSpec, GridRequest  # noqa: E402
-from runner import AgentRun, ToolCallRecord, preflight_model, run_grid_agent, run_loop, submit_tool_spec  # noqa: E402
-from testing import checklist as CL  # noqa: E402
-from testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn  # noqa: E402
+HERE = Path(__file__).resolve().parent
 
 S = load_settings()
 FEEDER = str(S.test_feeder) if S.test_feeder else None
@@ -223,21 +221,42 @@ def test_env_file_api_key_reaches_this_process_only(tmp_path, monkeypatch):
     """The key in .env must be visible to LangChain (os.environ of this process)."""
     import os
     import config
+    import agent3.settings
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     env = tmp_path / ".env"
     env.write_text("ANTHROPIC_API_KEY=sk-ant-from-dotenv\n")
-    monkeypatch.setattr(config, "HERE", tmp_path)
-    config.load_settings()
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    agent3.settings.load_settings()
     assert os.environ.get("ANTHROPIC_API_KEY") == "sk-ant-from-dotenv"
+
+
+def test_relative_skill_path_resolves_against_root(tmp_path, monkeypatch):
+    """A relative AGENT3_SKILL_PATH means the project's file, wherever the command runs from."""
+    import config
+    monkeypatch.chdir(tmp_path)
+    s = load_settings(skill_path="agent3/SKILL.md")
+    assert s.skill_path == config.ROOT / "agent3" / "SKILL.md"
+    assert s.skill_path.is_file()
+    absolute = tmp_path / "elsewhere" / "SKILL.md"
+    assert load_settings(skill_path=str(absolute)).skill_path == absolute
+
+
+def test_relative_runs_dir_resolves_against_root(tmp_path, monkeypatch):
+    """A relative FLOW_RUNS_DIR means a folder in the project root, wherever the command runs from."""
+    import config
+    monkeypatch.chdir(tmp_path)
+    assert load_settings(runs_dir="runs_elsewhere").runs_dir == config.ROOT / "runs_elsewhere"
+    absolute = tmp_path / "my_runs"
+    assert load_settings(runs_dir=str(absolute)).runs_dir == absolute
 
 
 def test_bad_server_command_is_reported_clearly():
     s = load_settings(mcp_command="C:/nope/python.exe")
     run = asyncio.run(run_grid_agent(req(), s, llm=NeverSubmits()))
-    assert run.result.status == "unexpected_error" and "AGENT3_MCP_COMMAND" in run.result.reason
+    assert run.result.status == "unexpected_error" and "FLOW_MCP_COMMAND" in run.result.reason
     s = load_settings(mcp_args=["C:/nope/opendss_mcp.py"])
     run = asyncio.run(run_grid_agent(req(), s, llm=NeverSubmits()))
-    assert "AGENT3_MCP_ARGS" in run.result.reason
+    assert "FLOW_MCP_ARGS" in run.result.reason
 
 
 def test_reset_check_skipped_when_only_one_ok_case_ran(good_run):
