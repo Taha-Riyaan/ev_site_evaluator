@@ -446,6 +446,11 @@ class GridResult(AgentSubmission):
     tool_calls_used: int = Field(ge=0, description="Counted by the runner.")
     submission_attempts: int = Field(ge=0, description="Counted by the runner.")
     llm_model: str = Field(description="From configuration, e.g. 'anthropic:claude-sonnet-5-5'.")
+    llm_call_failed: bool = Field(
+        default=False,
+        description="Set by the runner, never by the LLM: the LLM call itself failed (API, credits, network, "
+        "rate limit). Only with status 'unexpected_error'. The orchestrator retries only these.",
+    )
 
     @model_validator(mode="after")
     def _comparison_only_when_ok(self) -> "GridResult":
@@ -453,4 +458,6 @@ class GridResult(AgentSubmission):
             raise ValueError("status 'ok' requires the comparison (computed by the runner)")
         if self.status != "ok" and self.comparison is not None:
             raise ValueError(f"status '{self.status}' must not carry a comparison")
+        if self.llm_call_failed and self.status != "unexpected_error":
+            raise ValueError(f"llm_call_failed is only set with status 'unexpected_error', not '{self.status}'")
         return self

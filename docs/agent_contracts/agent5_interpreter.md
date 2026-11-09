@@ -2,7 +2,7 @@
 
 # Agent 5 (Interpreter): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (draft, not built yet)
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built in phase 2; live-tested 2026-11-09; changes after the first live run in section 15)
 
 This contract defines what Agent 5 receives, how its verdict is constrained and what it returns, so it can be built without knowing how the other agents work inside.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -43,7 +43,7 @@ It must not invent numbers or claim causes the data doesn't support.
    - **The output's verdict and confidence fields are limited to the allowed values.**
    - **Code still checks** after every attempt (section 8).
 2. **Owner, for now: Agent 5's own code check.** Errors go back to the LLM inside Agent 5's attempts, the same pattern as Agent 3's validators.
-3. **One rules module in code.**
+3. **One rules module in code** (`rubric.py`, at the repo root).
    - **It holds the logic only.** The rules are about *kinds of outcome*, so they apply to any feeder.
    - **The values come in from outside:**
      - limits from the request
@@ -87,7 +87,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | V-C2 | Agent 4 set **`needs_review`** (the LLM rated the numbers implausible) | good | **Assumption:** a "good" verdict on numbers flagged as doubtful contradicts that flag |
 | V-C3 | Agent 3's caveat **`controls_not_settled`** | good | **Assumption:** the results may not be final. No source found |
 
-**With placeholder ratings,** V-A3 and V-A4 don't fire. The LLM still sees the thermal results, together with the caveat, and confidence can't be high (4.3). **Expected for the 123-bus 600 kW case:** good, with limited confidence (confirmed as acceptable, 2026-11-09).
+**With placeholder ratings,** V-A3 and V-A4 don't fire. The LLM still sees the thermal results, together with the caveat, and confidence can't be high (4.3). **The thermal results must not drive the verdict** *(prompt rule, 2026-11-09, after the first live run gave marginal on them)*: their doubt is already counted in the limited confidence and R-LIM, so counting it again in the verdict would count it twice. The verdict rests on what can be trusted (voltage, taps and capacitors, convergence); the limiting factor, if any, comes from the voltage results; the heaviest thermal loading is mentioned only as context. **Expected for the 123-bus 600 kW case:** good, with limited confidence (confirmed as acceptable, 2026-11-09).
 
 ### 4.3 Confidence rules (levels: high, limited, low; each rule rules out levels)
 
@@ -146,21 +146,22 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `run_id` | text | yes | The run this belongs to | `20261108T171900Z_4fbe57` |
 | `grid_result` | Agent 3's `GridResult` | yes | Read from Agent 3's slot. Its `status` must be `ok` | — |
 | `check_result` | Agent 4's `CheckResult` | yes | Read from Agent 4's slot. Its `outcome` must be `proceed` or `proceed_with_warnings` | — |
-| `station_profile` | `StationProfile` | yes | **Provisional:** it's defined by the Orchestrator's contract, which isn't written yet | — |
+| `station_profile` | `StationProfile` | yes | Defined in the Orchestrator contract §4.1 (code: `station.py`) | — |
 | `guidance` | text | no | The Orchestrator's corrective note for a rerun. It may only point to data already in the input, not add new facts or numbers | `Your verdict 'good' isn't allowed: V-A1 fired...` |
 | `llm_model` | text | no | A model override for this call. Without it, `AGENT5_LLM_MODEL` is used, then `FLOW_LLM_MODEL` | `anthropic:claude-sonnet-5-5` |
 
 **How the data gets here:** the node wrapper reads `grid_result`, `check_result` and `station_profile` from their slots in the shared run state. Agent 5 never touches the run state.
 
-**`StationProfile` (provisional)**
+**`StationProfile`** (summary; the Orchestrator contract §4.1 is the definition)
 
 | Field | Type | Required | Meaning | Example |
 |---|---|---|---|---|
-| `station_type` | text | yes | The kind of station. **The allowed values aren't defined yet** (Orchestrator contract) | `dc_fast` |
+| `station_type` | one of `dc_fast` / `level2_commercial` / `level2_home` | yes | The kind of station | `dc_fast` |
 | `ports` | whole number ≥ 1 | yes | The number of ports | `4` |
 | `kw_per_port` | number > 0 | yes | The power per port, in kW | `150` |
 | `simultaneity` | number, 0 to 1 | yes | The share of ports drawing full power at once. Default 1.0 | `1.0` |
-| `total_kw` | number > 0 | yes | `ports × kw_per_port × simultaneity` | `600` |
+| `total_kw` | number > 0 | yes | `ports × kw_per_port × simultaneity`, computed by code | `600` |
+| `phases` | 3 or 1 | yes | Set from `station_type`, computed by code | `3` |
 
 **Settings (configuration, prefix `AGENT5_`):**
 - **`AGENT5_LLM_MODEL`:** optional. It overrides `FLOW_LLM_MODEL` for this agent. No effort setting for now.
@@ -182,7 +183,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `rule_id` | text | yes | The ID from 4.2 or 4.3 | `V-A1` |
 | `rules_out` | list of verdicts or confidence levels | yes | What it removes | `["good"]` |
 | `reason` | text | yes | One line, with the numbers, taken from the input | `new overvoltage at 150r (1.0562 pu > 1.05)` |
-| `values` | name → number | yes | The values the rule used, exactly as received | `{"value_pu": 1.0562, "v_max_pu": 1.05}` |
+| `values` | name → number | yes | The values the rule used, exactly as received. Names as built, e.g. `new_overvoltage_count`, `worst_overvoltage_value`, `v_max_pu` | `{"worst_overvoltage_value": 1.0562380800731714, "v_max_pu": 1.05}` |
 
 **`RequiredStatement`**
 
@@ -209,7 +210,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 |---|---|---|---|---|
 | `kind` | one of `reason` / `risk` / `caveat` / `context` | yes | What role it played | `caveat` |
 | `text` | text | yes | One short sentence | `Thermal overloads appear only because every line uses a 400 A placeholder rating` |
-| `values` | name → number | no | The numbers it relies on, **exactly as they appear in the input** | `{"line.l116 loading_pct": 105.09355502817857}` |
+| `values` | list of `NamedValue` (`{name, value}`) | no | The numbers it relies on, **exactly as they appear in the input**. A list, not a map, since strict structured output (`json_schema`) can't carry a map *(changed 2026-11-09)* | `[{"name": "line.l116 loading_pct", "value": 105.09355502817857}]` |
 | `in_summary` | true / false | yes | Whether the summary mentions it, or it was factored in without being mentioned | `true` |
 | `factor_id` | text | no | The rubric item it relates to, if any (4.2–4.4) | `F-A7` |
 
@@ -217,19 +218,22 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 
 | Field | Type | Required | Meaning | Example (3 MW case) |
 |---|---|---|---|---|
-| `element` | text | yes | A node or element **that appears in the input data** | `150r` |
+| `element` | text | yes | A node or element **that appears in the input data**, in the data's own form (nodes as `<bus>.<node>`) | `150r.2` |
 | `kind` | one of `overvoltage` / `undervoltage` / `thermal` / `other` | yes | The kind of problem | `overvoltage` |
-| `value` | number | yes | Its value, exactly as in the input | `1.0562` |
+| `value` | number | yes | Its value, exactly as in the input | `1.0562380800731714` |
 | `description` | text | yes | One line | `Highest new overvoltage, after reg1a tapped up` |
 
 ## 8. Code checks on each submission (errors go back to the LLM; all problems reported in one message)
 
 1. **`verdict` is in `allowed_verdicts`,** and **`confidence` is in `allowed_confidence`.**
 2. **`limiting_factor` is present** when the verdict is marginal or bad.
-3. **`limiting_factor.element` exists in the input data,** e.g. in the violation lists, the charger bus, or the largest-drop node.
+3. **`limiting_factor.element` exists in the input data.** Accepted *(decided in phase 0)*: a node or element in either snapshot's violation lists; a charger-bus node in `<bus>.<node>` form (e.g. `60.1`); the largest-drop node; a regulator or capacitor name (since a regulator at its limit can be the limiting factor, F-A9).
 4. **Every number in `values` and `limiting_factor.value` appears in the input.** This is how "no invented numbers" is checked. It's possible here because all of Agent 5's input is in hand. *(Confirmed 2026-11-09.)*
 5. **Every `statement_id` in `RuleEvaluation.required_statements` appears in `required_statements`,** with non-empty text.
 6. **At least one `Point` is present,** and `summary` isn't empty.
+7. **A `factor_id` that names a V- or C- rule must name a rule that fired** *(added 2026-11-09)*. Factor IDs (F-…) and an empty one are always accepted. The Orchestrator has a matching guidance template that lists the rules that did fire.
+
+**Not checked by code (prompt rule only):** numbers in sentences (summary, point text, descriptions, statements) must be values from the data, at most rounded; no differences, sums, ratios or other numbers worked out by the LLM *(added 2026-11-09)*. A code check is a later item; the recheck tool (section 15) reports any such number.
 
 ## 9. Output: `InterpretationResult`
 
@@ -254,7 +258,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `failure_type` | one of `service` / `output` | yes | **Service:** API, rate limit, network. **Output:** malformed output, missing fields, forbidden option | `output` |
 | `attempt_errors` | list of text | yes | The error from each attempt, in order | `["confidence 'high' not allowed (C-1)", ...]` |
 | `last_output` | the last submission, or empty | no | What the LLM last returned, if anything | — |
-| `fired_rules` | list of `FiredRule` | yes | So the Orchestrator can fall back to a rule-based verdict if a rule fired | — |
+| `fired_rules` | list of `FiredRule` | yes | So the Orchestrator can fall back to a rule-based verdict. **Only V-A1 to V-A4 count** for that fallback (Orchestrator contract §2.5) | — |
 
 **The grid data is referenced, not copied.** `InterpretationResult` doesn't repeat Agent 3's or Agent 4's numbers, apart from the values its points and rules cite.
 
@@ -269,14 +273,14 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
   - clean voltage (0.9706 to 1.0436 pu)
   - three new thermal overloads that are meaningless on placeholder ratings
   - unchanged pre-existing overloads (F-A5)
-  - losses up 35.0 kW (F-A11)
+  - losses up about 35.0 kW (F-A11). In `values` the exact number must be used (`35.04184491481712` in the shared fixture)
 
 **3 MW**
 - **Code:**
   - **Fired:** V-A1 (9 new overvoltages) and C-1.
   - **Allowed:** marginal or bad; limited or low confidence.
 - **Expected:** **bad, limited confidence.**
-  - **Limiting factor:** the overvoltage at 150r (1.0562 pu).
+  - **Limiting factor:** the overvoltage at node `150r.2`, value `1.0562380800731714` pu. The bus name alone, or a rounded value, would fail checks 3 and 4 *(corrected after phase 2)*.
   - **The points also cover:**
     - the 6 regulator tap changes (F-A10)
     - severity: 1.0562 is inside the 1.05–1.058 tier (F-A7)
@@ -322,7 +326,35 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 - **Guardrail variant, letting the LLM pick freely and rejecting afterwards:** more retries, and an explanation that argues for a rejected verdict.
 - **Doubt as an `inconclusive` verdict,** or ignoring thermal results with a caveat: replaced by the separate confidence rating.
 
-## 14. Still open
+## 14. Build notes (phase 2, 2026-11-09)
 
-1. **The station profile fields and the `station_type` values:** from the Orchestrator's contract.
-2. **The prompt wording:** written by the builder from sections 3, 4 and 6.
+- **Code:** `rubric.py` (the rules, shared with the future Reviewer) and `agent5/` (`checks.py`, `runner.py`, `INTERPRET_PROMPT.md`).
+- **The allowed verdicts and confidence levels** are enforced in the schema itself: the submission model is rebuilt per call with `Literal[...]` of only the allowed values.
+- **Service versus output errors:** `with_structured_output(..., include_raw=True)`. A reply that doesn't fit the schema is an output error; only an exception from the call is a service error.
+- **Check 4** also accepts numbers written inside text in the input (e.g. the 400.0 in a caveat), never booleans.
+- **The prompt defines high, limited and low confidence;** the wording is the builder's, in `INTERPRET_PROMPT.md`.
+- **The prompt wording** was written by the builder from sections 3, 4 and 6.
+
+## 15. Live runs and changes (2026-11-09)
+
+**First live run** (full pipeline, run `20261109T111420Z_46a68d`, 600 kW at bus 60): **marginal, limited confidence.** Only C-1 fired, so all three verdicts were allowed. Agent 5 cost $0.04 (9,008 in, 2,194 out).
+- **Found:**
+  1. The verdict rested on the placeholder thermal results (limiting factor `line.l115`, 178.9%), against the expected good.
+  2. A caveat point was tagged `V-A1`, a rule that hadn't fired.
+  3. The summary said the overloads rose "by about 21 points", a difference the LLM calculated, not a data value.
+  4. LangChain warned that forced tool calling isn't supported for structured output on Sonnet 5.5.
+
+**Changes made:**
+- **The prompt:** the placeholder thermal rule (4.2) and the rule on numbers in sentences (section 8).
+- **Check 7** (section 8).
+- **`Point.values` is a list of `{name, value}`.** Strict mode rewrites a map into an object with no allowed keys, so every point would have silently lost its numbers.
+- **Structured output uses `method="json_schema"`** in Agents 4 and 5 and the Orchestrator's router, still with `include_raw` and the per-call `Literal` schemas.
+  - **A single allowed value** (e.g. only `low` confidence when C-5 fires) is also written as an explicit `enum`, since strict mode drops `const` and would then allow any string.
+  - A test runs the SDK's schema transform for several allowed-value sets, including a single one.
+- **`python -m agent1.recheck <run_id> [--standin]`** reruns only Agents 4 and 5 on a saved run's `GridResult`, writing to `runs/tests/recheck_<source>/<new run_id>/`. It also reports any number in Agent 5's sentences that isn't a data value. It's meant for prompt tuning at a few cents a run.
+- **Tests:** 389 offline tests pass (Agent 5: 78).
+
+**Live recheck** (run `20261109T112913Z_aecbe6`, on the first run's grid results): **good, limited confidence, no limiting factor** (allowed for good, D3), as expected in section 10.
+- **The verdict rests on** voltage (0.9706 to 1.0436 pu), the charger-bus drops, unchanged taps and capacitors, and convergence. The thermal results appear only as context and caveat.
+- **All checks passed on the first attempt.** No calculated numbers were found in sentences, and there were no warnings.
+- **Cost:** Agent 4 $0.016, Agent 5 $0.040; total $0.056.

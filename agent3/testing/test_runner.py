@@ -479,3 +479,44 @@ def test_runner_leaves_comparison_empty_on_failure():
     run, _ = loop(_Submits(_failure_sub()))
     assert run.result.status == "charger_not_converged" and run.result.comparison is None
     assert run.result.baseline is not None
+
+
+# ---------------------------------------------------------------- phase 4: the LLM-call marker and run_dir
+
+
+class _BrokenLLM:
+    model_label = "scripted-standin"
+    def bind_tools(self, tools): return self
+    async def ainvoke(self, messages): raise RuntimeError("529 overloaded")
+
+
+def test_llm_call_failure_sets_the_marker():
+    run, _ = loop(_BrokenLLM())
+    r = run.result
+    assert r.status == "unexpected_error" and r.failed_stage == "agent_loop" and r.llm_call_failed is True
+    assert GridResult.model_validate_json(r.model_dump_json()).llm_call_failed is True
+
+
+def test_other_agent_loop_failures_leave_the_marker_unset():
+    assert loop(NeverSubmits())[0].result.llm_call_failed is False      # no submission after the reminder
+    assert loop(AlwaysInvalid())[0].result.llm_call_failed is False     # three invalid submissions
+
+
+def test_llm_call_failed_only_with_unexpected_error():
+    sub = _validate(_failure_sub())
+    with pytest.raises(ValidationError, match="llm_call_failed"):
+        GridResult(**sub.model_dump(), request=req(), tool_calls_used=1, submission_attempts=1,
+                   llm_model="x", llm_call_failed=True)
+
+
+def test_marker_is_not_in_the_llm_schema():
+    assert "llm_call_failed" not in json.dumps(submit_tool_spec())
+
+
+def test_run_dir_argument_overrides_the_default_folder(tmp_path):
+    s = S.model_copy(update={"mcp_command": "C:/nope/python.exe"})  # stops at preflight: no server, no LLM
+    target = tmp_path / "20261109T000000Z_abc123" / "agent3" / "attempt_2"
+    run = asyncio.run(run_grid_agent(req(), s, llm=NeverSubmits(), run_id="20261109T000000Z_abc123", run_dir=target))
+    assert run.run_dir == target and (target / "transcript.jsonl").is_file()
+    default = asyncio.run(run_grid_agent(req(), s, llm=NeverSubmits(), run_id="r1", runs_root=tmp_path))
+    assert default.run_dir == tmp_path / "r1" / "agent3"   # unchanged without run_dir

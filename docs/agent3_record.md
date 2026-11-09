@@ -1,8 +1,8 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-08). Do not edit this copy; ask the user to update the original, then refresh this file.
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-09). Do not edit this copy; ask the user to update the original, then refresh this file.
 
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12)
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12)
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -39,7 +39,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 | `run_case.py` | Runs one case from the command line |
 | `testing/checklist.py` | The test checklist: 5 cases plus a reset check (37 checks), scored against `testing/answer_key.json` |
 | `testing/reference.py` | Generates the answer key independently, by calling the PowerMCP functions directly with no LLM |
-| `testing/test_runner.py` | Offline tests: 23 in v0.1.0, 53 now |
+| `testing/test_runner.py` | Offline tests: 23 in v0.1.0, 53 in v0.2.0, 58 since 2026-11-09 |
 | `testing/standin.py` | Scripted stand-ins for the LLM |
 | `README.md` | Setup and run instructions |
 
@@ -95,7 +95,7 @@ See section 9 for what was tested and found.
   - `ok`
   - the failures: `model_not_found`, `compile_failed`, `bus_not_found`, `phase_mismatch`, `charger_add_failed`, `base_not_converged`, `charger_not_converged`, `unexpected_error`
   - `step_limit_reached`, set by the runner
-- **The failure flag:** any status other than `ok`, together with a **`failed_stage`** and a one-line **`reason`**. **Partial results ride along**, e.g. the baseline is returned even if the run with the charger fails.
+- **The failure flag:** any status other than `ok`, together with a **`failed_stage`** and a one-line **`reason`**. **Since 2026-11-09, `llm_call_failed`** (true / false, set by the runner, never by the LLM) marks an `unexpected_error` caused by the LLM call itself (section 12). **Partial results ride along**, e.g. the baseline is returned even if the run with the charger fails.
 - **`run_facts`:**
   - procedure version
   - the bus's nodes and kV, and the charger's kV and name
@@ -138,7 +138,7 @@ See section 9 for what was tested and found.
 6. **Confirm** the charger is in the model.
 7. **Solve with the charger.**
 8. **Record** the run with the charger.
-9. **Compare.**
+9. **Compare.** *(Since v0.2.0 the comparison is computed by code; in this step the LLM only finds the largest voltage drop from the two LN tables. See section 12.)*
 10. **Submit.**
 
 All ten steps are mandatory and in this order. The LLM is free in *how* it does each one: which reading tools to use, extra digging into an odd result, and recovery within the allowed actions.
@@ -290,7 +290,7 @@ Also: the violation tools default to **0.95 / 1.05** in the current source, alth
    - Then run the live checklist, starting with `--cases ok_600`.
 2. **Read the live transcripts** (`runs/<id>/transcript.jsonl`) to see how the LLM actually follows the procedure: which steps it skips, merges or repeats, and whether its numbers match.
 3. ~~**Open item: the two 123-bus baselines**~~ **Closed 2026-11-08** (section 10).
-4. ~~**The v0.2.0 changes**~~ **Done 2026-11-08** (section 12). The live `ok_600` run passed 11/11. Optional: the remaining live cases (`ok_3000`, `bad_bus`, `phase_bus`, `missing_file`).
+4. ~~**The v0.2.0 changes**~~ **Done 2026-11-08** (section 12). The live `ok_600` run passed 11/11. Optional: the remaining live cases (`ok_3000`, `bad_bus`, `phase_bus`, `missing_file`). Two small Orchestrator-driven changes followed on 2026-11-09 (`llm_call_failed`, `run_dir`; end of section 12).
 5. **Wrapper stage** (section 6.5).
 
 ## 9. Runner and checklist: what was built, tested and found (2026-11-02)
@@ -300,7 +300,7 @@ With the Agent 3 environment active (setup in `README.md`). **Since the restruct
 
 | Command | What it does | Cost |
 |---|---|---|
-| `python -m pytest agent3/testing -q` | Offline tests (53) | free |
+| `python -m pytest agent3/testing -q` | Offline tests (58 since 2026-11-09) | free |
 | `python -m agent3.testing.checklist --mode standin` | Full checklist with the scripted stand-in (tests the plumbing) | free |
 | `python testing\checklist.py --mode live --cases ok_600` | One live case with Claude | ~$3 |
 | `python testing\checklist.py --mode live --cases ok_3000 bad_bus phase_bus missing_file` | The remaining live cases | ~$3.50 |
@@ -316,7 +316,7 @@ With the Agent 3 environment active (setup in `README.md`). **Since the restruct
 | `runs/tests/pytest/` | Older pytest runs, moved here on 2026-11-08. New pytest runs go to pytest's temporary folder (`tmp_path_factory`) and are cleaned up automatically |
 | `runs/archive/v0.1.0/` | The old `agent3/runs/`, moved untouched |
 
-Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optional `runs_root`, which defaults to `runs/`.
+Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optional `runs_root`, which defaults to `runs/`. **Since 2026-11-09 it also takes an optional `run_dir`,** the exact transcript folder; the Orchestrator uses it for `runs/<run_id>/agent3/attempt_N/` on reruns. Without it, the folder is `<runs_root>/<run_id>/agent3/` as before.
 
 **Test cases:**
 
@@ -388,7 +388,7 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
    - A real model may batch several tool calls per turn and need fewer turns.
    - **Prompt caching** would cut most of this, since the procedure, tool schemas and earlier results are resent on every call. It's the obvious next optimisation.
 4. **Preflight in code** (agreed): a missing model file, referenced files that don't exist, or a path outside the allowed folders now returns `model_not_found` **without starting the LLM**. Missing PowerMCP tools are also caught before any LLM call.
-5. **LLM errors** (bad key, no credits, network, rate limits) return `unexpected_error` with the reason, instead of crashing.
+5. **LLM errors** (bad key, no credits, network, rate limits) return `unexpected_error` with the reason, instead of crashing. Since 2026-11-09 they also set `llm_call_failed` (section 12).
 6. **Each run gets its own folder**, `runs/<run_id>/`, holding a transcript of every model turn and tool call. The checklist's allowed-tools check reads from it. This is a log only, not the wrapper.
 
 ## 10. Open items
@@ -479,3 +479,14 @@ They were made by a Claude Code agent from the prompt `agent3_v0.2.0_changes_pro
 - the C06 field (the largest relative voltage change; deferred with Agent 4's C06)
 - the provenance check (section 6.6)
 - the wrapper (section 6.5)
+
+### Changes after v0.2.0 (phase 4 of the pipeline build, 2026-11-09; approved by Taha)
+Two small changes to Agent 3, made for the Orchestrator. The procedure (SKILL.md), the LLM's schema (`AgentSubmission` / `submit_result`) and the answer key are unchanged.
+1. **A structured marker for LLM-call failures: `GridResult.llm_call_failed`** (true / false, default false).
+   - **Set by the runner, never by the LLM:** true only when the LLM call itself failed (API, credits, network, rate limit). It's not part of `AgentSubmission`, so it isn't in the `submit_result` schema.
+   - **A validator allows it only with status `unexpected_error`.**
+   - **Why:** `unexpected_error` with `failed_stage = agent_loop` also covers no submission after the reminder, a bad server command and missing tools. The Orchestrator retries only real LLM-call failures (rule `R-A3-UNEXPECTED-LLM-CALL`). Before this field, it would have had to match the reason text, which a rewording would silently break.
+   - **Old results still load,** since the field defaults to false.
+2. **An optional `run_dir` argument to `run_grid_agent`.** If given, it's the exact folder for the transcript. The Orchestrator passes `runs/<run_id>/agent3/attempt_N/` for a rerun, so nothing is overwritten. Without it, the behaviour is unchanged (`<runs_root>/<run_id>/agent3/`).
+
+**Verified (free checks only):** pytest 58 passed: the 53 earlier tests unchanged, plus 5 new ones. They check that the marker is set on an LLM failure, isn't set on other `agent_loop` failures, is only valid with `unexpected_error`, and isn't in the LLM's schema; and that `run_dir` overrides the folder. The stand-in checklist: 37/37.

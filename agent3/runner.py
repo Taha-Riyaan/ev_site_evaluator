@@ -186,12 +186,12 @@ def server_command_problem(settings: Agent3Settings) -> Optional[str]:
     return None
 
 
-def _failure(request, status, stage, reason, settings, n_calls=0, n_submits=0) -> GridResult:
+def _failure(request, status, stage, reason, settings, n_calls=0, n_submits=0, llm_call_failed=False) -> GridResult:
     return GridResult(
         status=status, failed_stage=stage, reason=reason,
         run_facts=RunFacts(procedure_version=PROCEDURE_VERSION),
         request=request, tool_calls_used=n_calls, submission_attempts=n_submits,
-        llm_model=settings.llm_model,
+        llm_model=settings.llm_model, llm_call_failed=llm_call_failed,
     )
 
 
@@ -238,7 +238,7 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
             log("llm_error", repr(e))
             return finish(_failure(request, "unexpected_error", "agent_loop",
                                    f"LLM call failed: {type(e).__name__}: {str(e)[:300]}",
-                                   settings, n_calls, n_submits))
+                                   settings, n_calls, n_submits, llm_call_failed=True))
         messages.append(ai)
         log("ai", {"text": _content_text(ai.content)[:2000], "tool_calls": ai.tool_calls})
 
@@ -322,19 +322,22 @@ def utc_stamp() -> str:
 
 
 async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings] = None, llm=None,
-                         run_id: Optional[str] = None, runs_root: Optional[Path] = None) -> AgentRun:
+                         run_id: Optional[str] = None, runs_root: Optional[Path] = None,
+                         run_dir: Optional[Path] = None) -> AgentRun:
     """Run Agent 3 for one request. Starts its own PowerMCP OpenDSS server and session.
 
     `run_id` is the system run's ID (the orchestrator passes it); one is generated if not given.
     Logs go to <runs_root>/<run_id>/agent3/, where runs_root defaults to settings.runs_dir.
     The checklist passes its own session folder, so test runs stay apart from system runs.
+    `run_dir`, if given, is the exact folder to log to instead (the orchestrator passes
+    runs/<run_id>/agent3/attempt_N/ for a rerun, so nothing is overwritten).
     """
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools
 
     settings = settings or load_settings()
     run_id = run_id or utc_stamp() + "_" + uuid.uuid4().hex[:6]
-    run_dir = Path(runs_root or settings.runs_dir) / run_id / "agent3"
+    run_dir = Path(run_dir) if run_dir is not None else Path(runs_root or settings.runs_dir) / run_id / "agent3"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_file = (run_dir / "transcript.jsonl").open("a", encoding="utf-8")
 

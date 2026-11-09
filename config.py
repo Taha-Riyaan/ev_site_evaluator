@@ -15,12 +15,20 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
-from pydantic import Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent
 FILTER_SCRIPT = ROOT / "mcp_stdio_filter.py"
+
+
+class ModelPrice(BaseModel):
+    """Price of one model, in US dollars per million tokens. Empty = unknown (the cost is then empty, not zero)."""
+
+    input_usd_per_mtok: Optional[float] = None
+    output_usd_per_mtok: Optional[float] = None
 
 
 class FlowSettings(BaseSettings):
@@ -54,12 +62,29 @@ class FlowSettings(BaseSettings):
     # --- Logs: one folder per run, runs/<run_id>/<agent>/... ---
     runs_dir: Path = ROOT / "runs"
 
+    # --- The default feeder: used when a developer-mode request names no model file ---
+    default_model_file: Optional[Path] = Field(
+        default=None, description="Master .dss file. Absolute, or relative to the project root.")
+
+    # --- Prices for cost reporting: {"<model name>": {"input_usd_per_mtok": ..., "output_usd_per_mtok": ...}} ---
+    llm_prices: dict[str, ModelPrice] = Field(
+        default_factory=dict,
+        description="JSON. Keyed by the model name the provider reports in its usage data. Left for the user to fill in.",
+    )
+
     @field_validator("runs_dir")
     @classmethod
     def _runs_dir_relative_to_root(cls, v: Path) -> Path:
         """A relative FLOW_RUNS_DIR means relative to the project root, not the folder the command runs in."""
         if not Path(v).is_absolute():
             return ROOT / v  # module global, read at call time (tests can monkeypatch config.ROOT)
+        return v
+
+    @field_validator("default_model_file")
+    @classmethod
+    def _model_file_relative_to_root(cls, v: Optional[Path]) -> Optional[Path]:
+        if v is not None and not Path(v).is_absolute():
+            return ROOT / v
         return v
 
     def server_env(self) -> dict[str, str]:

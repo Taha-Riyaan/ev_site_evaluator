@@ -14,6 +14,8 @@ dependencies = [
     "langchain>=1.4,<2",
     "langchain-anthropic>=1.7,<2",
     "langchain-mcp-adapters>=0.3.2,<0.4",
+    "langgraph>=1.2.20,<2",
+    "langgraph-checkpoint-sqlite>=3.1.3,<4",
     "pydantic>=2.13,<3",
     "pydantic-settings>=2.16,<3",
     "python-dotenv>=1",
@@ -24,9 +26,13 @@ dev = ["pytest>=9"]
 
 [tool.setuptools]
 # Root modules are shared by all agents; each agent folder is a package.
-py-modules = ["config", "mcp_stdio_filter"]
-packages = ["agent3", "agent3.testing"]
+py-modules = ["config", "mcp_stdio_filter", "station", "rubric", "state"]
+packages = ["agent1", "agent1.testing", "agent2", "agent2.testing", "agent3", "agent3.testing", "agent4",
+            "agent4.testing", "agent5", "agent5.testing", "fixtures"]
 
 [tool.setuptools.package-data]
 agent3 = ["SKILL.md"]
 "agent3.testing" = ["answer_key.json"]
+agent4 = ["REVIEW_PROMPT.md"]
+agent5 = ["INTERPRET_PROMPT.md"]
+fixtures = ["grid_results/*.json"]

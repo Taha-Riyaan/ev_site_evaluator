@@ -2,7 +2,7 @@
 
 # Agent 1 (Orchestrator): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (draft, not built yet)
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09)
 
 This contract records what the Orchestrator takes in, how it routes the run and what it returns.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -47,37 +47,44 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | Intake fails the three-phase check, or a field is invalid | Stop before any agent runs. Tell the user why |
 | Agent 2 `cannot_parse` / `outside_coverage` | Stop. Tell the user why |
 | Agent 3 `model_not_found`, `compile_failed` | Stop: a setup problem. Tell the user |
-| Agent 3 `bus_not_found` | Back to Agent 2 (demo mode), or to the user (developer mode) |
+| Agent 3 `bus_not_found` | **Stop with `bus_not_found`, in both modes for now.** The demo stub always returns the same bus, so going back to it would loop. Once the real Agent 2 exists, demo mode goes back to Agent 2 *(decided in phase 0)* |
 | Agent 3 `phase_mismatch` | Back to the user, with the reason. **Never pick another bus automatically:** that would silently change the user's site. Later, Agent 2 may *suggest* one, clearly marked as a different location |
 | Agent 3 `charger_add_failed`, `step_limit_reached` | Rerun Agent 3 **once**, then stop |
 | Agent 3 `base_not_converged` | Stop: the feeder itself doesn't solve, and Agent 3 already retried |
 | Agent 3 `charger_not_converged` | **Report to the user that the feeder couldn't be solved with this charger, with no verdict and no stated cause.** The cause is unknown until it's investigated: it could be a real "load too large" result or purely numerical. A natural case for follow-up studies (D) later |
-| Agent 3 `unexpected_error` | A service problem: wait and retry. Otherwise stop |
+| Agent 3 `unexpected_error` | It also covers non-service failures: three invalid submissions, no submission, a bad server command, missing tools. **Retry once, after a wait, only when the LLM call itself failed** (a service problem), which Agent 3 marks with **`GridResult.llm_call_failed`** (set by its runner, never by the LLM; added in phase 4, replacing a match on the reason text). Otherwise stop without a retry, with stop reason `grid_study_failed`, since a rerun costs about $3 and can't help *(decided in phase 0; marker phase 4)* |
 | Agent 4 `proceed` / `proceed_with_warnings` | On to Agent 5. `needs_review` must appear in the final output |
-| Agent 4 `blocked` | Rerun Agent 3 **once** (most likely a copying slip), then stop. Agent 4's `suggested_next` is advice only |
+| Agent 4 `blocked` | Rerun Agent 3 **once** (most likely a copying slip). **If the rerun is blocked again, stop with `blocked_by_checker`** (not `limit_reached`) *(phase 3)*. Agent 4's `suggested_next` is advice only |
 | Agent 5 failure | The escalation ladder (2.5) |
 | Anything not in this table | The bounded LLM picks from the allowed actions (2.7) |
+
+**As built:** 22 rules, each with an ID (e.g. `R-A3-UNEXPECTED-LLM-CALL`, `R-A4-BLOCKED`) that `HistoryEntry.route` names. Each rule also has an **`on_limit`** stop reason, used when its move would pass a limit: `blocked_by_checker` for `R-A4-BLOCKED`, `limit_reached` for every other rule *(phase 4)*.
 
 **Later:** rerunning Agent 3 once when Agent 4's LLM rates a result `implausible`, instead of only flagging it (Agent 4 contract §13).
 
 ### 2.5 Agent 5 escalation
 - **Agent 5 makes up to 3 attempts itself.** If they all fail, it returns a failure report: the type of failure (service or output), the error from each attempt, its last output, and which rules fired.
 - **The Orchestrator then decides:**
-  - **A service problem** (API, rate limit, network): hold off and rerun Agent 5 later. That's cheap, since the grid results are kept.
-  - **An output problem:** rerun Agent 5 with a **different model** and/or a **corrective note** (`guidance`), e.g. *"Your verdict 'good' isn't allowed: rule V-A1 fired (new overvoltage at 150r). Choose marginal or bad, and explain why."*
-  - **A problem upstream** (data missing or inconsistent): reroute to Agent 4 or Agent 3.
-  - **Last resort:** the rule-based verdict if a rule fired, clearly marked as rule-assigned (e.g. "bad, because a new overvoltage was found at 150r"). Otherwise, report the failure.
+  - **A service problem** (API, rate limit, network): wait, then rerun Agent 5. That's cheap, since the grid results are kept. **The wait is `AGENT1_RETRY_WAIT_SECONDS`, default 10 s:** the builder's choice, a convention rather than a sourced number.
+  - **An output problem:** rerun Agent 5 with a **different model** (`AGENT1_ESCALATION_MODEL`, optional) and/or a **corrective note** (`guidance`), e.g. *"Your verdict 'good' isn't allowed: rule V-A1 fired (new overvoltage at 150r). Choose marginal or bad, and explain why."*
+  - **A problem upstream** (data missing or inconsistent): reroute to Agent 4 or Agent 3. **No code rule detects this,** since Agent 5's failure report has no "upstream" field. **It's left to the bounded LLM** (2.7), which may pick `back_to_agent2/3/4` when Agent 5 fails *(phase 3)*.
+  - **No template fits and no escalation model is set:** the bounded LLM decides.
+  - **Last resort** *(refined in phase 0)*:
+    - **Only if a violation rule (V-A1 to V-A4) fired:** the rule-assigned verdict **bad**, with **low** confidence (our assumption: no analysis was done), clearly marked as rule-assigned (e.g. "bad, because a new overvoltage was found at 150r").
+    - **If only V-C2 or V-C3 fired, or none:** no verdict. Stop with `interpretation_failed` (or `service_unavailable` if the failures were service ones). V-C2 and V-C3 aren't violations, so they can't justify "bad".
+    - **A stopped run keeps Agent 5's failure report in the `interpretation` slot,** for tracing *(phase 3)*.
 - **Guardrails:**
   1. The guidance can't override the rules; Agent 5's rule check applies on every rerun.
   2. The guidance must not add new facts or numbers.
-  3. Who writes the note: a code template for known failures, the Orchestrator's LLM only for unusual ones (2.7).
+  3. Who writes the note: a code template for known failures, the Orchestrator's LLM only for unusual ones (2.7). When the bounded LLM reruns Agent 5, its optional `note` becomes the guidance. The note is checked in code for new numbers before use (2.7; closed in phase 5).
 
 ### 2.6 Limits
-- **Conventions, not sourced numbers:**
+- **Conventions, not sourced numbers** (settings with the `AGENT1_` prefix):
   - Agent 3 reruns: at most 1 per run
   - Orchestrator-driven Agent 5 reruns: at most 2
   - total reroutes: at most 3
-- **Reaching a limit stops the run,** with the stop reason `limit_reached`.
+- **Reaching a limit stops the run,** with the stop reason `limit_reached`. **The `user_message` names the last underlying failure,** so the real reason isn't hidden. A failed Agent 3 rerun also ends in `limit_reached`, **except a second Agent 4 block, which ends in `blocked_by_checker`** (2.4).
+- **What counts as a reroute:** every move that isn't forward along the normal path. A rerun counts against its own agent's limit **and** against the total *(decided in phase 0)*.
 - **A cost ceiling per run is deferred** until real costs are measured. The Orchestrator **logs the token use of every step from the start** (4.5), so the ceiling can come from real data.
 
 ### 2.7 Code first, with a bounded LLM
@@ -88,22 +95,34 @@ This contract records what the Orchestrator takes in, how it routes the run and 
   - stop and report
 
   It's the same "LLM chooses within bounds" pattern as Agent 5. Its pick still counts against the limits (2.6).
+- **As built** *(phase 4)*:
+  - The choices are `rerun_<agent>`, `back_to_<earlier agent>` and `stop`, limited per call in the schema.
+  - **A pick outside the list, or a failed call, stops the run.**
+  - When it stops a run, the stop reason depends on which agent just ran: Agent 2 → `site_not_resolved`, Agent 3 → `grid_study_failed`, Agent 4 → `blocked_by_checker`, Agent 5 → `interpretation_failed`.
+  - Its model is `AGENT1_LLM_MODEL` (default: `FLOW_LLM_MODEL`).
+  - **Its note is checked in code before Agent 5 sees it** *(phase 5)*: any number not found in Agent 5's failure report or the `GridResult` rejects the note, and Agent 5 reruns without guidance. This closes the guardrail 2 gap (2.5).
 - **The LLM also writes unusual corrective notes,** and later the free-text intake.
 
 ### 2.8 Reroute invalidation
 - **When the run goes back to an earlier agent, every later slot in the state is cleared.**
 - **The full history stays on disk** (`attempt_N/` folders are never overwritten).
 - **Clearing only ever goes downstream:** a cheap Agent 5 rerun never clears Agent 3's or Agent 4's results.
+- **The target's own slot stays until its rerun replaces it** *(phase 4)*.
 
 ### 2.9 Run bookkeeping
 - **The Orchestrator creates the run ID** (the current format, `<UTC stamp>_<hex>`) and passes it to every agent. Agent 3 already accepts one.
-- **One folder per run,** with a subfolder per agent.
+- **One folder per run,** with a subfolder per agent: `agentN/` on the first run, `agentN/attempt_N/` on reruns *(decided in phase 0)*.
+  - **Agents 4 and 5** take an optional `attempt` argument for this.
+  - **Agent 3** takes an optional `run_dir` argument (approved; added in phase 4; default behaviour unchanged).
 - **A history log entry per step** (4.5).
 - **LangGraph checkpointing to SQLite,** so a run can resume after a service failure without paying for Agent 3 again. Agent 3 is async and must run as an async node.
+  - **As built** *(phase 4)*: the file is `<runs_dir>/checkpoints.sqlite`, with the run ID as the thread ID.
+  - **Only the project's own model classes** (`RunState` included) may be loaded from a checkpoint; anything else is refused. Each model is rebuilt with validation on load.
+- **Each run writes `runs/<run_id>/orchestrator/final_output.json` and `history.json`** *(phase 4)*.
 
 ### 2.10 Human checkpoints
 - **One checkpoint:** confirm the parsed input before the grid run. It only applies once the free-text front end exists.
-- **A setting:** on for interactive use, off for tests and batch runs.
+- **A setting:** on for interactive use, off for tests and batch runs. **As built, it's off by default,** with a marked empty place in the intake node (`agent1/nodes.py`) until the free-text front end exists.
 
 ### 2.11 The final output
 - **The final output is Agent 5's output.** `InterpretationResult` is designed to be the answer the user gets; later it also passes the Reviewer.
@@ -138,7 +157,11 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | `total_kw` | number | **computed by the Orchestrator, not entered** | `ports × kw_per_port × simultaneity`. Computed so it can never disagree with the other fields | `600` |
 | `phases` | 3 or 1 | **set by the Orchestrator from `station_type`, not entered** | `dc_fast` → 3, `level2_commercial` → 3, `level2_home` → 1. **Basis:** the station-type phase notes in the Agent 3 record §6.1, an assumption from earlier work. Anything other than 3 fails the three-phase check | `3` |
 
-**The configured default feeder** is a setting (e.g. `FLOW_DEFAULT_MODEL_FILE`). Its exact name is left to the builder, following the `FLOW_` pattern.
+**Settings** *(phase 3)*:
+- **The default feeder:** `FLOW_DEFAULT_MODEL_FILE`. A developer-mode form without `model_file` when this isn't set fails with `invalid_input`.
+- **The demo table's feeder:** `AGENT2_IEEE123_MODEL_FILE`, separate on purpose, with **no fallback** to the default feeder (which could map bus 60 onto the wrong feeder).
+
+**Validation is strict:** fields that don't belong to the chosen mode are rejected, e.g. a demo-mode form with a `bus`.
 
 ### 4.2 Agent 2 (Site Resolver): `SiteRequest` → `SiteResult`
 
@@ -189,7 +212,7 @@ Entries for other feeders can be added later; each entry names its own model fil
 | `site_result` | `SiteResult`, or empty | slot | Agent 2's output |
 | `grid_result` | Agent 3's `GridResult`, or empty | slot | Agent 3's output |
 | `check_result` | Agent 4's `CheckResult`, or empty | slot | Agent 4's output |
-| `interpretation` | Agent 5's `InterpretationResult`, or empty | slot | Agent 5's output |
+| `interpretation` | Agent 5's `InterpretationResult`, or empty | slot | Agent 5's output. A stopped run keeps Agent 5's failed result here, for tracing |
 | `review` | empty | slot | **Reserved for Agent 6; always empty for now** |
 | `followups` | empty list | slot | **Reserved for follow-up studies (D); always empty for now** |
 | `counters` | `{agent3_reruns, agent5_reruns, reroutes}` | yes | Checked against the limits (2.6) |
@@ -197,6 +220,10 @@ Entries for other feeders can be added later; each entry names its own model fil
 | `final_output` | `FinalOutput`, or empty | at the end | The envelope (4.6) |
 
 Each slot is written only by its agent's node wrapper. Going back to an earlier agent clears every later slot (2.8).
+
+**Extra fields added by the builder** *(phase 4)*:
+- `form`: the form as entered, which may be invalid;
+- routing bookkeeping: `next_node`, `attempts`, `stop` (`StopInfo`), `assignment` (the rule-assigned verdict), `pending_choice` (`PendingChoice`, the bounded LLM's question), `agent5_guidance`, `agent5_model`.
 
 ### 4.5 The history log: `HistoryEntry`
 
@@ -208,26 +235,58 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 | `started_at`, `ended_at` | timestamps | yes | — | — |
 | `outcome` | text | yes | The agent's status or outcome | `ok` |
 | `route` | text | yes | Where the run went next, and the rule that sent it there (a table row, or `llm_choice`) | `→ agent4 (normal path)` |
+| `llm_model` | text, or empty | no | The model that used the tokens, needed to price them *(added in phase 3)*. Several models in one step are joined, e.g. `a+b` | `claude-sonnet-5-5` |
 | `input_tokens`, `output_tokens` | whole numbers, or empty | no | Token use, from LangChain's usage report. Empty for steps without an LLM | `1400000`, `9000` |
+| `tokens_by_model` | `{model: {input_tokens, output_tokens}}`, or empty | no | Token use per model, as the provider names it. **Prices are matched on these keys** (not on `llm_model`), and a step with several models is priced per model and summed *(phase 5)* | `{"claude-sonnet-5-5": {...}}` |
 | `note` | text | no | e.g. the guidance used for an Agent 5 rerun | — |
 
 **Cost is worked out from the tokens** with a price table in configuration, so a price change doesn't change the logs.
+- **The price table is the setting `FLOW_LLM_PRICES`:** `{"<model name>": {"input_usd_per_mtok": …, "output_usd_per_mtok": …}}`.
+- **Claude Sonnet 5.5 list price:** $2 per million input tokens, $10 per million output (Claude API pricing page: https://platform.claude.com/docs/en/about-claude/pricing; confirmed again 2026-11-09). Prices change, so check before relying on them.
 
 ### 4.6 The final output: `FinalOutput` (the envelope)
 
 | Field | Type | Required | Meaning | Example |
 |---|---|---|---|---|
 | `run_id` | text | yes | — | `20261109T090000Z_1a2b3c` |
-| `run_status` | one of `completed` / `stopped` / `failed` | yes | `completed`: a verdict was given. `stopped`: the run ended early on purpose (a table route or a limit). `failed`: something broke | `completed` |
+| `run_status` | one of `completed` / `stopped` / `failed` | yes | `completed`: a verdict was given. `failed`: the stop reasons `setup_problem`, `service_unavailable`, `interpretation_failed` and `grid_study_failed`. `stopped`: every other stop reason (an early end on purpose, or a limit) | `completed` |
 | `interpretation` | Agent 5's `InterpretationResult`, or empty | when `completed` | **The answer itself, unchanged** | — |
 | `verdict_source` | one of `agent5` / `rule_assigned` | when `completed` | `rule_assigned` only for the escalation's last resort (2.5) | `agent5` |
+| `assigned_verdict` | `bad`, or empty | when `rule_assigned` | The rule-assigned verdict. `interpretation` stays unchanged (status `failed`), so the verdict needs its own field *(added in phase 0)* | empty |
+| `assigned_reason` | text, or empty | when `rule_assigned` | One line naming the violation rule(s) and the numbers | `V-A1: new overvoltage at 150r (1.0562 pu > 1.05)` |
+| `assigned_confidence` | `low`, or empty | when `rule_assigned` | Always `low` | `low` |
 | `needs_review` | true / false | yes | From Agent 4 | `false` |
 | `notices` | list of `not_reviewed` / `illustrative_mapping` / `needs_review` / `rule_assigned_verdict` | yes | Fixed notices to show. `not_reviewed` is always present until Agent 6 exists | `["not_reviewed"]` |
-| `stop_reason` | one of `invalid_input` / `not_three_phase` / `site_not_resolved` / `setup_problem` / `bus_not_found` / `phase_mismatch` / `charger_not_converged` / `base_not_converged` / `blocked_by_checker` / `limit_reached` / `service_unavailable` / `interpretation_failed` | when not `completed` | Why there's no verdict | `charger_not_converged` |
+| `stop_reason` | one of `invalid_input` / `not_three_phase` / `site_not_resolved` / `setup_problem` / `bus_not_found` / `phase_mismatch` / `charger_not_converged` / `base_not_converged` / `blocked_by_checker` / `limit_reached` / `service_unavailable` / `interpretation_failed` / `grid_study_failed` | when not `completed` | Why there's no verdict | `charger_not_converged` |
 | `user_message` | text | when not `completed` | **Plain language:** what happened and what the user can do next. **No cause is stated** unless one is known | `The feeder could not be solved with this charger, so no verdict could be given. You could try a smaller station.` |
 | `run_folder` | text | yes | Relative to the runs folder | `20261109T090000Z_1a2b3c/` |
 | `steps` | whole number | yes | The number of history entries | `5` |
 
-## 5. Still to do
-1. **The routing table as code:** each row of 2.4 becomes a rule with an ID, so `HistoryEntry.route` can name it.
-2. **The test plan:** every route in 2.4 driven by stand-in agents (no LLM, no grid), plus the limits and the clearing rule.
+## 5. Build notes (phase 0, 2026-11-09)
+- **Layout:**
+  - `station.py`: the shared `StationProfile`
+  - `rubric.py`: Agent 5's rules module, at the root so the Reviewer can share it
+  - `state.py`: `RunState`
+  - `agent1/`: the Orchestrator
+  - `agent2/`: the Agent 2 stub, in its own package so the real Agent 2 drops in
+  - `agent4/`, `agent5/`
+  - `fixtures/`: shared frozen `GridResult`s for ok_600 and ok_3000, plus a freshness test
+- **Dependencies** (in `pyproject.toml`, which replaced `requirements.txt`): `langgraph >=1.2.20,<2`, `langgraph-checkpoint-sqlite >=3.1.3,<4`.
+- **Every agent entry point** takes optional `settings` and `llm` arguments for stand-ins, as Agent 3 does.
+- **Token use** is logged with LangChain's usage-metadata callback, around every agent call, without changing any agent. Stand-in runs log empty token fields.
+- **Phase 3** built the plain-code parts of `agent1/` (`models`, `settings`, `intake`, `routing`, `limits`, `history`, `final_output`, `escalation`) and the `agent2/` stub.
+- **Phase 4** built the graph:
+  - `state.py`: `RunState`, `StopInfo`, `PendingChoice` and `cleared_after`
+  - `agent1/agents.py`: the agents the graph calls, as one replaceable bundle, plus the bounded LLM's question and per-call schema
+  - `agent1/nodes.py`: the node wrappers
+  - `agent1/graph.py`: the graph, the SQLite checkpointer, `run_evaluation` and `resume_evaluation`
+  - **Tests:** 353 offline tests pass (the Orchestrator's own: 143). Agent 3's stand-in checklist: 37/37.
+- **Orchestrator settings:** the `AGENT1_` limits, `AGENT1_RETRY_WAIT_SECONDS`, `AGENT1_ESCALATION_MODEL`, the checkpoint path and the human-checkpoint switch.
+
+## 6. Still to do
+1. ~~**The routing table as code**~~ **Done** (phases 3–4; 2.4).
+2. ~~**The test plan**~~ **Done offline** (phase 4): every route in 2.4 run through the graph with stand-in agents, plus the limits, clearing, escalation, the bounded LLM and resuming from a checkpoint.
+3. ~~**Phase 5**~~ **Done.** The entry point is `python -m agent1.run` (`--demo` / `--bus`, `--form`, `--resume`, `--standin` for a free full run; exit codes 0 completed, 2 stopped, 1 failed). 368 offline tests pass.
+   - **First live run** (2026-11-09, run `20261109T111420Z_46a68d`, `demo_site_a`, 4 × 150 kW `dc_fast`): `completed` on the first attempt, no reruns. **Marginal, limited confidence** (only C-1 fired). Notices `not_reviewed`, `illustrative_mapping`.
+   - **Tokens and cost** (at $2 / $10 per million): Agent 3 634,432 in / 4,992 out, $1.32; Agent 4 $0.02; Agent 5 $0.04; **total $1.38**.
+   - **Fixed after that run** (Agent 5 contract §15): placeholder thermal results no longer drive the verdict; Agent 5's check 7 (rule IDs must have fired); no calculated numbers in sentences; `method="json_schema"` everywhere, with `Point.values` as a list. **Live recheck of Agents 4–5** (`python -m agent1.recheck`, run `20261109T112913Z_aecbe6`): good, limited confidence, no warnings, $0.056. 389 offline tests pass.
