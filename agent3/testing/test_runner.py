@@ -13,17 +13,28 @@ from pathlib import Path
 
 import pytest
 
+from pydantic import ValidationError
+
 from agent3.settings import load_settings
-from agent3.models import ChargerSpec, GridRequest
+from agent3.models import PROCEDURE_VERSION, AgentSubmission, ChargerSpec, GridRequest, GridResult, Limits, Snapshot
+from agent3.compare import build_comparison
 from agent3.runner import AgentRun, ToolCallRecord, preflight_model, run_grid_agent, run_loop, submit_tool_spec
 from agent3.testing import checklist as CL
-from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn
+from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn, _call
 
 HERE = Path(__file__).resolve().parent
 
-S = load_settings()
+REAL = load_settings()
+S = REAL  # replaced below by a copy whose runs go to pytest's temporary folder
 FEEDER = str(S.test_feeder) if S.test_feeder else None
 needs_feeder = pytest.mark.skipif(not FEEDER or not Path(FEEDER).is_file(), reason="AGENT3_TEST_FEEDER not set")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _runs_in_tmp(tmp_path_factory):
+    """Every test run writes to a temporary folder that pytest cleans up, never into the repo's runs/."""
+    global S
+    S = REAL.model_copy(update={"runs_dir": tmp_path_factory.mktemp("runs")})
 
 
 def req(bus="60", kw=600.0, model_file=None):
@@ -251,13 +262,220 @@ def test_relative_runs_dir_resolves_against_root(tmp_path, monkeypatch):
 
 
 def test_bad_server_command_is_reported_clearly():
-    s = load_settings(mcp_command="C:/nope/python.exe")
+    s = S.model_copy(update={"mcp_command": "C:/nope/python.exe"})  # S: runs go to the temp folder
     run = asyncio.run(run_grid_agent(req(), s, llm=NeverSubmits()))
     assert run.result.status == "unexpected_error" and "FLOW_MCP_COMMAND" in run.result.reason
-    s = load_settings(mcp_args=["C:/nope/opendss_mcp.py"])
+    s = S.model_copy(update={"mcp_args": ["C:/nope/opendss_mcp.py"]})
     run = asyncio.run(run_grid_agent(req(), s, llm=NeverSubmits()))
     assert "FLOW_MCP_ARGS" in run.result.reason
 
 
 def test_reset_check_skipped_when_only_one_ok_case_ran(good_run):
     assert CL.check_reset({"ok_600": good_run}) == []
+
+
+def test_test_runs_stay_apart_from_system_runs(good_run, tmp_path):
+    """Checklist sessions go under the real runs/tests/; pytest runs never touch the real runs/."""
+    session = CL.session_dir("standin", REAL)  # path only; nothing is created
+    assert session.parent == REAL.runs_dir / "tests" and session.name.startswith("checklist_standin_")
+    assert good_run.run_dir.name == "agent3" and good_run.run_dir.parent.parent == S.runs_dir
+    assert REAL.runs_dir not in good_run.run_dir.parents
+    s = S.model_copy(update={"mcp_command": "C:/nope/python.exe"})
+    run = asyncio.run(run_grid_agent(req(), s, llm=NeverSubmits(), runs_root=tmp_path))
+    assert run.run_dir.parent.parent == tmp_path
+
+
+# ---------------------------------------------------------------- v0.2.0: synthetic submissions
+
+
+def _snap(**over) -> dict:
+    s = dict(feeder_kw=1000.0, feeder_kvar=300.0, losses_kw=20.0, losses_kvar=40.0, v_max_pu=1.04, v_min_pu=0.96,
+             charger_bus_v_pu={"1": 0.99, "2": 1.0, "3": 0.995}, voltage_violations=[],
+             thermal_violations=[{"element": "line.l1", "loading_pct": 110.0}],
+             regulator_taps={"reg1": 1.0}, capacitor_states={"c1": [1]})
+    s.update(over)
+    return s
+
+
+def _sub(**over) -> dict:
+    """A valid 'ok' submission: l1 made worse (110 -> 115 %), l2 new, node 5.1 a new undervoltage."""
+    d = dict(
+        status="ok",
+        run_facts=dict(procedure_version=PROCEDURE_VERSION, bus_nodes=[1, 2, 3], bus_kv_base_ln=2.4,
+                       charger_kv_ll=2.4 * 3 ** 0.5, charger_name="ev_charger_60", baseline_max_iterations=15,
+                       charger_max_iterations=15, baseline_converged=True, charger_converged=True,
+                       charger_confirmed_in_model=True),
+        baseline=_snap(),
+        with_charger=_snap(feeder_kw=1600.0, feeder_kvar=320.0, losses_kw=30.0, losses_kvar=60.0, v_min_pu=0.94,
+                           charger_bus_v_pu={"1": 0.97, "2": 0.98, "3": 0.975},
+                           voltage_violations=[{"node": "5.1", "kind": "undervoltage", "value_pu": 0.94}],
+                           thermal_violations=[{"element": "line.l1", "loading_pct": 115.0},
+                                               {"element": "line.l2", "loading_pct": 104.0}]),
+        largest_voltage_drop={"node": "5.1", "baseline_pu": 0.96, "with_charger_pu": 0.94},
+        caveats=[{"code": "no_service_transformer", "detail": "Charger modelled directly on bus 60."},
+                 {"code": "assumed_power_factor", "detail": "Charger power factor assumed 1.0."}],
+    )
+    d.update(over)
+    return d
+
+
+def _validate(d: dict) -> AgentSubmission:
+    return AgentSubmission.model_validate(d, context={"limits": Limits()})
+
+
+def _failure_sub(**over) -> dict:
+    d = _sub(status="charger_not_converged", failed_stage="charger_run", reason="with-charger solve did not converge",
+             with_charger=None, largest_voltage_drop=None)
+    d.update(over)
+    return d
+
+
+# ---------------------------------------------------------------- v0.2.0: validators V1-V8
+
+_LOSSES_FELL_TAPS_CHANGED = dict(losses_kw=15.0, regulator_taps={"reg1": 1.00625})
+
+REJECT = {
+    "V1": lambda: _sub(baseline=_snap(feeder_kw=-1.0)),
+    "V2": lambda: _sub(baseline=_snap(charger_bus_v_pu={"1": 1.041, "2": 1.0, "3": 0.995})),
+    "V2_partial": lambda: _failure_sub(baseline=_snap(charger_bus_v_pu={"1": 0.959, "2": 1.0, "3": 0.995})),
+    "V3": lambda: (lambda d: {**d, "baseline": d["with_charger"], "with_charger": d["baseline"]})(_sub()),
+    "V4": lambda: _sub(with_charger={**_sub()["with_charger"], "losses_kw": 15.0}),
+    "V4_caveat": lambda: _sub(with_charger={**_sub()["with_charger"], **_LOSSES_FELL_TAPS_CHANGED}),
+    "V5": lambda: _sub(run_facts={**_sub()["run_facts"], "charger_name": None}),
+    "V6": lambda: _sub(largest_voltage_drop=None),
+    "V7": lambda: _sub(with_charger={**_sub()["with_charger"], "voltage_violations": [
+        {"node": "5.1", "kind": "undervoltage", "value_pu": 0.94},
+        {"node": "5.1", "kind": "undervoltage", "value_pu": 0.94}]}),
+    "V8": lambda: _sub(with_charger={**_sub()["with_charger"], "thermal_violations": [
+        {"element": "line.l1", "loading_pct": 115.0}, {"element": "line.l2", "loading_pct": 100.0}]}),  # exactly at the limit
+}
+
+ACCEPT = {
+    "V1": lambda: _sub(baseline=_snap(losses_kw=0.0)),  # losses >= 0, so 0 is allowed
+    "V2": lambda: _sub(with_charger={**_sub()["with_charger"], "charger_bus_v_pu": {"1": 0.94, "2": 0.98, "3": 1.04}}),
+    "V2_partial": lambda: _failure_sub(),
+    "V3": lambda: _sub(),
+    "V4_caveat": lambda: _sub(with_charger={**_sub()["with_charger"], **_LOSSES_FELL_TAPS_CHANGED},
+                              caveats=_sub()["caveats"] + [{"code": "losses_decreased",
+                                                           "detail": "losses 20.0 -> 15.0 kW; reg1 tap 1.0 -> 1.00625"}]),
+    "V5": lambda: _sub(status="bus_not_found", failed_stage="bus_check", reason="bus '60' not found",
+                       run_facts={"procedure_version": PROCEDURE_VERSION}, baseline=None, with_charger=None,
+                       largest_voltage_drop=None),  # run facts are only required for 'ok'
+    "V6": lambda: _sub(largest_voltage_drop=None, caveats=_sub()["caveats"] + [
+        {"code": "value_unavailable", "detail": "largest_voltage_drop: the with-charger LN table could not be read."}]),
+    "V7": lambda: _sub(),  # line.l1 appears in both snapshots, once in each: not a duplicate
+    "V8": lambda: _sub(with_charger={**_sub()["with_charger"], "thermal_violations": [
+        {"element": "line.l1", "loading_pct": 115.0}, {"element": "line.l2", "loading_pct": 100.0001}]}),
+}
+
+
+@pytest.mark.parametrize("rule", sorted(REJECT))
+def test_validator_rejects(rule):
+    with pytest.raises(ValidationError) as e:
+        _validate(REJECT[rule]())
+    assert rule.split("_")[0] in str(e.value)
+    if rule == "V4_caveat":
+        assert "losses_decreased" in str(e.value)
+    if rule == "V8":
+        assert "line.l2" in str(e.value)
+
+
+@pytest.mark.parametrize("rule", sorted(ACCEPT))
+def test_validator_accepts(rule):
+    _validate(ACCEPT[rule]())
+
+
+# ---------------------------------------------------------------- v0.2.0: build_comparison
+
+
+def _snapshot(**over) -> Snapshot:
+    return Snapshot.model_validate(_snap(**over))
+
+
+def test_build_comparison_threshold_is_strict():
+    lim = Limits()
+    b = _snapshot(thermal_violations=[{"element": "line.a", "loading_pct": 110.0},
+                                      {"element": "line.b", "loading_pct": 110.0}])
+    c = _snapshot(thermal_violations=[{"element": "line.a", "loading_pct": 111.0},    # +1.0 exactly: unchanged
+                                      {"element": "line.b", "loading_pct": 111.5}])   # +1.5: made worse
+    comp = build_comparison(b, c, None, lim)
+    labels = {r.element: r.label for r in comp.violation_table}
+    assert labels == {"line.a": "unchanged", "line.b": "made_worse"}
+    assert comp.largest_voltage_drop is None
+
+
+def test_build_comparison_under_to_over_gives_resolved_and_new():
+    b = _snapshot(voltage_violations=[{"node": "7.1", "kind": "undervoltage", "value_pu": 0.94}], thermal_violations=[])
+    c = _snapshot(voltage_violations=[{"node": "7.1", "kind": "overvoltage", "value_pu": 1.06}], thermal_violations=[])
+    comp = build_comparison(b, c, None, Limits())
+    rows = sorted((r.element, r.kind, r.label) for r in comp.violation_table)
+    assert rows == [("7.1", "overvoltage", "new"), ("7.1", "undervoltage", "resolved")]
+    assert comp.violation_counts == {"new": {"overvoltage": 1}, "resolved": {"undervoltage": 1}}
+
+
+def test_build_comparison_keeps_the_worst_10():
+    c = _snapshot(thermal_violations=[{"element": f"line.x{i}", "loading_pct": 100.0 + i} for i in range(1, 13)])
+    comp = build_comparison(_snapshot(thermal_violations=[]), c, None, Limits())
+    assert comp.violation_counts == {"new": {"thermal": 12}}
+    kept = [r.with_charger_value for r in comp.violation_table]
+    assert len(kept) == 10 and kept == sorted(kept, reverse=True) and min(kept) == 103.0
+
+
+@pytest.fixture(scope="module")
+def good_run_3000():
+    if not FEEDER:
+        pytest.skip("AGENT3_TEST_FEEDER not set")
+    return asyncio.run(run_grid_agent(req(kw=3000.0), S, llm=ProcedureStandIn()))
+
+
+@pytest.mark.parametrize("case", ["ok_600", "ok_3000"])
+def test_build_comparison_reproduces_the_answer_key(case, request):
+    run = request.getfixturevalue("good_run" if case == "ok_600" else "good_run_3000")
+    r = run.result
+    assert r.status == "ok", r.reason
+    comp = build_comparison(r.baseline, r.with_charger, r.largest_voltage_drop, r.request.limits)
+    k = CL.KEY["cases"][case]["comparison"]
+    assert comp.violation_counts == k["violation_counts"]
+    by_label: dict = {}
+    for row in comp.violation_table:
+        by_label.setdefault(row.label, {}).setdefault(row.kind, []).append(row.element)
+    assert {lab: {kind: sorted(els) for kind, els in d.items()} for lab, d in by_label.items()} == k["violations_by_label"]
+    assert abs(comp.delta_feeder_kw - k["delta_feeder_kw"]) <= 1e-3
+    assert {n: t.model_dump() for n, t in comp.tap_changes.items()} == k["tap_changes"]
+    assert comp == r.comparison  # the runner stored the same comparison
+
+
+# ---------------------------------------------------------------- v0.2.0: GridResult and the runner
+
+
+def test_grid_result_json_round_trip():
+    sub = _validate(_sub())
+    gr = GridResult(**sub.model_dump(), comparison=build_comparison(sub.baseline, sub.with_charger,
+                                                                     sub.largest_voltage_drop, Limits()),
+                    request=req(), tool_calls_used=30, submission_attempts=1, llm_model="scripted-standin")
+    assert GridResult.model_validate(gr.model_dump(mode="json")) == gr
+    assert GridResult.model_validate_json(gr.model_dump_json()) == gr
+
+
+class _Submits:
+    """Submits one fixed payload."""
+    model_label = "scripted-standin"
+    def __init__(self, payload): self.payload = payload
+    def bind_tools(self, tools): return self
+    async def ainvoke(self, messages):
+        from langchain_core.messages import AIMessage
+        return AIMessage(content="", tool_calls=[_call("submit_result", **self.payload)])
+
+
+def test_runner_fills_comparison_for_ok():
+    run, _ = loop(_Submits(_sub()))
+    assert run.result.status == "ok" and run.result.comparison is not None
+    assert run.result.comparison.violation_counts == {"new": {"undervoltage": 1, "thermal": 1}, "made_worse": {"thermal": 1}}
+    assert run.result.comparison.delta_feeder_kw == 600.0
+    assert run.result.comparison.largest_voltage_drop.delta_pu == 0.94 - 0.96
+
+
+def test_runner_leaves_comparison_empty_on_failure():
+    run, _ = loop(_Submits(_failure_sub()))
+    assert run.result.status == "charger_not_converged" and run.result.comparison is None
+    assert run.result.baseline is not None

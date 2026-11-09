@@ -25,6 +25,20 @@ from agent3.testing import compare as C  # noqa: E402
 CASES = {"ok_600": ("60", 600.0), "ok_3000": ("60", 3000.0)}
 
 
+def key_snapshot(snap) -> dict:
+    """A Snapshot in the answer key's (unchanged, v0.1.0) format: the violation lists are
+    written as counts, in the place the count fields used to have."""
+    out = {}
+    for k, v in snap.model_dump().items():
+        if k == "voltage_violations":
+            out["voltage_violation_count"] = len(v)
+        elif k == "thermal_violations":
+            out["thermal_violation_count"] = len(v)
+        else:
+            out[k] = v
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--powermcp", required=True, help="Path to the PowerMCP repo root")
@@ -86,7 +100,7 @@ def main():
             "run_facts": {"bus_nodes": b["nodes"][i], "bus_kv_base_ln": b["kv_base"][i], "charger_kv_ll": kv,
                           "baseline_converged": s0["converged"], "charger_converged": s1["converged"]},
             "placeholder_ratings": summ.get("line min norm amps") == summ.get("line max norm amps"),
-            "baseline": b0.model_dump(), "with_charger": b1.model_dump(),
+            "baseline": key_snapshot(b0), "with_charger": key_snapshot(b1),
             "comparison": {"delta_feeder_kw": comp.delta_feeder_kw, "delta_losses_kw": comp.delta_losses_kw,
                            "charger_bus_delta_v_pu": comp.charger_bus_delta_v_pu,
                            "tap_changes": {k: v.model_dump() for k, v in comp.tap_changes.items()},

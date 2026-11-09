@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import SettingsConfigDict
 
 import config
@@ -18,6 +18,12 @@ from config import FlowSettings
 
 class Agent3Settings(FlowSettings):
     model_config = SettingsConfigDict(**FlowSettings.model_config, populate_by_name=True)
+
+    # --- LLM: AGENT3_LLM_MODEL if set, otherwise the system-wide FLOW_LLM_MODEL (first match wins) ---
+    llm_model: str = Field(
+        default=FlowSettings.model_fields["llm_model"].default,
+        validation_alias=AliasChoices("AGENT3_LLM_MODEL", "FLOW_LLM_MODEL"),
+    )
 
     # --- Agent rules ---
     max_tool_calls: int = Field(default=40, validation_alias="AGENT3_MAX_TOOL_CALLS")

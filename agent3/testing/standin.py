@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 from typing import Generator
 
 from langchain_core.messages import AIMessage, ToolMessage
@@ -104,7 +105,7 @@ class ProcedureStandIn(_GeneratorStandIn):
         if not {1, 2, 3} <= set(nodes):
             yield fail("phase_mismatch", "bus_check", f"bus '{bus}' has nodes {nodes}; a 3-phase charger needs 1, 2, 3")
             return
-        kv = C.charger_kv_ll(buses["kv_base"][i])
+        kv = buses["kv_base"][i] * math.sqrt(3)  # unrounded, as SKILL.md v0.2.0 says
         facts["charger_kv_ll"] = kv
         regs = (yield _call("get_regcontrols_records"))["transformer"]
         pd = yield _call("get_pd_elements_records")
@@ -134,12 +135,15 @@ class ProcedureStandIn(_GeneratorStandIn):
         facts.update(charger_converged=s["converged"], charger_max_iterations=15)
         b1, viol1, ln1 = yield from self._record(bus, regs, caps, lim)
 
-        # 9-10. Compare and submit
-        comp = C.compare(b0, b1, viol0, viol1, ln0, ln1, lim)
+        # 9. Largest voltage drop (raw values only; the runner's code computes the comparison)
+        drop = C.compare(b0, b1, viol0, viol1, ln0, ln1, lim).largest_voltage_drop
+        # 10. Submit
         caveats.append({"code": "no_service_transformer", "detail": f"Charger modelled directly on bus {bus}."})
         caveats.append({"code": "assumed_power_factor", "detail": f"Charger power factor assumed {req.charger.power_factor}."})
         yield _call("submit_result", status="ok", run_facts=facts, caveats=caveats,
-                    baseline=b0.model_dump(), with_charger=b1.model_dump(), comparison=comp.model_dump())
+                    baseline=b0.model_dump(), with_charger=b1.model_dump(),
+                    largest_voltage_drop={"node": drop.node, "baseline_pu": drop.baseline_pu,
+                                          "with_charger_pu": drop.with_charger_pu})
 
     def _record(self, bus, regs, caps, lim):
         summary = yield _call("get_results_summary_records")

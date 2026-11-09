@@ -1,7 +1,9 @@
 """Test-only helpers: turn PowerMCP tool payloads into the Agent 3 output models.
 
 Used by the answer-key generator (reference.py) and the scripted stand-in agent
-(standin.py). NOT used by Agent 3 itself: the LLM does this arithmetic.
+(standin.py). NOT used by Agent 3 itself. Since v0.2.0 Agent 3 computes the
+comparison in agent3/compare.py; this module stays an INDEPENDENT reference
+implementation (neither imports the other), so the two check each other.
 """
 
 from __future__ import annotations
@@ -59,7 +61,8 @@ def snapshot(summary: dict, volt: dict, therm: dict, ln_table: dict, bus: str,
         losses_kw=summary["P losses (kW)"][0], losses_kvar=summary["Q losses (kvar)"][0],
         v_max_pu=summary["max voltage (pu)"][0], v_min_pu=summary["min voltage (pu)"][0],
         charger_bus_v_pu={k[4:]: v for k, v in ln_table[bus].items()},
-        voltage_violation_count=len(volt), thermal_violation_count=len(therm),
+        voltage_violations=[{"node": el, "kind": kind, "value_pu": v} for (el, kind), v in volt.items()],
+        thermal_violations=[{"element": el, "loading_pct": v} for (el, _), v in therm.items()],
         regulator_taps=taps, capacitor_states=cap_states,
     )
 

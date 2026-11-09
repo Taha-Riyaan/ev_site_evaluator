@@ -6,7 +6,10 @@ How it works:
 - PowerMCP via `langchain-mcp-adapters` with ONE stateful session per run (the
   adapter is stateless by default, which would lose the loaded circuit between calls).
 - The run ends when the LLM calls `submit_result`, whose arguments are validated
-  against `AgentSubmission`. Invalid → errors go back to the LLM.
+  against `AgentSubmission` (with the request's limits as validation context).
+  Invalid → errors go back to the LLM.
+- On a valid `ok` submission, code computes the comparison from the two snapshots
+  (`agent3/compare.py`) and stores it in `GridResult.comparison`.
 - One shared attempt counter (3) for failed submissions.
 - One reminder if the LLM stops without submitting, then a failure result.
 - Hard cap of 40 tool calls (submit_result included) → `step_limit_reached`.
@@ -36,6 +39,7 @@ from pydantic import ValidationError
 from config import FILTER_SCRIPT
 from agent3.settings import Agent3Settings, load_settings
 from agent3.models import PROCEDURE_VERSION, AgentSubmission, GridRequest, GridResult, RunFacts
+from agent3.compare import build_comparison
 
 SUBMIT_TOOL = "submit_result"
 
@@ -258,7 +262,7 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
             if tc["name"] == SUBMIT_TOOL:
                 n_submits += 1
                 try:
-                    sub = AgentSubmission.model_validate(tc["args"])
+                    sub = AgentSubmission.model_validate(tc["args"], context={"limits": request.limits})
                 except ValidationError as e:
                     failed_submits += 1
                     errors = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())
@@ -273,8 +277,20 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                         tool_call_id=tc["id"], name=SUBMIT_TOOL))
                     continue
                 run.tool_calls.append(ToolCallRecord(n_calls, SUBMIT_TOOL, {}, True, 0, "accepted"))
-                return finish(GridResult(**sub.model_dump(), request=request, tool_calls_used=n_calls,
-                                         submission_attempts=n_submits, llm_model=settings.llm_model))
+                runner_fields = dict(request=request, tool_calls_used=n_calls,
+                                     submission_attempts=n_submits, llm_model=settings.llm_model)
+                comparison = None
+                if sub.status == "ok":
+                    try:
+                        comparison = build_comparison(sub.baseline, sub.with_charger,
+                                                      sub.largest_voltage_drop, request.limits)
+                    except Exception as e:  # the validators should have caught anything that lands here
+                        reason = " ".join(f"comparison failed: {type(e).__name__}: {e}".split())
+                        log("comparison_error", reason)
+                        partial = {**sub.model_dump(), "status": "unexpected_error",
+                                   "failed_stage": "submission", "reason": reason}
+                        return finish(GridResult(**partial, **runner_fields))
+                return finish(GridResult(**sub.model_dump(), comparison=comparison, **runner_fields))
 
             tool = tools_by_name.get(tc["name"])
             if tool is None:
@@ -300,19 +316,25 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
 # --------------------------------------------------------------------------
 
 
+def utc_stamp() -> str:
+    """Sortable, Windows-safe UTC time, e.g. 20261109T034149Z."""
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
 async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings] = None, llm=None,
-                         run_id: Optional[str] = None) -> AgentRun:
+                         run_id: Optional[str] = None, runs_root: Optional[Path] = None) -> AgentRun:
     """Run Agent 3 for one request. Starts its own PowerMCP OpenDSS server and session.
 
     `run_id` is the system run's ID (the orchestrator passes it); one is generated if not given.
-    Logs go to runs/<run_id>/agent3/.
+    Logs go to <runs_root>/<run_id>/agent3/, where runs_root defaults to settings.runs_dir.
+    The checklist passes its own session folder, so test runs stay apart from system runs.
     """
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools
 
     settings = settings or load_settings()
-    run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:6]
-    run_dir = Path(settings.runs_dir) / run_id / "agent3"
+    run_id = run_id or utc_stamp() + "_" + uuid.uuid4().hex[:6]
+    run_dir = Path(runs_root or settings.runs_dir) / run_id / "agent3"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_file = (run_dir / "transcript.jsonl").open("a", encoding="utf-8")
 

@@ -2,7 +2,7 @@
 
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · prototype spec v0.1.0
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12)
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -20,13 +20,14 @@ This is the complete record of what was decided for Agent 3, what has been built
   2. a typed output it must complete (`submit_result`, validated by Pydantic)
   3. independent checks downstream in the Result Checker
 - **One owner per check.** For example, "a baseline exists" belongs to the Result Checker. Agent 3 has no separate code guard for it.
+- **From v0.2.0 (section 12): Agent 3 owns internal consistency** (is the submission consistent with itself?). The Result Checker owns plausibility (do the numbers fit the physics?).
 
 ## 2. Files built (prototype v0.1.0)
 
 | File | What it is |
 |---|---|
 | `SKILL.md` | The procedure, in Agent Skills format (YAML frontmatter plus markdown). It's loaded **in full** as Agent 3's system prompt, so it works with any provider. It contains 8 rules, 10 mandatory steps, the recovery rules and the failure submissions. |
-| `models.py` | The Pydantic input and output models. **Input:** `GridRequest` (`ChargerSpec`, `Limits`). **What the LLM submits:** `AgentSubmission` (the `submit_result` tool's input schema, about 2.7k tokens). **What Agent 3 returns:** `GridResult` (the submission plus fields only the runner fills in). |
+| `models.py` | The Pydantic input and output models. **Input:** `GridRequest` (`ChargerSpec`, `Limits`). **What the LLM submits:** `AgentSubmission` (the `submit_result` tool's input schema: 8,971 characters in v0.2.0, roughly 2.3k tokens; v0.1.0 was 10,615 characters). **What Agent 3 returns:** `GridResult` (the submission plus fields only the runner fills in). |
 
 **Built in the second pass (runner and tests, 2026-11-02):**
 
@@ -38,7 +39,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 | `run_case.py` | Runs one case from the command line |
 | `testing/checklist.py` | The test checklist: 5 cases plus a reset check (37 checks), scored against `testing/answer_key.json` |
 | `testing/reference.py` | Generates the answer key independently, by calling the PowerMCP functions directly with no LLM |
-| `testing/test_runner.py` | 23 offline tests |
+| `testing/test_runner.py` | Offline tests: 23 in v0.1.0, 53 now |
 | `testing/standin.py` | Scripted stand-ins for the LLM |
 | `README.md` | Setup and run instructions |
 
@@ -59,7 +60,9 @@ See section 9 for what was tested and found.
 - **The charger description comes from the orchestrator,** built from the user's station profile.
 - **Prototype charger:** three-phase, wye, **constant power** (`model=1`), **power factor 1.0** set explicitly (the OpenDSS default of 0.88 is a generic mixed-load value).
 - **kV:** Agent 3 reads it from the model (`get_buses_records`), not from the input. **`kv_base` is line-to-neutral**, so a three-phase charger takes kV = `kv_base × √3`. This was verified: 2.4018 → 4.16 kV.
-- **Voltage band:** 0.95–1.05 pu, line-to-neutral, from configuration. It's passed to the tools every time. Basis: ANSI C84.1 Range A (sources in section 11).
+- **Voltage band:** 0.95–1.05 pu, line-to-neutral, from configuration. It's passed to the tools every time.
+  - **The main basis** is the NY DPS interconnection study criteria: overvoltage < 105% and undervoltage > 95% at primary nodes (section 11).
+  - **On ANSI C84.1:** the familiar 0.95–1.05 ("Range A") is ANSI's band for **120–600 V service**. For service above 600 V, ANSI's Range A is 97.5–105% (Pacific Power handbook, section 11). So ANSI supports the band only indirectly at primary nodes. *(Basis corrected 2026-11-08.)*
 - **Thermal limit:** 100% of the **normal** rating (`norm_amps`, also the tool's default).
 - **Charger name:** supplied by the orchestrator. If it's missing, Agent 3 uses `ev_charger_<bus>`. If the name is already taken, Agent 3 adds `_2`, `_3`, … and records a caveat.
 
@@ -87,6 +90,7 @@ See section 9 for what was tested and found.
 - **No submission:** if the LLM stops without calling `submit_result`, it gets one reminder (cheap), then the run returns a failure status.
 
 ### 3.5 Output (`AgentSubmission` → `GridResult`)
+*(Since v0.2.0, the snapshots hold **full violation lists** instead of counts, and the `comparison` is **computed by code** and sits in `GridResult` rather than being submitted by the LLM. See section 12.)*
 - **`status`:**
   - `ok`
   - the failures: `model_not_found`, `compile_failed`, `bus_not_found`, `phase_mismatch`, `charger_add_failed`, `base_not_converged`, `charger_not_converged`, `unexpected_error`
@@ -102,9 +106,9 @@ See section 9 for what was tested and found.
   - feeder kW and kvar, and losses
   - minimum and maximum voltage, **values only** (no location)
   - the charger bus's voltage per node
-  - violation counts
+  - full violation lists (since v0.2.0; previously counts)
   - regulator taps and capacitor states
-- **`comparison`:**
+- **`comparison`** (computed by code since v0.2.0):
   - the changes in feeder kW and kvar and in losses
   - the voltage change at the charger bus
   - the largest voltage drop on the feeder
@@ -144,6 +148,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
 - **Never write a number that didn't come from a tool.**
 - **Prefer the small tools.**
 - **The placeholder-ratings caveat.** Test feeders often leave line ratings out, and OpenDSS then fills in 400 A. On the 13-bus, the trunk carries about 592 A, which shows as about 148% "overload". On the 123-bus, five lines are "over" their rating at baseline. Those thermal violations are artifacts of missing data, and Agents 4 and 5 shouldn't treat them as real.
+- **From v0.2.0: copy values exactly as the tool returned them. No rounding** (section 12).
 
 ### 3.7 Runtime (built; see section 9)
 - **The loop is plain Python, not LangGraph:** model → tools → model.
@@ -154,6 +159,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
 - **LLM:** LangChain `init_chat_model`, with the model chosen in configuration. Start with `anthropic:claude-sonnet-5-5`. **API key only**, from the project `.env`.
   - Not a system-wide `ANTHROPIC_API_KEY`: Claude Code would then bill your usage to the API instead of your Pro plan.
   - The Pro account can't be used: LangChain needs an API key.
+  - **From v0.2.0:** a system-wide model (`FLOW_LLM_MODEL`) plus an optional per-agent override (`AGENT3_LLM_MODEL`). No effort setting for now (section 12).
 - **PowerMCP:**
   - **The bridge:** `langchain-mcp-adapters` wraps PowerMCP's 55 tools for the LLM and passes calls through. It's still PowerMCP doing the work.
   - **Launch:** Agent 3 launches **its own OpenDSS server per run** (stdio). The command and `POWERIO_MCP_ALLOWED_ROOTS` come from configuration (portable).
@@ -170,7 +176,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
    - **`AgentSubmission`** is what the LLM fills in.
    - **`GridResult`** adds the request echo, the tool-call count, the submission attempts and the model ID. **The runner fills these in, so the LLM can't misreport them.**
    - The runner can also build a `GridResult` itself, for `step_limit_reached` or when nothing was submitted.
-3. **The validators check each label against its threshold.** E.g. a row marked `unchanged` that got worse by more than the threshold is rejected, and the error tells the LLM which label to use. This partly addresses the risk of the LLM doing the comparison arithmetic (section 6.3). It catches mislabels and inconsistencies, **not copying errors**.
+3. **The validators check each label against its threshold.** E.g. a row marked `unchanged` that got worse by more than the threshold is rejected, and the error tells the LLM which label to use. This partly addresses the risk of the LLM doing the comparison arithmetic (section 6.3). It catches mislabels and inconsistencies, **not copying errors**. *(From v0.2.0 the labels are computed by code, and these validators stay as a safety check on that code's output; section 12.)*
 4. **Caveats are coded** (code plus detail) rather than free text, so later agents and code can act on them.
 5. **A missing model file is detected through the model summary.** `compile_opendss_file` reports success even when the file doesn't exist (OpenDSS only prints "not found" on the server's stdout). So step 1 checks `get_model_summary_records`: 0 buses → `model_not_found`.
 6. **The charger bus's voltage comes from the LN voltage table.** `get_element_data` on a load returns its properties but no voltages, which was checked. The table is about 9k characters on the 123-bus, and it's also needed for the largest voltage drop.
@@ -221,6 +227,7 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 - **Recovery:** the full set of allowed recovery actions and attempt limits. Tonight's are placeholders.
 
 ### 6.3 The LLM doing the comparison arithmetic (known prototype limitation)
+- **Decided 2026-11-08:** the comparison, labels and counts move into code (section 12). Copying errors remain until the wrapper stage.
 - **Risks:**
   - misaligned rows
   - labels wrong near the thresholds
@@ -252,6 +259,7 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 - ~~**OpenDSS prints to stdout.**~~ **Confirmed and fixed** with `mcp_stdio_filter.py` (section 9).
 - **Prompt caching** to cut the cost of long runs: about $2.85 per OK run as measured (section 9).
 - **Cost of `get_pd_elements_records`:** it's used only to find capacitor names, and it returns every element (about 12k characters on the 123-bus). A cheaper lookup would help on larger feeders.
+- **A provenance check (later):** code confirms that every submitted number appears in a logged tool result (from the transcript), and sends any miss back to the LLM. It's a cheap way to catch copying errors before the wrapper exists.
 
 ## 7. Verified tool behaviour (123-bus and 13-bus, 2026-11-02)
 
@@ -281,24 +289,34 @@ Also: the violation tools default to **0.95 / 1.05** in the current source, alth
    - Run the **free** tests first: `pytest` and `checklist.py --mode standin`.
    - Then run the live checklist, starting with `--cases ok_600`.
 2. **Read the live transcripts** (`runs/<id>/transcript.jsonl`) to see how the LLM actually follows the procedure: which steps it skips, merges or repeats, and whether its numbers match.
-3. **Open item: the two 123-bus baselines** (section 10).
-4. **Wrapper stage** (section 6.5).
+3. ~~**Open item: the two 123-bus baselines**~~ **Closed 2026-11-08** (section 10).
+4. ~~**The v0.2.0 changes**~~ **Done 2026-11-08** (section 12). The live `ok_600` run passed 11/11. Optional: the remaining live cases (`ok_3000`, `bad_bus`, `phase_bus`, `missing_file`).
+5. **Wrapper stage** (section 6.5).
 
 ## 9. Runner and checklist: what was built, tested and found (2026-11-02)
 
 ### How to run it
-From the `agent3` folder, with the Agent 3 environment active (setup in `README.md`):
+With the Agent 3 environment active (setup in `README.md`). **Since the restructure, the commands run from the repo root as modules.** The first two below are the verified v0.2.0 forms; the others are the v0.1.0 forms, so check `README.md` for their current equivalents.
 
 | Command | What it does | Cost |
 |---|---|---|
-| `python -m pytest testing\test_runner.py -q` | Offline tests (23) | free |
-| `python testing\checklist.py --mode standin` | Full checklist with the scripted stand-in (tests the plumbing) | free |
+| `python -m pytest agent3/testing -q` | Offline tests (53) | free |
+| `python -m agent3.testing.checklist --mode standin` | Full checklist with the scripted stand-in (tests the plumbing) | free |
 | `python testing\checklist.py --mode live --cases ok_600` | One live case with Claude | ~$3 |
 | `python testing\checklist.py --mode live --cases ok_3000 bad_bus phase_bus missing_file` | The remaining live cases | ~$3.50 |
 | `python testing\checklist.py --mode live` | All 5 cases plus the reset check | ~$6–7 |
 | `python run_case.py --bus 60 --kw 600` | One run by hand; prints a summary and the run folder | ~$3 |
 
-Reports are written to `runs\checklist_*.md` / `.json`, and each run's transcript to `runs\<id>\transcript.jsonl`.
+**Where runs go** (since 2026-11-08; `runs/` is ignored by git):
+
+| Folder | What's in it |
+|---|---|
+| `runs/<run_id>/agent3/` | **System runs** (e.g. `run_case`), with `transcript.jsonl` |
+| `runs/tests/checklist_<mode>_<stamp>/` | **One checklist session:** `report.md`, `report.json` and its case runs |
+| `runs/tests/pytest/` | Older pytest runs, moved here on 2026-11-08. New pytest runs go to pytest's temporary folder (`tmp_path_factory`) and are cleaned up automatically |
+| `runs/archive/v0.1.0/` | The old `agent3/runs/`, moved untouched |
+
+Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optional `runs_root`, which defaults to `runs/`.
 
 **Test cases:**
 
@@ -374,21 +392,90 @@ Reports are written to `runs\checklist_*.md` / `.json`, and each run's transcrip
 6. **Each run gets its own folder**, `runs/<run_id>/`, holding a transcript of every model turn and tool call. The checklist's allowed-tools check reads from it. This is a log only, not the wrapper.
 
 ## 10. Open items
-- **The two 123-bus baselines** (raise with Taha):
-  - **Taha's standalone run** used `Run_IEEE123Bus.DSS`. Its final solve fixes the regulator taps at the published IEEE values (+7, −1, 0, −1, +8, +1, +5): 3,621.6 kW, 1,323.9 kvar, 95.3 kW losses, 0.9858–1.0437 pu.
-  - **PowerMCP and Agent 3** compile `IEEE123Master.dss` with free regulators (reg1a settles at +6): 3,615.2 kW, 1,311.5 kvar, 96.0 kW, 0.9792–1.0500 pu.
-  - Both were reproduced exactly, which explains the "unexplained tap difference" from the chat "Taha learns OpenDSS power flow basics".
-  - **Still to decide:** what to do with it, e.g. use the fixed-tap run as a correctness check of PowerMCP.
+- ~~**The two 123-bus baselines**~~ **Closed 2026-11-08 (Taha's decision): keep free regulators** (`IEEE123Master.dss`, Static control) **as the study baseline.**
+  - **Reason:** the 123-bus is only a test feeder. On a real feeder there's no published ground truth, only the calculated baseline. So checking plausibility (Agent 4) is the safeguard, not matching a published solution. The fixed-tap IEEE solution isn't used as a check.
+  - **The facts, kept for the record:**
+    - **Taha's standalone run** used `Run_IEEE123Bus.DSS`, which fixes the taps at the published IEEE values (+7, −1, 0, −1, +8, +1, +5): 3,621.6 kW, 1,323.9 kvar, 95.3 kW losses, 0.9858–1.0437 pu.
+    - **PowerMCP and Agent 3**, with free regulators (reg1a settles at +6): 3,615.2 kW, 1,311.5 kvar, 96.0 kW, 0.9792–1.0500 pu.
+    - Both were reproduced exactly.
 - **The 600 kW answer-key difference** from the old blind test is fully explained by its power factor of 0.98. The **3 MW** difference is not: it gives +3,260.7 kW at power factor 0.98, against +3,355 kW in the old key, so that case differed in some other way.
 
 ## 11. References
-- **ANSI C84.1 Range A (0.95–1.05 pu):**
-  - NY DPS interconnection study criteria (overvoltage < 105%, undervoltage > 95%, at primary nodes, compared with and without the new system, regulators in service): https://dps.ny.gov/itwg-cesir-analysis-evaluation-initiative-v5-industry-followup
+- **The 0.95–1.05 pu band:**
+  - **Main basis:** the NY DPS interconnection study criteria (overvoltage < 105%, undervoltage > 95%, at primary nodes, compared with and without the new system, regulators in service): https://dps.ny.gov/itwg-cesir-analysis-evaluation-initiative-v5-industry-followup
+  - **ANSI C84.1, 120–600 V service:** Range A 114–126 V, Range B 110–127 V on a 120 V base. Quoted from C84.1-2011 in USDA RUS Bulletin 1724D-113: https://rd.usda.gov/sites/default/files/UEP_Bulletin_1724D-113.pdf
+  - **ANSI C84.1, service above 600 V** (2.4–34.5 kV): Range A 97.5–105%, Range B 95–105.8%. Pacific Power Engineering Handbook 1C.2.1: https://www.pacificpower.net/content/dam/pcorp/documents/en/pp-rmp/power-quality-standards/1C_2_1_PF.pdf
   - Vermont Electric Cooperative planning criteria (114 V = 0.95 pu, 126 V = 1.05 pu): https://vermontelectric.coop/client_media/files/VEC_Planning_Criteria_07122024.pdf
   - Sandia (OSTI 1107705), an OpenDSS hosting-capacity study using ANSI Range A and 100% of the normal line rating: https://www.osti.gov/servlets/purl/1107705
-  - USDA RUS Bulletin 1724D-113 (quotes C84.1-2011; covers primary distribution voltages): https://rd.usda.gov/sites/default/files/UEP_Bulletin_1724D-113.pdf
   - PG&E, Voltage Tolerance: https://PGE.com/assets/pge/docs/contact-us/report-an-issue/Voltage_Tolerance.pdf
 - **OpenDSS Load properties** (`conn` defaults to wye; `model=1` constant power is the default; `Vminpu` / `Vmaxpu` revert the load to constant impedance): https://opendss.epri.com/Properties7.html
 - **Agent Skills format:** agentskills.io (open standard, December 2025).
 - **LangChain MCP adapters, stateful sessions:** https://docs.langchain.com/oss/python/langchain/mcp
 - **Claude API pricing:** https://platform.claude.com/docs/en/about-claude/pricing
+
+## 12. Changes in v0.2.0 (decided and made 2026-11-08)
+
+They were made by a Claude Code agent from the prompt `agent3_v0.2.0_changes_prompt.md`, before Agent 4 is built.
+
+**Verified (free checks only, no LLM call):**
+- **`pytest`:** 52 passed. This includes `build_comparison` reproducing the answer key's counts, labels, feeder-kW change and tap changes for both 600 kW and 3 MW, independently of the test-side reference, and the stand-in's real 123-bus submissions passing V1–V8.
+- **The stand-in checklist:** 37/37, with a clean exit.
+- **The `submit_result` schema:** 10,615 → 8,971 characters, about 15% smaller.
+- **The first live run under v0.2.0** (`ok_600`, `claude-sonnet-5-5`): **11/11**, with 32 tool calls in **10 model turns** (the LLM batches calls), 1 submission and no validation rejections.
+  - **Values were copied at full precision.**
+  - **Thermal %** was taken as the highest across terminals, as the procedure says.
+  - **The charger kV of 4.16 is exact,** not rounded: `kv_base` is 4.16/√3.
+- **Found in that run's transcript:**
+  - **The transcript keeps only the first 4,000 characters of each tool result** (the full size is recorded in `result_chars`). A later provenance check (section 6.6) can't use it as it stands, because large results are cut off.
+  - **The biggest results:**
+
+| Tool | Characters |
+|---|---|
+| `get_buses_records` | 48,662 (the 21k estimate in section 7 was too low) |
+| `get_pd_elements_records` | 27,752 |
+| `get_current_loading_percent_records` | 26,838, read twice |
+| `get_voltage_mag_ln_nodes_records` | 12,115, read twice |
+
+  - **In total,** the run received about 191k characters of tool output. These are the targets for the wrapper stage and for prompt caching.
+
+- **Later on 2026-11-08:** test runs were separated from system runs (section 9). One new test checks the separation, making **53**. pytest and the stand-in checklist (37/37) both passed after the change.
+
+**Found during the change:**
+- The restructure had dropped `import sys` from `checklist.py`. Earlier stand-in runs printed 37/37 and then crashed on exit. It's fixed now.
+- V2 needed no tolerance: the summary min/max and the LN table use the same per-node voltages. The tightest margin in the reference data is 0.0023 pu.
+- `AGENT3_LLM_MODEL` didn't work before v0.2.0. It does now.
+- The test-side reference `compare.py` still rounds the charger kV. It's frozen behind the answer key, and K05 allows ±0.01.
+- **The agent's own choices:**
+  - all validation errors are reported in one message
+  - V8 reads the limits from the validation context, or from `request` when a result is loaded from JSON
+  - a `GridResult` validator requires a comparison if and only if the status is `ok`
+  - if the comparison code fails, the partial results are kept
+
+**What changed.** The principle: the LLM stays the **operator and investigator**. It runs the procedure, chooses which tools to read, works out the charger kV, handles recovery, digs into odd results, decides failure status, stage and reason, and writes the caveats. Code becomes the **calculator and auditor**: changes, labels, counts and consistency checks.
+
+1. **No rounding.** Values are copied exactly as the tools return them. This removes the "round to 4 decimals" instruction for `charger_kv_ll`.
+2. **Full violation lists in each snapshot,** replacing the LLM-written counts and table:
+   - **voltage:** node, kind, value
+   - **thermal:** element, % loading
+3. **The comparison is computed by code** from the two snapshots:
+   - the changes in feeder kW, kvar and losses
+   - the change in charger-bus voltage
+   - tap and capacitor changes
+   - labels, counts, and the worst 10 per label and kind
+
+   The LLM still reports the **largest voltage drop** (node, baseline V and with-charger V) from the two LN tables; code computes the difference.
+4. **Internal-consistency validators move into Agent 3.** Errors go back to the LLM inside its 3 attempts:
+   - **Signs:** feeder kW > 0 and losses ≥ 0.
+   - **Charger-bus voltage within range:** min V ≤ every charger-bus node V ≤ max V.
+   - **Swap check:** feeder kW rose with the charger.
+   - **Losses rose,** unless taps or capacitors changed. Then a new `losses_decreased` caveat is required.
+   - **Required run facts** are filled in for `ok`. A missing largest drop needs a `value_unavailable` caveat.
+   - **Each listed violation is actually outside its limit,** with no duplicates.
+5. **Settings:** `FLOW_LLM_MODEL` system-wide, with `AGENT3_LLM_MODEL` as an optional override. No effort setting.
+6. **The procedure version** goes to 0.2.0.
+7. **`SKILL.md`'s intro** now says "…solve again; the comparison is computed by code".
+
+**Not in v0.2.0:**
+- the C06 field (the largest relative voltage change; deferred with Agent 4's C06)
+- the provenance check (section 6.6)
+- the wrapper (section 6.5)

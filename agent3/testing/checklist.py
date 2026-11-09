@@ -7,7 +7,8 @@ answer key (testing/answer_key.json, made by testing/reference.py).
     python -m agent3.testing.checklist --mode standin   # scripted stand-in, no API key (tests the plumbing only)
     python -m agent3.testing.checklist --mode live --cases ok_600 bad_bus
 
-Writes a Markdown and JSON report to the runs folder.
+Writes everything to one session folder, runs/tests/checklist_<mode>_<stamp>/:
+report.md, report.json and the case runs (<run_id>/agent3/...).
 """
 
 from __future__ import annotations
@@ -15,12 +16,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agent3.settings import load_settings
 from agent3.models import ChargerSpec, GridRequest
-from agent3.runner import AgentRun, run_grid_agent
+from agent3.runner import AgentRun, run_grid_agent, utc_stamp
 
 HERE = Path(__file__).resolve().parent
 
@@ -161,7 +163,13 @@ def make_request(case: str, settings) -> GridRequest:
                                "thermal_limit_pct": settings.thermal_limit_pct})
 
 
-async def run_cases(cases: list[str], mode: str, settings) -> dict:
+def session_dir(mode: str, settings) -> Path:
+    """One folder per checklist session, kept apart from system runs: runs/tests/checklist_<mode>_<time>/."""
+    return Path(settings.runs_dir) / "tests" / f"checklist_{mode}_{utc_stamp()}"
+
+
+async def run_cases(cases: list[str], mode: str, settings, out: Path) -> dict:
+    """Each case runs into <out>/<run_id>/agent3/; the report lists which run is which case."""
     runs = {}
     for case in cases:
         llm = None
@@ -169,7 +177,7 @@ async def run_cases(cases: list[str], mode: str, settings) -> dict:
             from agent3.testing.standin import ProcedureStandIn
             llm = ProcedureStandIn()
         print(f"running {case} ...", flush=True)
-        runs[case] = await run_grid_agent(make_request(case, settings), settings, llm=llm)
+        runs[case] = await run_grid_agent(make_request(case, settings), settings, llm=llm, runs_root=out)
     return runs
 
 
@@ -182,23 +190,23 @@ def evaluate(runs: dict) -> list[tuple]:
     return rows
 
 
-def report(rows: list[tuple], runs: dict, mode: str, settings) -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out = Path(settings.runs_dir) / f"checklist_{mode}_{stamp}"
+def report(rows: list[tuple], runs: dict, mode: str, settings, out: Path) -> Path:
+    """Writes <out>/report.md and <out>/report.json next to the case folders."""
+    out.mkdir(parents=True, exist_ok=True)
     passed = sum(r[3] for r in rows)
-    lines = [f"# Agent 3 checklist ({mode}) {stamp}", "",
+    lines = [f"# Agent 3 checklist ({mode}) {out.name.rsplit('_', 1)[-1]}", "",
              f"Model: `{settings.llm_model if mode == 'live' else 'scripted stand-in'}` · **{passed}/{len(rows)} checks passed**", "",
              "| Case | ID | Check | Result | Observed |", "|---|---|---|---|---|"]
     for case, cid, desc, ok, obs in rows:
         lines.append(f"| {case} | {cid} | {desc} | {'PASS' if ok else '**FAIL**'} | {str(obs).replace('|', '/')[:300]} |")
     lines += ["", "Run folders (transcripts):"] + [f"- {c}: `{r.run_dir}`" for c, r in runs.items()]
-    out.with_suffix(".md").write_text("\n".join(lines), encoding="utf-8")
-    out.with_suffix(".json").write_text(json.dumps(
+    (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    (out / "report.json").write_text(json.dumps(
         {"mode": mode, "passed": passed, "total": len(rows),
          "checks": [dict(zip(("case", "id", "check", "pass", "observed"), r)) for r in rows],
          "results": {c: r.result.model_dump(mode="json") for c, r in runs.items()}}, indent=2, default=str))
     print("\n".join(lines))
-    return out.with_suffix(".md")
+    return out / "report.md"
 
 
 def main():
@@ -207,9 +215,10 @@ def main():
     ap.add_argument("--cases", nargs="*", default=CASE_ORDER, choices=CASE_ORDER)
     a = ap.parse_args()
     settings = load_settings()
-    runs = asyncio.run(run_cases(a.cases, a.mode, settings))
+    out = session_dir(a.mode, settings)
+    runs = asyncio.run(run_cases(a.cases, a.mode, settings, out))
     rows = evaluate(runs)
-    path = report(rows, runs, a.mode, settings)
+    path = report(rows, runs, a.mode, settings, out)
     print(f"\nReport: {path}")
     sys.exit(0 if all(r[3] for r in rows) else 1)
 

@@ -35,7 +35,7 @@ Hub and spoke. Agent 1 routes everything. The other agents never talk to each ot
 | 6 | Reviewer | Checks the interpretation against the data and fixed rules |
 
 - **Settled:** location validity is Agent 2's job. Agent 3 does not concern itself with it and assumes it receives a valid, resolved bus.
-- Agent 3's internal design is **not** being worked on yet.
+- **Agent 3 is designed and built** (prototype v0.1.0, 2026-11-02) as an **LLM-led agent**: it follows a written procedure (`SKILL.md`) using PowerMCP's tools and ends with a typed `submit_result`. The full record is in `claude/Agent3_Grid_Agent_Record.md`. *(Updated 2026-11-08 with Taha's permission.)*
 
 ## 3. Decisions made
 
@@ -121,7 +121,7 @@ The real Con Ed capacity data could still serve as a screening layer or cross-ch
 
 | Topic | Question |
 |---|---|
-| Agent 3 | Pure Python or an AI agent? This also decides whether the layer that diverts MCP output to disk (§3.7) is needed |
+| Agent 3 | ~~Pure Python or an AI agent?~~ **Resolved 2026-11-08: an LLM-led agent** (see §2 and `claude/Agent3_Grid_Agent_Record.md`). The layer that diverts MCP output to disk (§3.7) is therefore needed. It's planned as Agent 3's wrapper stage and not built yet. *(Updated with Taha's permission.)* |
 | Routing | Details of the hybrid approach: which paths are coded and when the LLM is consulted |
 | LLM per agent | Same model for every agent, or different models by task? |
 | Failure handling | How agents report failure (a status field or exceptions); how many reroutes are allowed before the run stops |
