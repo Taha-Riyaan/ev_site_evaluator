@@ -35,3 +35,6 @@ desktop.ini
 
 # --- Packaged copies ---
 *.zip
+
+# --- Scratch ---
+msg.txt
