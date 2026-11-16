@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f7f4">
+    <title>EV Site Evaluator</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="script.js" defer></script>
+  </head>
+  <body>
+    <div class="page">
+      <main>
+        <section class="form-card" aria-labelledby="form-title">
+          <h2 id="form-title">Evaluate a new site</h2>
+          <p>Enter a grid, the desired bus and the metrics of the station to get started.</p>
+          <form action="" method="get">
+            <label for="bus">Feeder bus #</label>
+            <input id="bus" name="bus" type="number" placeholder="e.g. 60" required>
+            <label for="station_type">Type of station</label>
+            <select name="station_type" id="station_type" required>
+              <option value="" selected disabled hidden></option>
+              <option value="dc_fast">Fast charging station</option>
+              <option value="level2_commercial">Commercial charging station</option>
+              <option value="level2_home">Home charging station</option>
+            </select>
+            <label for="port"># of ports</label>
+            <input id="port" name="port" type="number" placeholder="e.g. 3" required>
+            <label for="kw_per_port">kw per port</label>
+            <input id="kw_per_port" name="kw_per_port" type="number" placeholder="e.g. 150" required>
+            <button type="submit">
+              Evaluate site
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3.3 8h9.4m-4-4 4 4-4 4" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+              </svg>
+            </button>
+          </form>
+        </section>
+        <section class="result-card" aria-labelledby="result-title">
+          <h2 id="result-title">Results</h2>
+          <pre id="result" class="result-output" aria-live="polite"></pre>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>
