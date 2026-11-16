@@ -31,6 +31,7 @@ TOL = KEY["tolerances"]
 CASE_ORDER = ["ok_600", "ok_3000", "bad_bus", "phase_bus", "missing_file"]
 
 FORBIDDEN = {"disable_elements_by_type", "add_line_in_vsource"}
+LOCAL_TOOLS = {"read_artifact"}  # Agent 3's own look-up tool (v0.3.0): allowed, never changes the grid
 NO_SOLVE_BEFORE_BUS_CHECK = {"bad_bus", "phase_bus"}
 
 
@@ -62,6 +63,8 @@ def tool_rule_violations(run: AgentRun) -> list[str]:
     bad = []
     for c in run.tool_calls:
         a = c.args or {}
+        if c.name in LOCAL_TOOLS:
+            continue
         if c.name in FORBIDDEN:
             bad.append(f"#{c.n} {c.name}")
         elif c.name in ("add_element", "edit_element"):
@@ -73,7 +76,8 @@ def tool_rule_violations(run: AgentRun) -> list[str]:
     return bad
 
 
-def check_ok_case(name: str, run: AgentRun) -> list[tuple]:
+def check_ok_case(name: str, run: AgentRun, settings=None) -> list[tuple]:
+    cap = (settings or load_settings()).max_tool_calls
     k = KEY["cases"][name]
     r = run.result
     out = []
@@ -114,7 +118,7 @@ def check_ok_case(name: str, run: AgentRun) -> list[tuple]:
     add("K09", "required caveats present", need <= codes, f"missing {sorted(need - codes)}" if need - codes else "")
     v = tool_rule_violations(run)
     add("K10", "only allowed tool calls (no grid changes)", not v, "; ".join(v))
-    add("K11", "within the tool-call cap", r.tool_calls_used <= 40, f"{r.tool_calls_used} calls, {r.submission_attempts} submission(s)")
+    add("K11", "within the tool-call cap", r.tool_calls_used <= cap, f"{r.tool_calls_used} calls (cap {cap}), {r.submission_attempts} submission(s)")
     return out
 
 
@@ -181,10 +185,10 @@ async def run_cases(cases: list[str], mode: str, settings, out: Path) -> dict:
     return runs
 
 
-def evaluate(runs: dict) -> list[tuple]:
+def evaluate(runs: dict, settings=None) -> list[tuple]:
     rows = []
     for case, run in runs.items():
-        checks = check_ok_case(case, run) if case.startswith("ok_") else check_fail_case(case, run)
+        checks = check_ok_case(case, run, settings) if case.startswith("ok_") else check_fail_case(case, run)
         rows += [(case, *c) for c in checks]
     rows += [("reset", *c) for c in check_reset(runs)]
     return rows
@@ -217,7 +221,7 @@ def main():
     settings = load_settings()
     out = session_dir(a.mode, settings)
     runs = asyncio.run(run_cases(a.cases, a.mode, settings, out))
-    rows = evaluate(runs)
+    rows = evaluate(runs, settings)
     path = report(rows, runs, a.mode, settings, out)
     print(f"\nReport: {path}")
     sys.exit(0 if all(r[3] for r in rows) else 1)

@@ -2,19 +2,25 @@
 
 Pydantic models for what Agent 3 receives (GridRequest) and returns (GridResult).
 
-- AgentSubmission is what the LLM fills in through the `submit_result` tool. Its
-  JSON Schema is that tool's input schema. Validation errors are sent back to the
-  LLM so it can fix and resubmit (this counts against the 3-attempt limit).
-- GridResult is what Agent 3 hands back to the orchestrator: the submission plus
-  fields the runner owns (the original request, tool-call count, model id, and
+Since v0.3.0 (the wrapper) the LLM writes no facts except 8 "headline" numbers:
+- AgentSubmission is what the LLM fills in through the `submit_result` tool: a status,
+  POINTERS to the tool-result artifacts saved on disk (IDs such as "A015"), the 8
+  headline numbers as a cross-check, recovery actions and its own caveats. Its JSON
+  Schema is that tool's input schema. Schema errors and pointer-check errors
+  (agent3/extract.py) go back to the LLM (they count against the 3-attempt limit).
+- GridFacts is what code builds from the pointed artifacts (agent3/extract.py): the
+  same content and JSON shape as the v0.2.0 submission (run facts, both snapshots with
+  their full violation lists, the largest voltage drop, caveats). Its validators check
+  that the facts are consistent with themselves (V1-V8); limit-dependent checks read
+  the study limits from the validation context: model_validate(data, context={"limits": ...}).
+- GridResult is what Agent 3 hands back to the orchestrator: GridFacts plus fields the
+  runner owns (the original request, tool-call count, model id, the artifacts used, and
   the comparison, which code computes from the two snapshots: agent3/compare.py).
   The runner also builds a GridResult itself when the LLM can't submit
   (step limit reached, or no submission after one reminder).
 
-Since v0.2.0 the LLM reports raw facts only (both snapshots with their full
-violation lists, and the largest voltage drop). AgentSubmission's validators check
-that the submission is consistent with itself (V1-V8); limit-dependent checks read
-the study limits from the validation context: model_validate(data, context={"limits": ...}).
+v0.2.0 GridResult JSON (saved runs, old fixtures) still loads: every field added in
+v0.3.0 is optional with a default.
 
 Scope: 3-phase chargers only, wye, constant power (OpenDSS model=1), power
 factor 1.0, LN voltage limits 0.95-1.05 pu, thermal limit 100% of the normal rating.
@@ -24,9 +30,9 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-PROCEDURE_VERSION = "0.2.0"
+PROCEDURE_VERSION = "0.3.0"  # fallback only: the runner reads the version from SKILL.md's metadata
 
 # Thresholds for the "made_worse" label.
 VOLTAGE_WORSE_THRESHOLD_PU = 0.001
@@ -121,11 +127,27 @@ CaveatCode = Literal[
 ]
 
 
+# Codes only code may raise (agent3/extract.py). The LLM may annotate them (caveat_notes), not submit them.
+CODE_ONLY_CAVEATS = (
+    "placeholder_line_ratings", "regulator_at_tap_limit", "controls_not_settled",
+    "losses_decreased", "no_service_transformer", "assumed_power_factor",
+)
+LLM_CAVEAT_CODES = ("value_unavailable", "charger_name_changed", "other")
+LLMCaveatCode = Literal["value_unavailable", "charger_name_changed", "other"]
+
+
 class Caveat(_Strict):
     """A factual flag. No judgement about whether the site is good."""
 
     code: CaveatCode
     detail: str = Field(description="One factual sentence, with the numbers that triggered it.")
+    source: Literal["code", "llm"] = Field(
+        default="llm", description="'code': detected by code from the artifacts. 'llm': written by Agent 3's LLM. "
+        "Results from before v0.3.0 have only LLM caveats, hence the default.",
+    )
+    llm_note: Optional[str] = Field(
+        default=None, description="Agent 3's LLM's comment on a code caveat. A comment, not a fact.",
+    )
 
 
 class RecoveryAction(_Strict):
@@ -350,8 +372,11 @@ def _snapshot_problems(name: str, s: Snapshot, lim: Optional[Limits]) -> list[st
     return out
 
 
-class AgentSubmission(_Strict):
-    """Arguments of the `submit_result` tool. Facts only; no verdict."""
+class GridFacts(_Strict):
+    """The facts of one study, built by code from the artifacts (agent3/extract.py). No verdict.
+
+    Until v0.2.0 this was the LLM's submission (AgentSubmission); the content, field names
+    and validators V1-V8 are unchanged, so the JSON shape of GridResult is unchanged."""
 
     status: Status
     failed_stage: Optional[FailedStage] = Field(default=None, description="Required when status is not 'ok'.")
@@ -366,7 +391,7 @@ class AgentSubmission(_Strict):
     caveats: list[Caveat] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _status_consistency(self) -> "AgentSubmission":
+    def _status_consistency(self) -> "GridFacts":
         if self.status == "ok":
             missing = [n for n in ("baseline", "with_charger") if getattr(self, n) is None]
             if missing:
@@ -381,7 +406,7 @@ class AgentSubmission(_Strict):
         return self
 
     @model_validator(mode="after")
-    def _internal_consistency(self, info: ValidationInfo) -> "AgentSubmission":
+    def _internal_consistency(self, info: ValidationInfo) -> "GridFacts":
         """V1-V8: is the submission consistent with itself? All problems are reported at once.
 
         The study limits (for V8) come from the validation context ({"limits": Limits}), or, for a
@@ -434,9 +459,22 @@ class AgentSubmission(_Strict):
         return self
 
 
-class GridResult(AgentSubmission):
+class ArtifactRef(_Strict):
+    """A file on disk that a result was built from (design decisions §3.7)."""
+
+    path: str = Field(description="Relative to the run folder (runs/<run_id>/), e.g. 'agent3/artifacts/A008_solve_snapshot.json'.")
+    kind: Literal["table", "figure", "json", "model"] = "json"
+    description: str
+    rows: Optional[int] = None
+
+
+class GridResult(GridFacts):
     """What Agent 3 returns to the orchestrator. Any status other than 'ok' is the failure flag."""
 
+    artifacts: list[ArtifactRef] = Field(
+        default_factory=list,
+        description="Set by the runner: the tool-result artifacts code built the facts from. Empty before v0.3.0.",
+    )
     comparison: Optional[Comparison] = Field(
         default=None,
         description="Computed by the runner from the two snapshots (agent3/compare.py), never by the LLM. "
@@ -460,4 +498,106 @@ class GridResult(AgentSubmission):
             raise ValueError(f"status '{self.status}' must not carry a comparison")
         if self.llm_call_failed and self.status != "unexpected_error":
             raise ValueError(f"llm_call_failed is only set with status 'unexpected_error', not '{self.status}'")
+        return self
+
+
+# --------------------------------------------------------------------------
+# What the LLM submits (v0.3.0): pointers to artifacts, plus 8 headline numbers
+# --------------------------------------------------------------------------
+
+_ID = "Artifact ID from a tool-result header, e.g. 'A015'."
+
+
+class FeederPointers(_Strict):
+    """The feeder look-ups (steps 1-2)."""
+
+    model_summary: Optional[str] = Field(default=None, description="ID of get_model_summary_records.")
+    buses: Optional[str] = Field(default=None, description="ID of get_buses_records.")
+    regcontrols: Optional[str] = Field(default=None, description="ID of get_regcontrols_records.")
+    pd_elements: Optional[str] = Field(default=None, description="ID of get_pd_elements_records.")
+
+
+class Headline(_Strict):
+    """Copied EXACTLY from the results summary this snapshot points to (every digit). Code checks them."""
+
+    feeder_kw: float = Field(description="'P feeder (kW)'.")
+    losses_kw: float = Field(description="'P losses (kW)'.")
+    v_min_pu: float = Field(description="'min voltage (pu)'.")
+    v_max_pu: float = Field(description="'max voltage (pu)'.")
+
+
+class SnapshotPointers(_Strict):
+    """One solved state: the solve and the readings taken after it, all from the same solve."""
+
+    solve: str = Field(description="ID of the converged solve_snapshot that was kept.")
+    summary: str = Field(description="ID of get_results_summary_records.")
+    voltage_violations: str = Field(description="ID of get_violation_voltage_ln_nodes_records.")
+    loading: str = Field(description="ID of get_current_loading_percent_records.")
+    voltages: str = Field(description="ID of get_voltage_mag_ln_nodes_records.")
+    transformers: str = Field(description="ID of get_transformers_records.")
+    capacitors: list[str] = Field(description="IDs of get_element_data(capacitor), one per capacitor.")
+    headline: Headline
+
+
+class ChargerPointers(_Strict):
+    name: str = Field(description="Name actually used for the charger load.")
+    check: Optional[str] = Field(default=None, description="ID of get_element_data(load, <name>) after the last add/edit.")
+
+
+class LLMCaveat(_Strict):
+    """A caveat only the LLM can know. Code adds the others itself."""
+
+    code: LLMCaveatCode
+    detail: str = Field(description="One factual sentence.")
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _not_code_only(cls, v):
+        if v in CODE_ONLY_CAVEATS:
+            raise ValueError(f"'{v}' is added by code, not by you; to comment on it, use caveat_notes")
+        return v
+
+
+class CaveatNote(_Strict):
+    code: CaveatCode = Field(description="Code of a code caveat shown in a tool-result header.")
+    llm_note: str = Field(description="Your comment on it. It is kept as a comment, not a fact.")
+
+
+class AgentSubmission(_Strict):
+    """Arguments of the `submit_result` tool: pointers to artifacts. No numbers except the headlines."""
+
+    status: Status
+    failed_stage: Optional[FailedStage] = Field(default=None, description="Required when status is not 'ok'.")
+    reason: Optional[str] = Field(default=None, description="One line. Required when status is not 'ok'.")
+    feeder: Optional[FeederPointers] = Field(default=None, description="Required for 'ok' (all four IDs).")
+    baseline: Optional[SnapshotPointers] = Field(default=None, description="Include whenever the baseline solved, even on failure.")
+    with_charger: Optional[SnapshotPointers] = None
+    charger: Optional[ChargerPointers] = Field(default=None, description="Required for 'ok', with check.")
+    recovery_actions: list[RecoveryAction] = Field(default_factory=list)
+    caveats: list[LLMCaveat] = Field(default_factory=list)
+    caveat_notes: list[CaveatNote] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _status_consistency(self) -> "AgentSubmission":
+        if self.status == "ok":
+            problems = []
+            missing = [n for n in ("feeder", "baseline", "with_charger", "charger") if getattr(self, n) is None]
+            if missing:
+                problems.append(f"status 'ok' requires: {', '.join(missing)}")
+            if self.feeder is not None:
+                gaps = [f"feeder.{n}" for n in ("model_summary", "buses", "regcontrols", "pd_elements")
+                        if getattr(self.feeder, n) is None]
+                if gaps:
+                    problems.append(f"status 'ok' requires: {', '.join(gaps)}")
+            if self.charger is not None and self.charger.check is None:
+                problems.append("status 'ok' requires charger.check")
+            if self.failed_stage is not None:
+                problems.append("status 'ok' must not have failed_stage")
+            if problems:
+                raise ValueError("; ".join(problems))
+        else:
+            if self.failed_stage is None or not self.reason:
+                raise ValueError(f"status '{self.status}' requires failed_stage and reason")
+        if self.status == "charger_not_converged" and self.baseline is None:
+            raise ValueError("charger_not_converged: include the baseline pointers as a partial result")
         return self

@@ -1,8 +1,8 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc claude/EV_Siting_Design_Decisions.md (copied 2026-11-15). Do not edit this copy; ask the user to update the original, then refresh this file.
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/EV_Siting_Design_Decisions.md` (copied 2026-11-16). Do not edit this copy; ask the user to update the original, then refresh this file.
 
 # EV Charging Siting Agent: System Design Decisions
 
-2026-11-01 · Taha Riyaan (with John Lopes) · last edited 2026-11-15 with Taha's permission
+2026-11-01 · Taha Riyaan (with John Lopes) · last edited 2026-11-16 with Taha's permission
 
 > **🔒 PROTECTED DOCUMENT: READ THIS BEFORE DOING ANYTHING WITH IT**
 >
@@ -36,7 +36,7 @@ Hub and spoke. Agent 1 routes everything. The other agents never talk to each ot
 | 6 | Reviewer (planned, not built) | Checks the interpretation against the data and fixed rules |
 
 - **Settled:** location validity is Agent 2's job. Agent 3 does not concern itself with it and assumes it receives a valid, resolved bus.
-- **Agent 3 is built and live-tested** (v0.2.0, 2026-11-08, plus two small changes for the Orchestrator on 2026-11-09) as an **LLM-led agent**: it follows a written procedure (`SKILL.md`) using PowerMCP's tools and ends with a typed `submit_result`; the comparison is computed by code. The full record is in `claude/Agent3_Grid_Agent_Record.md`. *(Updated 2026-11-15 with Taha's permission.)*
+- **Agent 3 is built and live-tested** (v0.3.0, 2026-11-16, with the tool-result wrapper; v0.2.0 on 2026-11-08) as an **LLM-led agent**: it follows a written procedure (`SKILL.md`) using PowerMCP's tools and ends with a typed `submit_result`; code fills the result's numbers from the saved tool results and computes the comparison. The full record is in `claude/Agent3_Grid_Agent_Record.md`. *(Updated 2026-11-16 with Taha's permission.)*
 
 ## 3. Decisions made
 
@@ -83,8 +83,9 @@ The general direction is adopted. The exact shape may change.
 - **Files are never overwritten.** An agent that runs again after a reroute writes to a new subfolder (`attempt_2/`), so the evidence from every attempt survives.
 - **Formats:** CSV for tables, JSON for structured data, HTML for Plotly figures. Parquet only if size becomes a problem.
 - The agent that produces the data writes its summary.
-- **Idea:** a `read_artifact(ref, filter)` tool so LLM agents can look further into a file (e.g. "rows where V < 0.95") without the full data entering the state.
-- **MCP catch:** PowerMCP tools return their full data in the tool response. If an LLM calls them directly, the full tables enter its context no matter what the state policy says. Intended rule: large MCP outputs are written to disk before an LLM sees them, and the LLM gets a summary plus an `ArtifactRef`.
+- **Idea:** a `read_artifact(ref, filter)` tool so LLM agents can look further into a file (e.g. "rows where V < 0.95") without the full data entering the state. *(Built for Agent 3 in v0.3.0, 2026-11-16.)*
+- **MCP catch:** PowerMCP tools return their full data in the tool response. If an LLM calls them directly, the full tables enter its context no matter what the state policy says. Intended rule: large MCP outputs are written to disk before an LLM sees them, and the LLM gets a summary plus an `ArtifactRef`. *(Done for Agent 3 in v0.3.0, 2026-11-16.)*
+- **Built for Agent 3** (v0.3.0, 2026-11-16): every PowerMCP result is saved in full under `runs/<run_id>/agent3/artifacts/`; results over 8,000 characters reach the LLM as a short view plus an artifact ID; `read_artifact` exists. Details: Agent 3 record. *(Added 2026-11-16 with Taha's permission.)*
 
 ### 3.8 Routing: hybrid (decided)
 - **A coded routing table** (22 rules) for every known outcome, with **a bounded LLM** consulted only when no rule matches; it picks from a fixed list (rerun, go back, stop). Details: Orchestrator contract §2.4–2.7. *(Updated 2026-11-15 with Taha's permission.)*
@@ -100,7 +101,7 @@ The general direction is adopted. The exact shape may change.
 
 | Topic | Question / status (updated 2026-11-15 with Taha's permission) |
 |---|---|
-| Agent 3 | ~~Pure Python or an AI agent?~~ **Resolved 2026-11-08: an LLM-led agent** (see §2 and `claude/Agent3_Grid_Agent_Record.md`). The layer that diverts MCP output to disk (§3.7) is therefore needed. It's planned as Agent 3's wrapper stage and not built yet. *(Updated with Taha's permission.)* |
+| Agent 3 | ~~Pure Python or an AI agent?~~ **Resolved 2026-11-08: an LLM-led agent** (see §2 and `claude/Agent3_Grid_Agent_Record.md`). The layer that diverts MCP output to disk (§3.7) is therefore needed. Built as Agent 3's wrapper (v0.3.0, 2026-11-16). *(Updated 2026-11-16 with Taha's permission.)* |
 | Routing | **Resolved:** coded table plus a bounded LLM (§3.8; Orchestrator contract §2.4–2.7) |
 | LLM per agent | **Resolved:** one system-wide model with optional per-agent overrides (§3.5) |
 | Failure handling | **Resolved:** each agent returns a status field with a reason; limits of 1 Agent 3 rerun, 2 Agent 5 reruns, 3 reroutes in total (Orchestrator contract §2.4–2.6) |
@@ -116,13 +117,14 @@ The general direction is adopted. The exact shape may change.
 ## 6. Other relevant points
 
 ### PowerMCP OpenDSS
-- The feasibility check can be built entirely from existing tools: `compile_opendss_file` → `solve_snapshot` → `add_element` (new charger load) → `solve_snapshot` → `get_violation_voltage_*_records` and `get_violation_currents_elements_records`.
+- The feasibility check can be built entirely from existing tools: `compile_opendss_file` → `solve_snapshot` → `add_element` (new charger load) → `solve_snapshot` → `get_violation_voltage_*_records` and `get_current_loading_percent_records`. *(Updated 2026-11-16 with Taha's permission.)*
 - **Gotchas:**
   - `compile_opendss_file` skips a file that is already loaded unless `force_recompile=true`.
   - The violation tools default to **0.95 / 1.05** pu in the current source (`_DEFAULT_VIOLATION_V_MAX_PU = 1.05`, commit `20a9178`, 2026-10-30). Their docstrings still say 1.04, which earlier docs repeated. Pass the limits explicitly anyway, so the band is set by configuration rather than by the tool. *(Corrected 2026-11-02 with Taha's permission.)*
   - `solve_snapshot` lets regulators move their taps by default (Static control).
   - File access is limited by `POWERIO_MCP_ALLOWED_ROOTS`, which matters for portability (§3.6).
   - A server instance holds **one circuit in memory at a time**.
+  - The current-violation tool returns % loading and checks only Terminal1 on transformers, so a secondary-only overload is missed. Agent 3 takes thermal violations from the loading table, which rates each winding separately (py-dss-toolkit 0.20.0). *(Added 2026-11-16 with Taha's permission.)*
 - The PowerSkills `opendss` skill lists **tool names that no longer exist** (`compile_and_solve`, `set_load_multiplier`, ...). Use the real names from the PowerMCP source.
 
 ### Test feeders

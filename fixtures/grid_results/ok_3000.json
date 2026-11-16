@@ -3,7 +3,7 @@
   "failed_stage": null,
   "reason": null,
   "run_facts": {
-    "procedure_version": "0.2.0",
+    "procedure_version": "0.3.1",
     "bus_nodes": [
       1,
       2,
@@ -59,8 +59,8 @@
       "reg1a": 1.0375,
       "reg2a": 1.0,
       "reg3a": 1.0125,
-      "reg4a": 1.0625,
       "reg3c": 1.0,
+      "reg4a": 1.0625,
       "reg4b": 1.025,
       "reg4c": 1.0375
     },
@@ -192,8 +192,8 @@
       "reg1a": 1.05625,
       "reg2a": 0.99375,
       "reg3a": 1.0125,
-      "reg4a": 1.0875,
       "reg3c": 0.99375,
+      "reg4a": 1.0875,
       "reg4b": 1.0375,
       "reg4c": 1.05
     },
@@ -220,15 +220,173 @@
   "caveats": [
     {
       "code": "placeholder_line_ratings",
-      "detail": "All lines have norm amps 400.0 (min = max)."
+      "detail": "All lines share one normal rating: line min norm amps = line max norm amps = 400.0 (A002), so thermal results may not be meaningful.",
+      "source": "code",
+      "llm_note": null
     },
     {
       "code": "no_service_transformer",
-      "detail": "Charger modelled directly on bus 60."
+      "detail": "The charger is modelled directly on bus 60 (no service transformer).",
+      "source": "code",
+      "llm_note": null
     },
     {
       "code": "assumed_power_factor",
-      "detail": "Charger power factor assumed 1.0."
+      "detail": "Charger power factor assumed 1.0.",
+      "source": "code",
+      "llm_note": null
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "agent3/artifacts/A002_get_model_summary_records.json",
+      "kind": "json",
+      "description": "feeder.model_summary: get_model_summary_records(), state 'loaded, not solved'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A003_get_buses_records.json",
+      "kind": "json",
+      "description": "feeder.buses: get_buses_records(), state 'loaded, not solved'",
+      "rows": 132
+    },
+    {
+      "path": "agent3/artifacts/A004_get_regcontrols_records.json",
+      "kind": "json",
+      "description": "feeder.regcontrols: get_regcontrols_records(), state 'loaded, not solved'",
+      "rows": 7
+    },
+    {
+      "path": "agent3/artifacts/A005_get_pd_elements_records.json",
+      "kind": "json",
+      "description": "feeder.pd_elements: get_pd_elements_records(), state 'loaded, not solved'",
+      "rows": 138
+    },
+    {
+      "path": "agent3/artifacts/A006_solve_snapshot.json",
+      "kind": "json",
+      "description": "baseline.solve: solve_snapshot(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A007_get_results_summary_records.json",
+      "kind": "json",
+      "description": "baseline.summary: get_results_summary_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A008_get_violation_voltage_ln_nodes_records.json",
+      "kind": "json",
+      "description": "baseline.voltage_violations: get_violation_voltage_ln_nodes_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 0
+    },
+    {
+      "path": "agent3/artifacts/A009_get_current_loading_percent_records.json",
+      "kind": "json",
+      "description": "baseline.loading: get_current_loading_percent_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 138
+    },
+    {
+      "path": "agent3/artifacts/A010_get_voltage_mag_ln_nodes_records.json",
+      "kind": "json",
+      "description": "baseline.voltages: get_voltage_mag_ln_nodes_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 278
+    },
+    {
+      "path": "agent3/artifacts/A011_get_transformers_records.json",
+      "kind": "json",
+      "description": "baseline.transformers: get_transformers_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 8
+    },
+    {
+      "path": "agent3/artifacts/A012_get_element_data.json",
+      "kind": "json",
+      "description": "baseline.capacitors[0]: get_element_data(element_class=capacitor, element_name=c83), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A013_get_element_data.json",
+      "kind": "json",
+      "description": "baseline.capacitors[1]: get_element_data(element_class=capacitor, element_name=c88a), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A014_get_element_data.json",
+      "kind": "json",
+      "description": "baseline.capacitors[2]: get_element_data(element_class=capacitor, element_name=c90b), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A015_get_element_data.json",
+      "kind": "json",
+      "description": "baseline.capacitors[3]: get_element_data(element_class=capacitor, element_name=c92c), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A020_solve_snapshot.json",
+      "kind": "json",
+      "description": "with_charger.solve: solve_snapshot(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A021_get_results_summary_records.json",
+      "kind": "json",
+      "description": "with_charger.summary: get_results_summary_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A022_get_violation_voltage_ln_nodes_records.json",
+      "kind": "json",
+      "description": "with_charger.voltage_violations: get_violation_voltage_ln_nodes_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 5
+    },
+    {
+      "path": "agent3/artifacts/A023_get_current_loading_percent_records.json",
+      "kind": "json",
+      "description": "with_charger.loading: get_current_loading_percent_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 138
+    },
+    {
+      "path": "agent3/artifacts/A024_get_voltage_mag_ln_nodes_records.json",
+      "kind": "json",
+      "description": "with_charger.voltages: get_voltage_mag_ln_nodes_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 278
+    },
+    {
+      "path": "agent3/artifacts/A025_get_transformers_records.json",
+      "kind": "json",
+      "description": "with_charger.transformers: get_transformers_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 8
+    },
+    {
+      "path": "agent3/artifacts/A026_get_element_data.json",
+      "kind": "json",
+      "description": "with_charger.capacitors[0]: get_element_data(element_class=capacitor, element_name=c83), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A027_get_element_data.json",
+      "kind": "json",
+      "description": "with_charger.capacitors[1]: get_element_data(element_class=capacitor, element_name=c88a), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A028_get_element_data.json",
+      "kind": "json",
+      "description": "with_charger.capacitors[2]: get_element_data(element_class=capacitor, element_name=c90b), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A029_get_element_data.json",
+      "kind": "json",
+      "description": "with_charger.capacitors[3]: get_element_data(element_class=capacitor, element_name=c92c), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A019_get_element_data.json",
+      "kind": "json",
+      "description": "charger.check: get_element_data(element_class=load, element_name=ev_charger_60), state 'charger added, not solved'",
+      "rows": 1
     }
   ],
   "comparison": {
@@ -255,13 +413,13 @@
         "baseline": 1.0,
         "with_charger": 0.99375
       },
-      "reg4a": {
-        "baseline": 1.0625,
-        "with_charger": 1.0875
-      },
       "reg3c": {
         "baseline": 1.0,
         "with_charger": 0.99375
+      },
+      "reg4a": {
+        "baseline": 1.0625,
+        "with_charger": 1.0875
       },
       "reg4b": {
         "baseline": 1.025,
@@ -450,7 +608,8 @@
       "current_limit_type": "norm_amps"
     }
   },
-  "tool_calls_used": 32,
+  "tool_calls_used": 30,
   "submission_attempts": 1,
-  "llm_model": "scripted-standin"
+  "llm_model": "scripted-standin",
+  "llm_call_failed": false
 }
