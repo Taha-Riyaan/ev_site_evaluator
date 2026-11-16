@@ -67,7 +67,7 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 
 ## Rules for Claude Code in this project
 1. **Don't run tests unless the user asks.** After a change, report what changed (a short diff summary) and **suggest** which free test would check it.
-2. **Never run anything that calls a real LLM** (`--mode live`, or `run_case` without `--standin`) without the user's explicit OK. Each live run costs money (about $3 for an Agent 3 study).
+2. **Never run anything that calls a real LLM** (`--mode live`, or `run_case` without `--standin`) without the user's explicit OK. Each live run costs money (about $1.2–1.4 for an Agent 3 study).
 3. **Ask before changing** any agent's `models.py` (the contracts between agents), any `SKILL.md`, any `agent4/REVIEW_PROMPT.md`, any `answer_key.json`, any `agent5/INTERPRET_PROMPT.m`, any `rubric.py`, or the docs copies, .
 4. **Don't modify PowerMCP** or anything in its environment.
 5. Keep changes to what was asked. If something else looks wrong, mention it rather than fixing it.

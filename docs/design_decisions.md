@@ -1,3 +1,5 @@
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc claude/EV_Siting_Design_Decisions.md (copied 2026-11-15). Do not edit this copy; ask the user to update the original, then refresh this file.
+
 # EV Charging Siting Agent: System Design Decisions
 
 2026-11-01 · Taha Riyaan (with John Lopes) · last edited 2026-11-15 with Taha's permission

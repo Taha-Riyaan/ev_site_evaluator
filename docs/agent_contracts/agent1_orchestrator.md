@@ -1,4 +1,4 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/agent_contracts/agent1_orchestrator.md` (copied 2026-11-09). Do not edit this copy; ask the user to update the original, then refresh this file.
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/agent_contracts/agent1_orchestrator.md` (copied 2026-11-15). Do not edit this copy; ask the user to update the original, then refresh this file.
 
 # Agent 1 (Orchestrator): Contract
 
