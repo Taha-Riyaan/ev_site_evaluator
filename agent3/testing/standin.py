@@ -24,6 +24,7 @@ from agent3.models import Limits
 
 _ids = itertools.count(1)
 _HEADER = re.compile(r"^\[(A\d+) · (\S+) · state: (.*)\]$")
+_MAX_CONTROL_ITER = re.compile(r"max_control_iter=(\d+)")
 
 
 def _call(name: str, **args) -> dict:
@@ -70,6 +71,7 @@ class _GeneratorStandIn:
     def __init__(self):
         self.gen = None
         self.tools = []
+        self.max_control_iter = None  # from the first message; None: not stated, solve_snapshot's default
 
     def bind_tools(self, tools):
         self.tools = tools
@@ -81,6 +83,8 @@ class _GeneratorStandIn:
     async def ainvoke(self, messages):
         if self.gen is None:
             from agent3.models import GridRequest
+            m = _MAX_CONTROL_ITER.search(messages[1].content)  # the solver setting, read as an LLM would
+            self.max_control_iter = int(m.group(1)) if m else None
             req_json = messages[1].content.split("GridRequest:\n", 1)[1]
             self.gen = self.script(GridRequest.model_validate_json(req_json))
             call = next(self.gen)
@@ -148,7 +152,7 @@ class ProcedureStandIn(_GeneratorStandIn):
             caveats.append({"code": "charger_name_changed", "detail": f"name taken; used {name}"})
         yield _call("add_element", element_class="load", element_name=name,
                     properties={"bus1": f"{req.bus}.1.2.3", "phases": 3, "kV": kv, "kW": req.charger.kw,
-                                "pf": req.charger.power_factor, "model": 1, "conn": "wye"})
+                                "pf": req.charger.power_factor, "model": 1, "conn": "wye", "status": "fixed"})
         yield _call("is_element_in_model", element_class="load", element_name=name)
         check = yield _call("get_element_data", element_class="load", element_name=name)
 
@@ -165,14 +169,17 @@ class ProcedureStandIn(_GeneratorStandIn):
                     charger={"name": name, "check": check["id"]}, caveats=caveats, recovery_actions=recovery)
 
     def _solve(self, stage, recovery):
-        """solve_snapshot with SKILL.md's retry rule: defaults, then max_iterations 50, then 100."""
-        s = yield _call("solve_snapshot")
+        """solve_snapshot with SKILL.md's retry rule: defaults, then max_iterations 50, then 100; every call
+        with the max_control_iter stated in the first message."""
+        mci = {} if self.max_control_iter is None else {"max_control_iter": self.max_control_iter}
+        s = yield _call("solve_snapshot", **mci)
         for attempt, max_it in enumerate((50, 100), start=1):
             if (s["payload"] or {}).get("converged"):
                 break
-            s = yield _call("solve_snapshot", max_iterations=max_it)
+            s = yield _call("solve_snapshot", max_iterations=max_it, **mci)
+            shown = ", ".join(f"{k}={v}" for k, v in {"max_iterations": max_it, **mci}.items())
             recovery.append({"stage": stage, "problem": f"{stage} solve did not converge",
-                             "action": f"solve_snapshot(max_iterations={max_it})", "attempt": attempt,
+                             "action": f"solve_snapshot({shown})", "attempt": attempt,
                              "succeeded": bool((s["payload"] or {}).get("converged"))})
         return s
 

@@ -17,12 +17,12 @@ import math
 import pytest
 from pydantic import ValidationError
 
-from agent3.models import ChargerSpec, GridRequest, GridResult, RunFacts
+from agent3.models import ChargerSpec, GridRequest, GridResult, RunFacts, VoltageViolation
 from agent4 import checks as K
 from agent4.models import CheckRequest, CheckResult, LLMReviewSubmission
 from agent4.review import review_input
 from agent4.runner import decide, run_result_checker
-from agent4.settings import load_settings
+from agent4.settings import Agent4Settings, load_settings
 from agent4.testing.standin import ScriptedReviewer
 from fixtures import load_grid_result
 from station import StationProfile
@@ -78,7 +78,7 @@ def test_checks_on_ok_3000():
     items = {c.check_id: c for c in K.run_code_checks(gr_of("ok_3000"), S)}
     assert {k: c.outcome for k, c in items.items()} == {"C01": "pass", "C02": "pass", "C04": "pass", "C09": "pass",
                                                        "C10": "skipped"}
-    assert items["C04"].values["with_charger.v_max_pu"] == 1.0562380800731714  # <= 1.0583
+    assert items["C04"].values["with_charger.v_max_pu"] == 1.0562380800731714  # <= 1.2
     assert items["C09"].values["with_charger.overvoltages_listed"] == 9
     assert items["C10"].values == {"tap_changes": 6, "capacitor_changes": 0}
     assert "6 regulator tap change(s)" in items["C10"].detail
@@ -129,10 +129,23 @@ def test_c04_zero_or_negative_fails(case, value):
 
 
 def test_c04_outside_sanity_range_warns(case):
-    item = c04(with_snap(gr_of(case), "with_charger", v_min_pu=0.91))
-    assert item.outcome == "warn" and "with_charger.v_min_pu = 0.91" in item.detail
-    item = c04(with_snap(gr_of(case), "baseline", v_max_pu=1.06))
+    item = c04(with_snap(gr_of(case), "with_charger", v_min_pu=0.79))
+    assert item.outcome == "warn" and "with_charger.v_min_pu = 0.79" in item.detail
+    assert "physical plausibility range, placeholder, no source" in item.detail and "Range B" not in item.detail
+    item = c04(with_snap(gr_of(case), "baseline", v_max_pu=1.21))
     assert item.outcome == "warn"
+
+
+def test_c04_default_range_is_0_8_to_1_2():
+    assert (S.sanity_v_min_pu, S.sanity_v_max_pu) == (0.8, 1.2)
+    assert (Agent4Settings.model_fields["sanity_v_min_pu"].default,
+            Agent4Settings.model_fields["sanity_v_max_pu"].default) == (0.8, 1.2)
+
+
+@pytest.mark.parametrize("field,value", [("v_min_pu", 0.91), ("v_max_pu", 1.06), ("v_min_pu", 0.8), ("v_max_pu", 1.2)])
+def test_c04_values_that_were_warnings_under_the_old_range_now_pass(case, field, value):
+    """0.91 and 1.06 pu were outside the old ANSI Range B range; 0.8 and 1.2 are the new inclusive bounds."""
+    assert c04(with_snap(gr_of(case), "with_charger", **{field: value})).outcome == "pass"
 
 
 def test_c04_sanity_bounds_are_inclusive():
@@ -166,6 +179,42 @@ def test_c09_min_under_limit_with_no_undervoltage_listed_fails():
 def test_c09_value_exactly_at_a_limit_is_not_a_violation():
     gr = with_snap(gr_of("ok_600"), "with_charger", v_max_pu=1.05, v_min_pu=0.95)
     assert K.c09_limits_match_lists(gr).outcome == "pass"
+
+
+def _only_not_assessed(gr: GridResult, name: str = "with_charger") -> GridResult:
+    """Move every listed violation of one snapshot to voltage_not_assessed (as if all were at a >= 100 kV bus)."""
+    s = getattr(gr, name)
+    moved = [v.model_copy(update={"level": "not_assessed"}) for v in s.voltage_violations]
+    return with_snap(gr, name, voltage_violations=[], voltage_not_assessed=moved)
+
+
+def test_c09_counts_not_assessed_violations_as_listed():
+    """The feeder's min/max cover every node. A max over the limit explained only by a not-assessed node is fine."""
+    gr = _only_not_assessed(gr_of("ok_3000"))
+    assert gr.with_charger.voltage_violations == [] and len(gr.with_charger.voltage_not_assessed) == 9
+    assert gr.with_charger.v_max_pu > gr.request.limits.v_max_pu
+    item = K.c09_limits_match_lists(gr)
+    assert item.outcome == "pass" and "(9 at not-assessed levels)" in item.detail
+    assert item.values["with_charger.overvoltages_listed"] == 9
+    # without the not-assessed list the same snapshot would be a false C09 failure
+    assert K.c09_limits_match_lists(gr.model_copy(update={"with_charger": gr.with_charger.model_copy(
+        update={"voltage_not_assessed": []})})).outcome == "fail"
+
+
+def test_c09_counts_not_assessed_undervoltages_too():
+    gr = gr_of("ok_600")
+    under = VoltageViolation(node="9.1", kind="undervoltage", value_pu=0.9, level="not_assessed")
+    only = with_snap(gr, "with_charger", v_min_pu=0.9, voltage_violations=[], voltage_not_assessed=[under])
+    assert K.c09_limits_match_lists(only).outcome == "pass"
+    nothing = with_snap(gr, "with_charger", v_min_pu=0.9, voltage_violations=[], voltage_not_assessed=[])
+    assert K.c09_limits_match_lists(nothing).outcome == "fail"
+
+
+def test_c09_not_assessed_violation_with_min_max_within_limits_fails():
+    gr = gr_of("ok_600")
+    over = VoltageViolation(node="9.1", kind="overvoltage", value_pu=1.2, level="not_assessed")
+    item = K.c09_limits_match_lists(with_snap(gr, "with_charger", voltage_not_assessed=[over]))
+    assert item.outcome == "fail" and "lists 1 overvoltage(s) but max V" in item.detail
 
 
 def test_c09_uses_the_request_limits():
@@ -268,8 +317,8 @@ def test_decide_is_pure_and_matches_the_runner(tmp_path):
 def test_settings_used_and_version(tmp_path):
     r = run(gr_of("ok_600"), tmp_path)
     assert r.checker_version == "0.1.0"
-    assert r.settings_used.model_dump() == {"llm_model": S.llm_model, "sanity_v_min_pu": 0.9167,
-                                            "sanity_v_max_pu": 1.0583, "v_rise_tolerance_pu": 0.001}
+    assert r.settings_used.model_dump() == {"llm_model": S.llm_model, "sanity_v_min_pu": 0.8,
+                                            "sanity_v_max_pu": 1.2, "v_rise_tolerance_pu": 0.001}
 
 
 # ---------------------------------------------------------------- what the LLM gets
@@ -374,7 +423,7 @@ def test_settings_override_and_defaults(monkeypatch):
     monkeypatch.delenv("AGENT4_SANITY_V_MIN_PU")
     s = load_settings()
     assert s.llm_model != "openai:some-model"  # back to FLOW_LLM_MODEL
-    assert s.sanity_v_min_pu == 0.9167 and s.sanity_v_max_pu == 1.0583 and s.v_rise_tolerance_pu == 0.001
+    assert s.sanity_v_min_pu == 0.8 and s.sanity_v_max_pu == 1.2 and s.v_rise_tolerance_pu == 0.001
 
 
 # ---------------------------------------------------------------- StationProfile

@@ -19,10 +19,10 @@ from typing import Callable, Optional
 
 from agent3.artifacts import payload, rows_of
 from agent3.extract import (
-    bus_row, capacitor_names, element_loadings, ln_node_values, regulator_names, transformer_table,
-    voltage_violation_values,
+    bus_kv_base_map, bus_row, capacitor_names, element_loadings, ln_node_values, node_level, regulator_names,
+    transformer_table, voltage_violation_values,
 )
-from agent3.models import Caveat, Limits
+from agent3.models import DEFAULT_PRIMARY_MAX_KV_LL, DEFAULT_SERVICE_MAX_KV_LL, LEVELS_ASSESSED, Caveat, Limits
 
 GENERIC_FIRST_ROWS = 5
 READ_HINT = "use read_artifact(id, filter) for specific rows"
@@ -35,6 +35,9 @@ class ViewContext:
     worst_n: int = 10
     threshold_chars: int = 8000
     regcontrols: Optional[dict] = None   # the latest successful get_regcontrols_records artifact
+    buses: Optional[dict] = None         # the latest successful get_buses_records artifact (for voltage levels)
+    service_max_kv_ll: float = DEFAULT_SERVICE_MAX_KV_LL   # AGENT3_SERVICE_MAX_KV_LL
+    primary_max_kv_ll: float = DEFAULT_PRIMARY_MAX_KV_LL   # AGENT3_PRIMARY_MAX_KV_LL
 
 
 def header(art: dict, state_label: str, caveats: list[Caveat] = ()) -> str:
@@ -89,14 +92,28 @@ def view_voltage_violations(art: dict, ctx: ViewContext) -> str:
     p = payload(art)
     lim = ctx.limits
     vals = voltage_violation_values(p, lim)
-    under = [(n, v) for n, k, v in vals if k == "undervoltage"]
-    over = [(n, v) for n, k, v in vals if k == "overvoltage"]
+    kv_by_bus = bus_kv_base_map(payload(ctx.buses)) if ctx.buses is not None else {}
+    levelled = [(n, k, v, node_level(n, kv_by_bus, ctx.service_max_kv_ll, ctx.primary_max_kv_ll)) for n, k, v in vals]
+    assessed = [t for t in levelled if t[3] != "not_assessed"]
+    not_assessed = [t for t in levelled if t[3] == "not_assessed"]
     lines = [f"Study limits {lim.v_min_pu}-{lim.v_max_pu} pu (LN). Counted per node value (the tool lists "
              "whole buses; only the node values outside the limits count).",
-             f"Undervoltage: {len(under)} node values below {lim.v_min_pu}. Worst {ctx.worst_n}: "
-             f"{_worst(under, ctx.worst_n, highest_first=False)}",
-             f"Overvoltage: {len(over)} node values above {lim.v_max_pu}. Worst {ctx.worst_n}: "
-             f"{_worst(over, ctx.worst_n, highest_first=True)}"]
+             f"Levels by the bus's line-to-line kV (kv_base x sqrt(3), from the buses table): service <= "
+             f"{ctx.service_max_kv_ll}, primary > {ctx.service_max_kv_ll} and < {ctx.primary_max_kv_ll}, "
+             f"not assessed >= {ctx.primary_max_kv_ll}."]
+    for kind, word, bound, highest_first in (("undervoltage", "below", lim.v_min_pu, False),
+                                             ("overvoltage", "above", lim.v_max_pu, True)):
+        items = [(n, v, lv) for n, k, v, lv in assessed if k == kind]
+        by_level = {lv: [(n, v) for n, v, l2 in items if l2 == lv] for lv in LEVELS_ASSESSED}
+        split = ", ".join(f"{lv} {len(x)}" for lv, x in by_level.items() if x)
+        lines.append(f"{kind.capitalize()}: {len(items)} node values {word} {bound}" + (f" ({split})." if items else "."))
+        for lv, x in by_level.items():
+            if x:
+                lines.append(f"  {kind.capitalize()}, {lv}: worst {ctx.worst_n}: {_worst(x, ctx.worst_n, highest_first)}")
+    lines.append(f"Not assessed (>= {ctx.primary_max_kv_ll} kV line-to-line, outside a distribution study): "
+                 f"{len(not_assessed)} node values.")
+    if ctx.buses is None and vals:
+        lines.append("note: no buses table yet, so every node's level is unknown")
     used = (p.get("v_min_pu"), p.get("v_max_pu"))
     if None not in used and used != (lim.v_min_pu, lim.v_max_pu):
         lines.append(f"note: this call used v_min_pu={used[0]}, v_max_pu={used[1]}, not the study limits")

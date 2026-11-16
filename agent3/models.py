@@ -37,7 +37,14 @@ PROCEDURE_VERSION = "0.3.0"  # fallback only: the runner reads the version from 
 # Thresholds for the "made_worse" label.
 VOLTAGE_WORSE_THRESHOLD_PU = 0.001
 THERMAL_WORSE_THRESHOLD_PCT = 1.0
-WORST_N_PER_LABEL = 10  # applied per label AND per kind (see Comparison.violation_table)
+WORST_N_PER_LABEL = 10  # applied per label AND per kind, and for voltage rows per level (see Comparison.violation_table)
+
+# Voltage levels: ANSI C84.1 system-voltage classes, by line-to-line kV (= kv_base x sqrt(3)).
+# <= SERVICE_MAX: low voltage ('service'); above it and below PRIMARY_MAX: medium voltage ('primary');
+# >= PRIMARY_MAX: high voltage and above ('not_assessed'). These are the defaults of
+# AGENT3_SERVICE_MAX_KV_LL and AGENT3_PRIMARY_MAX_KV_LL (agent3/settings.py).
+DEFAULT_SERVICE_MAX_KV_LL = 1.0
+DEFAULT_PRIMARY_MAX_KV_LL = 100.0
 
 
 class _Strict(BaseModel):
@@ -88,6 +95,11 @@ class GridRequest(_Strict):
     bus: str = Field(description="Bus from Agent 2. Agent 3 assumes the location itself is valid.")
     charger: ChargerSpec
     limits: Limits = Field(default_factory=Limits)
+    load_level: Optional[str] = Field(
+        default=None,
+        description="For tracing and for Agent 5 only; Agent 3 doesn't act on it. 'as_modelled', or the multiplier "
+                    "the model's loads were scaled by (e.g. '0.7'; model_file is then a generated master). "
+                    "Empty (older results) = as modelled.")
 
 
 # --------------------------------------------------------------------------
@@ -113,6 +125,13 @@ FailedStage = Literal[
 
 Label = Literal["new", "made_worse", "unchanged", "resolved"]
 ViolationKind = Literal["undervoltage", "overvoltage", "thermal"]
+
+# Voltage level of a node (agent3/extract.py: classify_level). 'not_assessed' nodes are outside a
+# distribution study: they are listed in Snapshot.voltage_not_assessed, never compared or counted.
+# 'unknown': the bus's kv_base is missing or 0; assessed against the request's limits, and flagged.
+Level = Literal["service", "primary", "not_assessed", "unknown"]
+AssessedLevel = Literal["service", "primary", "unknown"]
+LEVELS_ASSESSED = ("service", "primary", "unknown")
 
 CaveatCode = Literal[
     "placeholder_line_ratings",   # all lines share one rating (e.g. OpenDSS default 400 A)
@@ -169,6 +188,12 @@ class RunFacts(_Strict):
     control_mode: str = Field(default="Static", description="Regulator control mode used in the solves.")
     baseline_max_iterations: Optional[int] = Field(default=None, description="max_iterations of the baseline solve that was kept.")
     charger_max_iterations: Optional[int] = Field(default=None, description="max_iterations of the with-charger solve that was kept.")
+    baseline_max_control_iter: Optional[int] = Field(
+        default=None, description="Control-iteration limit of the baseline solve that was kept, as the solve reported it "
+        "('max_control_iterations'). None in results from before v0.3.3.")
+    charger_max_control_iter: Optional[int] = Field(
+        default=None, description="Control-iteration limit of the with-charger solve that was kept, as the solve "
+        "reported it ('max_control_iterations'). None in results from before v0.3.3.")
     baseline_converged: Optional[bool] = None
     charger_converged: Optional[bool] = None
     charger_confirmed_in_model: Optional[bool] = Field(
@@ -183,6 +208,13 @@ class VoltageViolation(_Strict):
     node: str = Field(description="'<bus>.<node>', e.g. '83.2'.")
     kind: Literal["undervoltage", "overvoltage"]
     value_pu: float = Field(description="LN voltage in pu, exactly as the tool returned it.")
+    level: Level = Field(
+        default="primary",
+        description="Voltage level of the node's bus, by its line-to-line kV (kv_base x sqrt(3)): 'service' (<= 1 kV, "
+        "ANSI low voltage, ANSI C84.1 Range A at the service point), 'primary' (> 1 and < 100 kV, medium voltage, "
+        "NY DPS criteria at primary nodes), 'not_assessed' (>= 100 kV), 'unknown' (kv_base missing or 0). "
+        "Default 'primary': results from before this field existed.",
+    )
 
 
 class ThermalViolation(_Strict):
@@ -208,8 +240,14 @@ class Snapshot(_Strict):
         description="LN voltage at the charger bus per node, e.g. {'1': 0.98, '2': 1.01, '3': 0.99}."
     )
     voltage_violations: list[VoltageViolation] = Field(
-        description="EVERY node value outside the voltage limits (not a top N). Only the out-of-limit "
-        "node values: the voltage tool lists every node of a violating bus. Empty list if none."
+        description="EVERY node value outside the voltage limits at the assessed levels (service, primary, unknown; "
+        "not a top N). Only the out-of-limit node values: the voltage tool lists every node of a violating bus. "
+        "Empty list if none."
+    )
+    voltage_not_assessed: list[VoltageViolation] = Field(
+        default_factory=list,
+        description="Node values outside the voltage limits at 'not_assessed' buses (>= 100 kV line-to-line, outside "
+        "a distribution study). Context only: left out of the comparison, its counts and the table.",
     )
     thermal_violations: list[ThermalViolation] = Field(
         description="EVERY element over the thermal limit (not a top N). Empty list if none."
@@ -234,6 +272,10 @@ class ViolationRow(_Strict):
         description="Same units. null if not a violation with the charger."
     )
     label: Label
+    level: Optional[AssessedLevel] = Field(
+        default=None,
+        description="Voltage rows: the node's level. Null for thermal rows (and for results from before levels).",
+    )
 
     @model_validator(mode="after")
     def _label_matches_values(self) -> "ViolationRow":
@@ -295,29 +337,51 @@ class Comparison(_Strict):
         default_factory=dict, description="Only capacitors whose state changed, e.g. {'c83': '[1] -> [0]'}."
     )
     violation_counts: dict[Label, dict[ViolationKind, int]] = Field(
-        description="Total violations per label and kind (all of them, not just the rows listed), "
-        "e.g. {'new': {'thermal': 7, 'overvoltage': 13}}. Omit zero entries."
+        description="Total violations per label and kind over the assessed levels (all of them, not just the rows "
+        "listed; 'not_assessed' nodes are not included), e.g. {'new': {'thermal': 7, 'overvoltage': 13}}. "
+        "Omit zero entries."
+    )
+    violation_counts_by_level: dict[AssessedLevel, dict[Label, dict[ViolationKind, int]]] = Field(
+        default_factory=dict,
+        description="The voltage part of violation_counts split by level, e.g. "
+        "{'primary': {'new': {'overvoltage': 13}}}. Summed over the levels it gives the voltage entries of "
+        "violation_counts. Omit zero entries. Empty in results from before levels.",
     )
     violation_table: list[ViolationRow] = Field(
-        description=f"For each label and kind: the worst {WORST_N_PER_LABEL} (fewer if there are fewer)."
+        description=f"For each label and kind (voltage rows: and level): the worst {WORST_N_PER_LABEL} "
+        "(fewer if there are fewer)."
     )
 
     @model_validator(mode="after")
     def _table_matches_counts(self) -> "Comparison":
+        by_level = self.violation_counts_by_level
         for label in ("new", "made_worse", "unchanged", "resolved"):
             for kind in ("undervoltage", "overvoltage", "thermal"):
                 total = self.violation_counts.get(label, {}).get(kind, 0)
-                listed = sum(1 for r in self.violation_table if r.label == label and r.kind == kind)
-                where = f"'{label}' {kind}"
-                if listed > WORST_N_PER_LABEL:
-                    raise ValueError(f"{where}: list at most {WORST_N_PER_LABEL} rows, got {listed}")
-                if listed > total:
-                    raise ValueError(f"{where}: {listed} rows listed but violation_counts says {total}")
-                if listed < min(total, WORST_N_PER_LABEL):
-                    raise ValueError(
-                        f"{where}: violation_counts says {total} but only {listed} rows listed "
-                        f"(list min({total}, {WORST_N_PER_LABEL}))"
-                    )
+                rows = [r for r in self.violation_table if r.label == label and r.kind == kind]
+                if kind == "thermal" or not by_level:
+                    # thermal rows have no level; results from before levels have no by-level counts
+                    groups = [(f"'{label}' {kind}", total, rows)]
+                else:
+                    per_level = {lv: by_level.get(lv, {}).get(label, {}).get(kind, 0) for lv in LEVELS_ASSESSED}
+                    if sum(per_level.values()) != total:
+                        raise ValueError(f"'{label}' {kind}: violation_counts says {total} but "
+                                         f"violation_counts_by_level adds up to {sum(per_level.values())}")
+                    if any(r.level is None for r in rows):
+                        raise ValueError(f"'{label}' {kind}: every voltage row needs a level")
+                    groups = [(f"'{label}' {kind} at level '{lv}'", n, [r for r in rows if r.level == lv])
+                              for lv, n in per_level.items()]
+                for where, group_total, group in groups:
+                    listed = len(group)
+                    if listed > WORST_N_PER_LABEL:
+                        raise ValueError(f"{where}: list at most {WORST_N_PER_LABEL} rows, got {listed}")
+                    if listed > group_total:
+                        raise ValueError(f"{where}: {listed} rows listed but the counts say {group_total}")
+                    if listed < min(group_total, WORST_N_PER_LABEL):
+                        raise ValueError(
+                            f"{where}: the counts say {group_total} but only {listed} rows listed "
+                            f"(list min({group_total}, {WORST_N_PER_LABEL}))"
+                        )
         return self
 
 
@@ -345,18 +409,20 @@ def _snapshot_problems(name: str, s: Snapshot, lim: Optional[Limits]) -> list[st
         if not s.v_min_pu <= v <= s.v_max_pu:
             out.append(f"V2 {name}.charger_bus_v_pu['{node}'] = {v} is outside this snapshot's "
                        f"v_min_pu {s.v_min_pu} .. v_max_pu {s.v_max_pu}; recheck both values")
-    # V7: no duplicates
-    nodes = [v.node for v in s.voltage_violations]
+    # V7: no duplicates (voltage_violations and voltage_not_assessed together)
+    all_voltage = list(s.voltage_violations) + list(s.voltage_not_assessed)
+    nodes = [v.node for v in all_voltage]
     dup_nodes = sorted({n for n in nodes if nodes.count(n) > 1})
     if dup_nodes:
-        out.append(f"V7 {name}.voltage_violations lists these nodes more than once: {dup_nodes}; list each node once")
+        out.append(f"V7 {name}.voltage_violations / voltage_not_assessed list these nodes more than once: "
+                   f"{dup_nodes}; list each node once")
     els = [t.element for t in s.thermal_violations]
     dup_els = sorted({e for e in els if els.count(e) > 1})
     if dup_els:
         out.append(f"V7 {name}.thermal_violations lists these elements more than once: {dup_els}; list each element once")
     # V8: every listed violation is really outside its limit (a value exactly at a limit is not a violation)
     if lim is not None:
-        for v in s.voltage_violations:
+        for v in all_voltage:  # V8 applies to both lists
             if v.kind == "undervoltage" and not v.value_pu < lim.v_min_pu:
                 out.append(f"V8 {name}.voltage_violations: {v.node} undervoltage {v.value_pu} is not below "
                            f"v_min_pu {lim.v_min_pu}; remove it. The voltage tool lists every node of a violating "

@@ -75,13 +75,16 @@ def site_request(request: EvaluationRequest, run_id: str) -> SiteRequest:
                        demo_location=request.demo_location)
 
 
-def grid_request(site: SiteResult, profile: StationProfile, settings: FlowSettings) -> GridRequest:
+def grid_request(site: SiteResult, profile: StationProfile, settings: FlowSettings, *,
+                 load_level: Optional[str] = None, level_model_file: Optional[str] = None) -> GridRequest:
     """Agent 3's input: the resolved bus and feeder, the charger from the station profile (kw = total_kw),
-    and the limits from configuration."""
+    and the limits from configuration. For a load level other than as modelled, `level_model_file` (the
+    generated master) replaces the resolved feeder; `load_level` is passed on for tracing ('as_modelled' if empty)."""
     if site.status != "ok":
         raise ValueError(f"Agent 3 needs a resolved site; Agent 2 returned '{site.status}'")
     return GridRequest(
-        model_file=site.model_file, bus=site.bus, charger=ChargerSpec(kw=profile.total_kw),
+        model_file=level_model_file or site.model_file, bus=site.bus, charger=ChargerSpec(kw=profile.total_kw),
         limits=Limits(v_min_pu=settings.v_min_pu, v_max_pu=settings.v_max_pu,
                       thermal_limit_pct=settings.thermal_limit_pct),
+        load_level=load_level or "as_modelled",
     )

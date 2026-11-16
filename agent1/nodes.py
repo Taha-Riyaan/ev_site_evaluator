@@ -161,7 +161,8 @@ class Nodes:
     async def agent3(self, state: RunState) -> dict:
         started = _now()
         attempt, attempts = self._attempt(state, "agent3")
-        request = grid_request(state.site_result, state.station_profile, self.settings)
+        request = grid_request(state.site_result, state.station_profile, self.settings, load_level=state.load_level,
+                               level_model_file=state.level_model_file)
         run_dir = agent_dir(self.settings.runs_dir, state.run_id, "agent3", attempt)
         with token_usage() as usage:
             gr = await self.agents.agent3(request, run_id=state.run_id, run_dir=run_dir)

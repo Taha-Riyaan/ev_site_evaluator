@@ -3,7 +3,7 @@
   "failed_stage": null,
   "reason": null,
   "run_facts": {
-    "procedure_version": "0.3.1",
+    "procedure_version": "0.3.3",
     "bus_nodes": [
       1,
       2,
@@ -15,6 +15,8 @@
     "control_mode": "Static",
     "baseline_max_iterations": 15,
     "charger_max_iterations": 15,
+    "baseline_max_control_iter": 100,
+    "charger_max_control_iter": 100,
     "baseline_converged": true,
     "charger_converged": true,
     "charger_confirmed_in_model": true,
@@ -33,6 +35,7 @@
       "3": 0.9988839974218265
     },
     "voltage_violations": [],
+    "voltage_not_assessed": [],
     "thermal_violations": [
       {
         "element": "line.l115",
@@ -92,6 +95,7 @@
       "3": 0.9928605693709043
     },
     "voltage_violations": [],
+    "voltage_not_assessed": [],
     "thermal_violations": [
       {
         "element": "line.l115",
@@ -352,62 +356,71 @@
         "thermal": 5
       }
     },
+    "violation_counts_by_level": {},
     "violation_table": [
       {
         "element": "line.l116",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 105.09355502817857,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.sw2",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 105.09345112535762,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l52",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 100.59058087246993,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l115",
         "kind": "thermal",
         "baseline_value": 157.8598929480138,
         "with_charger_value": 178.88875483436252,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.sw1",
         "kind": "thermal",
         "baseline_value": 157.85973158597375,
         "with_charger_value": 178.88860154656697,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l3",
         "kind": "thermal",
         "baseline_value": 153.3409969072237,
         "with_charger_value": 174.3782605929775,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l7",
         "kind": "thermal",
         "baseline_value": 151.0633522017086,
         "with_charger_value": 172.10370516130337,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l10",
         "kind": "thermal",
         "baseline_value": 139.51541056363135,
         "with_charger_value": 160.6054877683592,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       }
     ]
   },
@@ -427,7 +440,8 @@
       "v_max_pu": 1.05,
       "thermal_limit_pct": 100.0,
       "current_limit_type": "norm_amps"
-    }
+    },
+    "load_level": null
   },
   "tool_calls_used": 30,
   "submission_attempts": 1,

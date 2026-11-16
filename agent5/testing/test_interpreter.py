@@ -204,9 +204,22 @@ def test_statements_with_warnings_review_and_missing_values(check_results):
 def test_r_lim_template(check_results):
     ev = evaluate_rules(gr_of("ok_600"), check_results["ok_600"], PROFILES["ok_600"])
     lim = ev.required_statements[-1]
-    assert lim.must_cover == ["one snapshot, not peak load", "a test feeder", "no service transformer",
+    assert lim.must_cover == ["one snapshot at the stated load level", "a test feeder", "no service transformer",
                               "the assumed power factor", "distance to existing stations not evaluated"]
     assert "power factor of 1.0" in lim.template
+    assert "(one loading condition: the model's own load level)" in lim.template   # no load_level (older result)
+    assert "peak load" not in lim.template
+
+
+@pytest.mark.parametrize("level,text", [
+    ("as_modelled", "(one loading condition: the model's own load level)"),
+    ("0.4", "(one loading condition: the model's loads scaled by 0.4)"),
+])
+def test_r_lim_names_the_load_level(check_results, level, text):
+    gr = gr_of("ok_600")
+    gr = gr.model_copy(update={"request": gr.request.model_copy(update={"load_level": level})})
+    lim = evaluate_rules(gr, check_results["ok_600"], PROFILES["ok_600"]).required_statements[-1]
+    assert lim.statement_id == "R-LIM" and text in lim.template
 
 
 # ---------------------------------------------------------------- submissions used below
@@ -315,10 +328,10 @@ def test_check_4_finds_numbers_anywhere_in_the_input(ctx):
     req, ev = ctx
     known = input_numbers(req)
     assert 3000.0 in known                                   # station profile total_kw
-    assert 0.9167 in known                                   # check_result settings_used
+    assert 0.8 in known                                      # check_result settings_used (C04 sanity range)
     assert 400.0 in known                                    # inside the placeholder caveat's text
     sub = {**valid_3000(ev), "points": [{"kind": "context", "text": "x", "in_summary": False,
-                                         "values": [{"name": "total", "value": 3000}, {"name": "sanity", "value": 0.9167}]}]}
+                                         "values": [{"name": "total", "value": 3000}, {"name": "sanity", "value": 0.8}]}]}
     assert _problems(sub, ctx) == []
 
 

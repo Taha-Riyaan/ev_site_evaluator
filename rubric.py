@@ -286,13 +286,21 @@ def required_statements(gr: GridResult, cr: CheckResult, sp: StationProfile) -> 
         out.append(RequiredStatement(statement_id="R-C6", template=" ".join(text), must_cover=cover))
     out.append(RequiredStatement(
         statement_id="R-LIM",
-        template=("This is a single snapshot study (one loading condition, not the feeder's peak load) on a test "
+        template=(f"This is a single snapshot study ({loading_condition(gr)}) on a test "
                   "feeder, not a real utility network. The charger is modelled directly on the primary feeder with no "
                   f"service transformer, at an assumed power factor of {gr.request.charger.power_factor}. Distance to "
                   "existing charging stations was not evaluated."),
-        must_cover=["one snapshot, not peak load", "a test feeder", "no service transformer",
+        must_cover=["one snapshot at the stated load level", "a test feeder", "no service transformer",
                     "the assumed power factor", "distance to existing stations not evaluated"]))
     return out
+
+
+def loading_condition(gr: GridResult) -> str:
+    """R-LIM's load level, from the request (D4). A missing level (older results) means as modelled."""
+    level = gr.request.load_level
+    if level is None or level == "as_modelled":
+        return "one loading condition: the model's own load level"
+    return f"one loading condition: the model's loads scaled by {level}"
 
 
 # --------------------------------------------------------------------------

@@ -123,7 +123,7 @@ def test_snapshot_values_are_the_tools_values_unrounded(ok_runs, kw):
     assert f.charger_kv_ll == 2.4017771198288433 * math.sqrt(3) and f.charger_name == "ev_charger_60"
     assert (f.baseline_converged, f.charger_converged, f.charger_confirmed_in_model) == (True, True, True)
     assert (f.baseline_max_iterations, f.charger_max_iterations, f.control_mode) == (15, 15, "Static")
-    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.3.1"
+    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.3.3"
 
 
 @pytest.mark.parametrize("kw,case", [(600, "ok_600"), (3000, "ok_3000")])
@@ -665,11 +665,12 @@ POINTER_CASES = {
         "but with_charger.solve A020 is solve #2"),
     "reading_from_a_failed_solve": (
         _set(["with_charger", "summary"], lambda d, e: e[1]["id"]),
-        {"inject": [("solve_snapshot", {}), ("get_results_summary_records", {})], "fail_solves": {3}},
+        {"inject": [("solve_snapshot", {"max_control_iter": S.max_control_iter}), ("get_results_summary_records", {})],
+         "fail_solves": {3}},
         "with_charger.summary: A031 was read in the state 'with charger, solve failed (solve #3, not converged)'"),
     "solve_pointer_to_a_failed_solve": (
         _set(["with_charger", "solve"], lambda d, e: e[0]["id"]),
-        {"inject": [("solve_snapshot", {})], "fail_solves": {3}},
+        {"inject": [("solve_snapshot", {"max_control_iter": S.max_control_iter})], "fail_solves": {3}},
         "with_charger.solve: A030 gave the state 'with charger, solve failed (solve #3, not converged)'"),
     "unknown_id": (_set(["baseline", "summary"], "A999"), {}, "baseline.summary: 'A999' is not an artifact ID of this run"),
     "missing_capacitor": (_set(["baseline", "capacitors"], lambda d, e: d["baseline"]["capacitors"][:-1]), {},
@@ -705,6 +706,21 @@ POINTER_CASES = {
         _set(["with_charger", "loading"], lambda d, e: e[0]["id"]),
         {"inject": [("get_current_loading_percent_records", {})]},
         "with_charger.loading: A030 was called without current_limit_type; pass current_limit_type='norm_amps'"),
+    "with_charger_solve_without_max_control_iter": (
+        _set(["with_charger", "solve"], lambda d, e: e[0]["id"]),
+        {"inject": [("solve_snapshot", {})]},
+        lambda: f"with_charger.solve: A030 was called without max_control_iter; every solve_snapshot must pass "
+                f"max_control_iter={S.max_control_iter}"),
+    "with_charger_solve_with_other_max_control_iter": (
+        _set(["with_charger", "solve"], lambda d, e: e[0]["id"]),
+        {"inject": [("solve_snapshot", {"max_control_iter": S.max_control_iter + 1})]},
+        lambda: f"with_charger.solve: A030 used max_control_iter={S.max_control_iter + 1}, but the setting is "
+                f"{S.max_control_iter}"),
+    "baseline_solve_without_max_control_iter": (
+        _set(["baseline", "solve"], lambda d, e: e[0]["id"]),
+        {"inject": [("solve_snapshot", {})]},
+        lambda: f"baseline.solve: A030 was called without max_control_iter; every solve_snapshot must pass "
+                f"max_control_iter={S.max_control_iter}"),
 }
 
 
@@ -764,7 +780,7 @@ def test_a_pointer_to_a_failed_call():
         "baseline": {"solve": "A002", "summary": "A002", "voltage_violations": "A002", "loading": "A002",
                      "voltages": "A002", "transformers": "A002", "capacitors": [],
                      "headline": {"feeder_kw": 1, "losses_kw": 1, "v_min_pu": 1, "v_max_pu": 1}}})
-    errs = check_pointers(sub, st, request(600))
+    errs = check_pointers(sub, st, request(600), S.max_control_iter)
     assert "baseline.summary: A002 failed (success false); point to a successful call" in errs
     assert "feeder.regcontrols: A002 is get_results_summary_records, not get_regcontrols_records" in errs
 
@@ -785,6 +801,7 @@ def test_charger_mismatch_is_reported_and_counted():
     ("pf", "0.9", "pf '0.9', but the request is 1.0"),
     ("model", "2", "model '2', but it must be 1"),
     ("conn", "delta", "conn 'delta', but it must be 'wye'"),
+    ("status", "variable", "status 'variable', but it must be 'fixed'"),
 ])
 def test_charger_read_back_checks(field, value, msg):
     data = json.loads(raw(600, 24))
@@ -792,6 +809,32 @@ def test_charger_read_back_checks(field, value, msg):
     llm = Tamper(lambda d, e: d, bad_times=3)
     replay_run(600, llm=llm, override={("get_element_data", "added"): json.dumps(data)})
     assert f"charger: A019 says {msg}" in llm.replies[0], llm.replies[0]
+
+
+def test_charger_status_fixed_is_accepted_whatever_the_case():
+    """The read-back is ['fixed']; the comparison ignores case."""
+    for shown in ("fixed", "Fixed", "FIXED"):
+        data = json.loads(raw(600, 24))
+        data["payload"]["status"] = [shown]
+        run, _ = replay_run(600, override={("get_element_data", "added"): json.dumps(data)})
+        assert run.result.status == "ok" and run.result.submission_attempts == 1, shown
+
+
+def test_charger_status_missing_from_the_read_back_is_rejected():
+    data = json.loads(raw(600, 24))
+    data["payload"].pop("status")
+    llm = Tamper(lambda d, e: d, bad_times=3)
+    replay_run(600, llm=llm, override={("get_element_data", "added"): json.dumps(data)})
+    assert "charger: A019 says status None, but it must be 'fixed'" in llm.replies[0]
+
+
+def test_the_charger_is_added_with_status_fixed():
+    """The stand-in follows SKILL.md step 5; the recorded read-back shows it (status ['fixed'])."""
+    run, _ = replay_run(600)
+    add = next(c for c in run.tool_calls if c.name == "add_element")
+    assert add.args["properties"]["status"] == "fixed"
+    assert json.loads(raw(600, 24))["payload"]["status"] == ["fixed"]
+    assert "status" in S.skill_path.read_text(encoding="utf-8").split("### 5. Add the charger")[1].split("### 6.")[0]
 
 
 def test_charger_check_must_follow_the_last_edit():

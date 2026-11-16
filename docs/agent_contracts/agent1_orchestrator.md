@@ -1,8 +1,8 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/agent_contracts/agent1_orchestrator.md` (copied 2026-11-15). Do not edit this copy; ask the user to update the original, then refresh this file.
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/agent_contracts/agent1_orchestrator.md` (copied 2026-11-16). Do not edit this copy; ask the user to update the original, then refresh this file.
 
 # Agent 1 (Orchestrator): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12)
 
 This contract records what the Orchestrator takes in, how it routes the run and what it returns.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -129,6 +129,20 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **The Orchestrator adds an envelope** around it (4.6), without rewriting it.
 - **When there's no verdict** (a stop, a failure, `charger_not_converged`): the envelope carries a plain-language statement of what happened and what the user can do next, with no invented cause.
 
+### 2.12 Optional load levels (decided and built 2026-11-16)
+- **Off by default.** `load_levels = "as_modelled"` runs one study at the model's own load, so behaviour and cost are unchanged.
+- **Opt-in: `load_levels = "standard"`,** or `--load-levels standard` on the CLI. It runs **three independent studies:** as modelled, load multiplier **0.7** and **0.4**. The levels are the user's choice, not a planning standard. They're defined in one place (`LEVEL_SETS` in `agent1/load_levels.py`).
+- **How a level is applied:**
+  - code writes a two-line master (`Redirect "<model>"` and `Set loadmult=<m>`) into **`FLOW_DERIVED_MODELS_DIR`**, which must be under the allowed roots, or the run stops with `invalid_input`;
+  - it's never written next to the model's files, and it's rewritten only if its content differs;
+  - Agent 3 adds the charger with `status=fixed`, so the multiplier doesn't scale it.
+- **Each level is a complete normal run** (Agents 2–5) with its own run ID (`<run_id>_L100`, `_L070`, `_L040`), folder and checkpoint, so each stays resumable. They run one after another.
+  - **Combined output:** `runs/<run_id>/levels.json` (per level: the child run ID, status, verdict, confidence, stop reason and cost) plus a summary line built by code, e.g. "as modelled: bad (high); 0.7: bad (high); 0.4: good (high)". There's no extra LLM call.
+  - **A stop or failure at one level doesn't stop the others.**
+- **Agent 3's request carries `load_level`** (`as_modelled`, `0.7`, `0.4`), echoed in its result. Agent 5's R-LIM names it.
+- **Cost:** about 3× a single run, e.g. about $2.30 on the 8500 by its measured full run (an estimate).
+- **Tested** with stand-ins on the 8500 (Agent 3 record §14). Not yet run live.
+
 ## 3. Reserved for later: follow-up studies (option D)
 - **A route Interpreter → Orchestrator → grid study,** allowed but unused for now. Agent 5's output has a reserved `followup_request` field, always empty for now.
 - **Follow-up results are stored separately** from the original study: their own state slot (`followups`, 4.4) and their own run folder (e.g. `runs/<id>/followup_1/`).
@@ -145,6 +159,7 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | `model_file` | text | no (`developer` only) | The feeder's master `.dss` file, under the allowed folders. Without it, the configured default feeder is used | `.../123Bus/IEEE123Master.dss` |
 | `demo_location` | text | when `demo` | A name from the demo table (4.3) | `demo_site_a` |
 | `station_profile` | `StationProfile` | yes | The station to test | — |
+| `load_levels` | one of `as_modelled` / `standard` | no (default `as_modelled`) | One study, or the three load levels (§2.12) *(added 2026-11-16)* | `as_modelled` |
 
 **`StationProfile`**
 
@@ -162,6 +177,8 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **The demo table's feeder:** `AGENT2_IEEE123_MODEL_FILE`, separate on purpose, with **no fallback** to the default feeder (which could map bus 60 onto the wrong feeder).
 
 **Validation is strict:** fields that don't belong to the chosen mode are rejected, e.g. a demo-mode form with a `bus`.
+
+**Setting for load levels** *(2026-11-16)*: `FLOW_DERIVED_MODELS_DIR`, the folder for the generated load-level masters. It must be under the allowed roots, and it's required only for `standard`.
 
 ### 4.2 Agent 2 (Site Resolver): `SiteRequest` → `SiteResult`
 
@@ -305,3 +322,7 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 
    Notices: `not_reviewed` on every run, plus `illustrative_mapping` on the two demo-mode runs. All the expected verdicts in the contracts held (600 kW good, 3 MW bad on 150r.2).
    - **Measured cost:** a completed run costs **$1.26–1.48** (five runs, including 2026-11-09), and Agent 3 is about 95% of it: $1.21–1.36 at 480–600 kW, $1.41 at 3 MW. Agents 4 and 5 together cost $0.06–0.07. A stop at Agent 3's bus check costs **$0.18** (three runs). A missing model file costs **$0**.
+5. **First full run on a large feeder** (2026-11-16, run `20261116T090135Z_3d4b23`, Agent 3 v0.3.1): IEEE 8500-node, `--bus m1047325 --model-file …\8500-Node\Master.dss`, `dc_fast` 4 × 150 kW.
+   - **Outcome:** `completed` on the first attempt, no reruns. Route: R-A3-OK → R-A4-PROCEED-WITH-WARNINGS (C04) → R-A5-OK.
+   - **Verdict:** **bad, limited**. V-A1 to V-A4 and C-2 fired. Limiting factor `sx2748781a.1` (undervoltage, 0.9158 pu). Notice `not_reviewed`.
+   - **Cost:** $0.7697 (Agent 3 251,254 / 4,066 tokens, $0.5432; Agent 4 41,713 / 1,726, $0.1007; Agent 5 50,317 / 2,520, $0.1258). Agents 4 and 5 cost more than on the 123-bus because they receive the full violation lists. Findings: Agent 3 record §13.

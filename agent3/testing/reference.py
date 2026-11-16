@@ -1,7 +1,7 @@
 """Generate the answer key for the checklist, independently of the agent.
 
 Calls the PowerMCP OpenDSS tool functions directly (in-process, no MCP, no LLM),
-using exactly Agent 3's settings. Rerun it whenever the settings or the feeder
+using exactly Agent 3's settings (every solve passes max_control_iter = AGENT3_MAX_CONTROL_ITER). Rerun it whenever the settings or the feeder
 change. It must run with the Python that has PowerMCP's dependencies (mcp>=2), e.g.
 
     <powermcp-python> -m agent3.testing.reference --powermcp <path-to-PowerMCP> --feeder <IEEE123Master.dss>
@@ -46,7 +46,17 @@ def main():
     ap.add_argument("--out", default=str(HERE / "answer_key.json"))
     ap.add_argument("--bus", help="Run one custom case on this bus (needs --kw; use --out so the answer key is not overwritten)")
     ap.add_argument("--kw", type=float, help="Charger kW for the custom case (needs --bus)")
+    ap.add_argument("--max-control-iter", type=int, help="max_control_iter for every solve. Default: Agent 3's setting "
+                    "AGENT3_MAX_CONTROL_ITER, when agent3.settings can be imported (the PowerMCP Python usually lacks "
+                    "pydantic-settings: then pass the value)")
     a = ap.parse_args()
+    if a.max_control_iter is None:
+        try:
+            from agent3.settings import load_settings
+            a.max_control_iter = load_settings().max_control_iter
+        except ImportError:
+            ap.error("--max-control-iter is needed here (agent3.settings can't be imported in this Python): "
+                     "give the value of AGENT3_MAX_CONTROL_ITER")
     a.out = str(Path(a.out).resolve())  # OpenDSS changes the working directory when it compiles, so fix --out now
     if (a.bus is None) != (a.kw is None):
         ap.error("--bus and --kw go together")
@@ -60,14 +70,16 @@ def main():
 
     P = lambda r: r["payload"]  # noqa: E731
 
+    mci = a.max_control_iter
+
     def solve():
-        """Defaults first; if that does not converge, the procedure's retries (50, then 100 iterations).
-        Identical to a single default solve whenever the default converges (the 123-bus feeder)."""
-        s = P(S.solve_snapshot())
+        """SKILL.md's rule: defaults first; if that does not converge, the retries (50, then 100 iterations).
+        Every call, retries included, passes max_control_iter (AGENT3_MAX_CONTROL_ITER)."""
+        s = P(S.solve_snapshot(max_control_iter=mci))
         for n in (50, 100):
             if s["converged"]:
                 break
-            s = P(S.solve_snapshot(max_iterations=n))
+            s = P(S.solve_snapshot(max_iterations=n, max_control_iter=mci))
         return s
 
     def record(bus, regs, caps, lim):
@@ -80,7 +92,7 @@ def main():
         caps_s = {c: C.parse_states(P(M.get_element_data("capacitor", c))["states"][0]) for c in caps}
         volt = C.voltage_violations(vv["records"], lim)
         therm = C.thermal_violations(iv["records"].get("index", []), lp["records"], lim)
-        taps = {r: float(t) for r, t in zip(tr["name"], tr["tap"]) if r in regs}
+        taps = {r: float(t) for r, t in zip(tr["name"], tr["tap"]) if r.lower() in regs}
         return C.snapshot(summary, volt, therm, ln, bus, taps, caps_s), {**volt, **therm}, ln
 
     key = {"generated": datetime.now(timezone.utc).isoformat(), "procedure_version": PROCEDURE_VERSION,
@@ -96,7 +108,7 @@ def main():
         b = P(M.get_buses_records())
         i = b["name"].index(bus)
         kv = C.charger_kv_ll(b["kv_base"][i])
-        regs = P(M.get_regcontrols_records())["transformer"]
+        regs = {r.lower() for r in P(M.get_regcontrols_records())["transformer"]}  # names differ in case between tables (8500)
         caps = [n.split(".", 1)[1] for n in P(M.get_pd_elements_records())["name"] if n.startswith("capacitor.")]
         s0 = solve()
         b0, v0, ln0 = record(bus, regs, caps, lim)
