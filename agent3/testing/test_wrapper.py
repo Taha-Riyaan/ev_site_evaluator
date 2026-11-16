@@ -42,7 +42,19 @@ BASE = dict(summary=9, vv=10, currents=11, loading=12, voltages=13, transformers
 WITH = dict(summary=26, vv=27, currents=28, loading=29, voltages=30, transformers=31, caps=(32, 33, 34, 35))
 
 
+REGENERATE = ("python -m agent3.testing.dump_tool_outputs --kw {kw} "
+              "--out agent3/testing/fixtures/tool_outputs/kw{kw} --scrub")
+
+
+def need_recording(kw: int) -> None:
+    """The recorded outputs are local test data, kept out of git (.gitignore). Skip, with the
+    command that makes them (free: real PowerMCP, no LLM), when they aren't there."""
+    if not (dump_folder(kw) / "index.json").is_file():
+        pytest.skip(f"no recorded tool outputs for {kw} kW; make them with: {REGENERATE.format(kw=kw)}")
+
+
 def raw(kw: int, call: int) -> str:
+    need_recording(kw)
     return ReplayServer(dump_folder(kw)).raw(call)
 
 
@@ -66,6 +78,7 @@ class Recording(ProcedureStandIn):
 
 
 def replay_run(kw=600, llm=None, req_kw=None, run_dir=None, ref_base=None, settings=None, **server_kw):
+    need_recording(kw)
     srv = ReplayServer(dump_folder(kw), **server_kw)
     log: list = []
     run = asyncio.run(run_loop(request(req_kw or kw), llm or ProcedureStandIn(), srv.tools(), settings or S,
@@ -463,6 +476,7 @@ def test_bus_not_found_view():
 
 @pytest.fixture(scope="module")
 def store3000():
+    need_recording(3000)
     st = ArtifactStore()
     for e in ReplayServer(dump_folder(3000)).index:
         st.record(e["call"], e["tool"], e["args"], raw(3000, e["call"]))
@@ -636,7 +650,11 @@ def _set(path, value):
     return mutate
 
 
-SUMMARY_FEEDER_KW = P(600, BASE["summary"])["P feeder (kW)"][0]
+def _headline_message() -> str:
+    """Read at test time (not import time), so a missing recording skips instead of erroring."""
+    x = P(600, BASE["summary"])["P feeder (kW)"][0]
+    return f"baseline.headline.feeder_kw is {round(x, 1)!r} but A007 says {x!r}"
+
 
 POINTER_CASES = {
     "wrong_tool": (_set(["baseline", "summary"], lambda d, e: d["baseline"]["voltages"]), {},
@@ -662,8 +680,9 @@ POINTER_CASES = {
     "capacitor_from_the_other_snapshot": (
         _set(["with_charger", "capacitors"], lambda d, e: d["baseline"]["capacitors"]), {},
         "with_charger.capacitors[0]: A012 was read in the state 'baseline, solved (solve #1, converged)'"),
-    "headline_mismatch": (_set(["baseline", "headline", "feeder_kw"], round(SUMMARY_FEEDER_KW, 1)), {},
-                          f"baseline.headline.feeder_kw is {round(SUMMARY_FEEDER_KW, 1)!r} but A007 says {SUMMARY_FEEDER_KW!r}"),
+    "headline_mismatch": (_set(["baseline", "headline", "feeder_kw"],
+                               lambda d, e: round(d["baseline"]["headline"]["feeder_kw"], 1)), {},
+                          _headline_message),
     "code_only_caveat_from_the_llm": (_set(["caveats"], [{"code": "no_service_transformer", "detail": "x"}]), {},
                                       "'no_service_transformer' is added by code, not by you"),
     "note_on_an_absent_code_caveat": (_set(["caveat_notes"], [{"code": "losses_decreased", "llm_note": "x"}]), {},
@@ -711,6 +730,7 @@ def test_pointer_errors_go_back_and_count_an_attempt(case):
     opts = dict(opts)
     llm = Tamper(mutate, inject=opts.pop("inject", ()))
     run, log = replay_run(600, llm=llm, **opts)
+    expected = expected() if callable(expected) else expected
     assert run.result.status == "ok", run.result.reason
     assert run.result.submission_attempts == 2
     assert len(llm.replies) == 1 and llm.replies[0].startswith("Submission rejected (1/3).")
@@ -838,6 +858,9 @@ def test_a_parse_error_in_extraction_is_unexpected_error_with_partial_results():
 @pytest.mark.parametrize("case", ["ok_600", "ok_3000"])
 def test_v020_grid_results_still_load(case):
     path = HERE / "fixtures" / "grid_results_v020" / f"{case}.json"
+    if not path.is_file():  # local test data, kept out of git (.gitignore)
+        pytest.skip(f"no v0.2.0 result at {path}; make it with: "
+                    f"git show 66afc90:fixtures/grid_results/{case}.json > {path.relative_to(HERE.parent.parent)}")
     gr = GridResult.model_validate_json(path.read_text(encoding="utf-8"))
     assert gr.status == "ok" and gr.run_facts.procedure_version == "0.2.0"
     assert gr.artifacts == [] and gr.caveats and all(c.source == "llm" and c.llm_note is None for c in gr.caveats)

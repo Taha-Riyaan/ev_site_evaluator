@@ -458,6 +458,13 @@ def test_grid_result_json_round_trip():
     assert GridResult.model_validate_json(gr.model_dump_json()) == gr
 
 
+needs_recording_600 = pytest.mark.skipif(
+    not (dump_folder(600) / "index.json").is_file(),
+    reason="no recorded 600 kW tool outputs (local test data, kept out of git); make them with: "
+           "python -m agent3.testing.dump_tool_outputs --kw 600 --out agent3/testing/fixtures/tool_outputs/kw600 --scrub")
+
+
+@needs_recording_600
 def test_runner_fills_comparison_for_ok():
     """Offline: the stand-in on recorded 600 kW outputs; code extracts the facts and computes the comparison."""
     run, _ = loop(ProcedureStandIn(), ReplayServer(dump_folder(600)).tools())
@@ -469,6 +476,7 @@ def test_runner_fills_comparison_for_ok():
     assert drop.node == "83.1" and drop.delta_pu == drop.with_charger_pu - drop.baseline_pu
 
 
+@needs_recording_600
 def test_runner_leaves_comparison_empty_on_failure():
     """Every with-charger solve fails: charger_not_converged with the baseline kept, no comparison."""
     run, _ = loop(ProcedureStandIn(), ReplayServer(dump_folder(600), fail_solves={2, 3, 4}).tools())
