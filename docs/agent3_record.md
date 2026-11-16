@@ -1,8 +1,8 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-15). Do not edit this copy; ask the user to update the original, then refresh this file.
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-16). Do not edit this copy; ask the user to update the original, then refresh this file.
 
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · last edited 2026-11-15 (live checklist 37/37, measured costs, §6.3 and §8 updated)
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · last edited 2026-11-16
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -90,6 +90,7 @@ See section 9 for what was tested and found.
 - **No submission:** if the LLM stops without calling `submit_result`, it gets one reminder (cheap), then the run returns a failure status.
 
 ### 3.5 Output (`AgentSubmission` → `GridResult`)
+*(Since v0.3.0 the LLM submits pointers to saved tool results, and code fills every value below. The old submission content is now called `GridFacts`, and the `GridResult` JSON is unchanged apart from added optional fields. See section 13.)*
 *(Since v0.2.0, the snapshots hold **full violation lists** instead of counts, and the `comparison` is **computed by code** and sits in `GridResult` rather than being submitted by the LLM. See section 12.)*
 - **`status`:**
   - `ok`
@@ -130,6 +131,7 @@ See section 9 for what was tested and found.
   - `charger_name_changed`, `value_unavailable`, `other`
 
 ### 3.6 Procedure (`SKILL.md`)
+*(This is the v0.2.0 procedure. In v0.3.0 (section 13): the LLM notes artifact IDs instead of copying values, `get_violation_currents_elements_records` is no longer called, and step 9 (largest drop) is done by code.)*
 1. **Load the model:** compile, then check the model summary.
 2. **Check the bus:** exists, has three phases, read its kV. Then list the regulators and capacitors. This comes **before** any solve.
 3. **Solve the baseline.**
@@ -171,6 +173,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
   - **Stop at the bus check** (`bus_not_found`, `phase_mismatch`): $0.18 (three runs, about 87k input tokens).
   - **Missing model file:** $0, because the preflight stops it before the LLM.
   - The stand-in estimate of about $2.85 (section 9) was too high, because the real LLM batches its tool calls into about 10 turns. The first estimate of $1–1.50 was about right. Run details: section 9, "Live runs".
+  - **v0.3.0 (the wrapper), measured 2026-11-16:** **$0.41** for one live `ok_600` run (187,705 input, 2,987 output tokens), about 70% less than v0.2.0. The figures above are for v0.2.0. Details: section 13.
 
 ## 4. Choices made during the build (please confirm)
 1. **"Worst 10" is per label *and* per kind** (thermal, undervoltage, overvoltage), not per label alone.
@@ -184,7 +187,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
 4. **Caveats are coded** (code plus detail) rather than free text, so later agents and code can act on them.
 5. **A missing model file is detected through the model summary.** `compile_opendss_file` reports success even when the file doesn't exist (OpenDSS only prints "not found" on the server's stdout). So step 1 checks `get_model_summary_records`: 0 buses → `model_not_found`.
 6. **The charger bus's voltage comes from the LN voltage table.** `get_element_data` on a load returns its properties but no voltages, which was checked. The table is about 9k characters on the 123-bus, and it's also needed for the largest voltage drop.
-7. **Thermal % comes from `get_current_loading_percent_records`.** The thermal violation tool returns currents in amps, not percentages. The procedure uses it to find the violating elements, then reads their % from the loading table (the highest value across terminals and phases).
+7. **Thermal % comes from `get_current_loading_percent_records`.** ~~The thermal violation tool returns currents in amps, not percentages.~~ **Corrected 2026-11-16:** the violation tool returns **% loading** too. It builds the same loading table and keeps the rows over 100% (strictly), checking only Terminal1 on transformers (verified in the py-dss-toolkit source and on the dump: an exact match on every value). Until v0.3.0 the procedure used it to find the violating elements, then read their % from the loading table. **Since v0.3.0, code takes thermal violations from the loading table alone** (section 13).
 8. **The voltage violation tool lists a whole bus** if any of its nodes violates, along with values for all its nodes. The procedure counts only node values actually outside the limits. In testing, node 83.1 at 1.0434 pu was listed beside the real violation at 83.2.
 
 ## 5. Reference numbers under tonight's settings (IEEE 123-bus, `IEEE123Master.dss`)
@@ -231,6 +234,8 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 - **Recovery:** the full set of allowed recovery actions and attempt limits. Tonight's are placeholders.
 
 ### 6.3 Remaining LLM copying risk (after v0.2.0)
+**✅ Resolved in v0.3.0 (section 13).** Code now fills every value from the saved tool results, and the LLM only points to them, so risks 1–3 below are gone. A wrong pointer is caught by the pointer, state, limits and headline checks. Risk 3 had actually happened: the live 480 kW run (`20261116T005330Z_110742`, v0.2.0) reported the largest drop at 63.1, where code finds 83.1 (−0.007468 pu). The record of v0.2.0 follows.
+
 *(Rewritten 2026-11-15. Until v0.2.0 the LLM also did the comparison: matching rows, subtracting, labelling and counting. The risks of that, misaligned rows, wrong labels near the thresholds, miscounts and subtraction errors, are gone: `build_comparison` now does all of it in code, and the label validators (section 4.3) stay as a check on that code.)*
 - **What the LLM still does by hand,** and what can go wrong:
   1. **Copying values** from tool output into the snapshots (feeder kW, losses, min and max V, charger-bus voltages, violation values, taps). A wrong digit or a swapped node passes the validators unless it breaks internal consistency (section 12, item 4).
@@ -249,22 +254,18 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
   - **For:** it formats more reliably.
   - **Against:** it's really two LLM roles, it can't go back for missing evidence, it's more prone to copying errors from a long transcript, and it costs two calls.
 
-### 6.5 Wrapper stage (next after the core works)
-- **The wrapper itself:** on the client side, it saves every tool result (with its arguments) as an artifact under `runs/<run_id>/attempt_N/`. Small results go back to the LLM in full; large ones as a summary plus an artifact ID. PowerMCP stays untouched.
-- **Still to decide:**
-  - artifact naming and layout
-  - the size threshold for "large"
-  - the pointer format
-  - the extraction code
-- **Traceability:** run facts already record the procedure version and settings. With the wrapper, the run folder holds the full record.
+### 6.5 Wrapper stage
+**✅ Built in v0.3.0 (section 13).** All four open points are decided there: artifact naming and layout (`artifacts/A<NNN>_<tool>.json`), the size threshold (8,000 characters, a placeholder), the pointer format (artifact IDs per snapshot slot) and the extraction code (`agent3/extract.py`). The run folder now holds the full record of every tool result.
 
 ### 6.6 Other possible improvements
 - **An `improved` label:** "unchanged" currently also covers violations that got better but are still there (e.g. 112% → 108%).
 - ~~**A pre-flight check in code**~~ **Done** in the runner (section 9).
 - ~~**OpenDSS prints to stdout.**~~ **Confirmed and fixed** with `mcp_stdio_filter.py` (section 9).
-- **Prompt caching** to cut the cost of long runs: Agent 3 is about 95% of a full run's cost, **$1.21–1.41 per OK run as measured** (section 3.7). The procedure, tool schemas and earlier results are resent on every turn.
-- **Cost of `get_pd_elements_records`:** it's used only to find capacitor names, and it returns every element (about 12k characters on the 123-bus). A cheaper lookup would help on larger feeders.
-- **A provenance check (later):** code confirms that every submitted number appears in a logged tool result (from the transcript), and sends any miss back to the LLM. It's a cheap way to catch copying errors before the wrapper exists.
+- **Prompt caching and a curated tool list** to cut cost. Since v0.3.0 an OK run costs about $0.41 (section 13). About 140k of its 188k input tokens are the fixed procedure plus the schemas of all 55 PowerMCP tools (15,934 tokens on the first turn), resent on every one of the 9 turns. Caching that part, or binding only the tools the procedure uses (section 6.2), are the next savings.
+- ~~**Cost of `get_pd_elements_records`**~~ **Resolved in v0.3.0:** the LLM gets a view with only the capacitor names (27,752 → 127 characters). The full result is on disk.
+- ~~**A provenance check**~~ **Dropped in v0.3.0:** the LLM no longer copies numbers. The 8 headline numbers it still writes are checked exactly against the pointed artifact (section 13). Numbers in its free text (reasons, notes) stay unchecked.
+- **Token logging and a cost guard for `run_case`** *(added 2026-11-16)*. The v0.3.0 live run used a scratchpad wrapper to count tokens and stop at $1.30, because `run_case` has neither. Every standalone Agent 3 run should log both.
+- **The LLM's reasoning can't be inspected.** Its thinking blocks come back empty (signature only), and the transcript stores the raw content blocks. Noted, not a fault.
 
 ## 7. Verified tool behaviour (123-bus and 13-bus, 2026-11-02)
 
@@ -279,7 +280,7 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 | `solve_snapshot(control_mode, max_iterations, max_control_iter)` | `converged`, `control_iterations`, `control_iteration_limit_hit` | small |
 | `get_results_summary_records` | feeder P and Q, losses P and Q, max and min V (**no location**) | ~0.3k |
 | `get_violation_voltage_ln_nodes_records(v_min_pu, v_max_pu)` | buses with any node out of limits, **with all their node values** | small to moderate |
-| `get_violation_currents_elements_records(current_limit_type)` | violating elements, with **currents in amps** | ~1k |
+| `get_violation_currents_elements_records(current_limit_type)` | violating elements, with **% loading** per terminal and phase *(corrected 2026-11-16: not amps)*. The rows of the loading table over 100% (strictly); transformers are judged on Terminal1 only. **Not used since v0.3.0** | ~1.7k |
 | `get_current_loading_percent_records(current_limit_type)` | % loading for every element, per terminal and phase | ~17k |
 | `get_voltage_mag_ln_nodes_records` | LN voltage per bus and node | ~9k |
 | `get_element_data(class, name)` | all properties of one element (a load: **no voltages**; a capacitor: `states`) | ~1k |
@@ -289,9 +290,11 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 Also: the violation tools default to **0.95 / 1.05** in the current source, although their descriptions still say 1.04. The design doc has been corrected.
 
 ## 8. Next steps
-*(Rewritten 2026-11-15. The earlier list (set up, read the transcripts, the 123-bus baselines, v0.2.0, the remaining live cases) is done; see sections 9, 10 and 12.)*
-1. **The provenance check** (section 6.6). It needs the transcript to keep full tool results (section 6.3).
-2. **The wrapper stage** (section 6.5).
+*(Rewritten 2026-11-16. Done: the earlier list, the wrapper (v0.3.0, section 13). The provenance check was dropped; section 6.6.)*
+1. **Commit `agent3-wrapper`,** after updating `README.md` (line 23 still describes the v0.2.0 submission).
+2. **Test on a larger feeder (IEEE 9500-node)** before merging to `main`. Run the free tool-output dump (`python -m agent3.testing.dump_tool_outputs`) on it first, since the views were written against the 123-bus formats. Then a live run, with the user's OK. Check its split-phase transformers' winding kVAs (section 13, "Later").
+3. **Prompt caching or a curated tool list** (sections 6.2, 6.6).
+4. **Token logging and a cost guard for `run_case`** (section 6.6).
 
 ## 9. Runner and checklist: what was built, tested and found (2026-11-02)
 
@@ -308,7 +311,7 @@ With the Agent 3 environment active (setup in `README.md`), from the repo root, 
 | `python -m agent3.run_case --bus 60 --kw 600 --standin` | One run by hand with the stand-in; prints a summary and the run folder | free |
 | `python -m agent3.run_case --bus 60 --kw 600` | One live run by hand | about $1.21–1.41 (an OK case) |
 
-*The checklist report doesn't print costs. The live checklist figures come from pipeline runs of the same Agent 3 cases (section 3.7), so for a checklist run they're estimates.*
+*The checklist report doesn't print costs. The live checklist figures come from pipeline runs of the same Agent 3 cases (section 3.7), so for a checklist run they're estimates. **They're v0.2.0 figures;** under v0.3.0 an `ok_600` run measured $0.41 (section 13), and the others haven't been measured yet.*
 
 **Where runs go** (since 2026-11-08; `runs/` is ignored by git):
 
@@ -522,3 +525,103 @@ Two small changes to Agent 3, made for the Orchestrator. The procedure (SKILL.md
 2. **An optional `run_dir` argument to `run_grid_agent`.** If given, it's the exact folder for the transcript. The Orchestrator passes `runs/<run_id>/agent3/attempt_N/` for a rerun, so nothing is overwritten. Without it, the behaviour is unchanged (`<runs_root>/<run_id>/agent3/`).
 
 **Verified (free checks only):** pytest 58 passed: the 53 earlier tests unchanged, plus 5 new ones. They check that the marker is set on an LLM failure, isn't set on other `agent_loop` failures, is only valid with `unexpected_error`, and isn't in the LLM's schema; and that `run_dir` overrides the folder. The stand-in checklist: 37/37.
+
+## 13. v0.3.0: the tool-result wrapper (designed 2026-11-15, built and live-tested 2026-11-16)
+
+Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `agent3-wrapper`, followed by one round of fixes. **Not yet merged to `main`.**
+
+**The principle ("Level 2"):** the LLM stays the **operator and investigator**. It runs the procedure, makes the decisions (bus, phases, kV, charger, recovery, failure status, its own caveats) and **points to saved tool results**. **Code fills every number** from those results. This finishes the v0.2.0 split (section 12), where code already did the arithmetic.
+
+### What it does
+- **Artifacts.** Every tool call except `submit_result` and `read_artifact` is saved in full as `runs/<run_id>/agent3/[attempt_N/]artifacts/A<NNN>_<tool>.json`. Each file holds the ID, call number, tool, arguments, success flag, model state, solve number, sizes and the raw result text. `GridResult.artifacts` lists the ones used (`ArtifactRef`, design doc §3.7).
+- **Model state.** The wrapper tracks the model's state: `loaded, not solved` → `baseline, solved (solve #k)` → `charger added, not solved` → `with charger, solved`, plus `… solve failed`. Every tool message starts with a header, e.g. `[A015 · get_voltage_mag_ln_nodes_records · state: baseline, solved (solve #1, converged)]`.
+- **What the LLM sees:**
+  - **errors:** the full text, always;
+  - **six named tools, always as a view:**
+    - buses: the requested bus's row plus the bus count
+    - pd_elements: the capacitor names
+    - transformers: the regulators' tap, mintap, maxtap and kvs
+    - voltage violations: the count plus the worst 10 node values per kind
+    - loading: the count over the limit plus the worst 10
+    - voltages: the charger bus, the feeder minimum and maximum, the node count
+  - **other tools:** in full up to 8,000 characters; above that, a generic view (row count, columns, first 5 rows).
+- **`read_artifact(id, filter, offset, limit)`.** Filters take the form `field op value` (ops `= != < <= > >= contains`, joined with AND). It returns 20 rows by default, 100 at most, and counts against the 40-call cap. It's for targeted look-ups when investigating.
+- **The submission** (`AgentSubmission`, now pointer-based):
+  - status, stage and reason
+  - feeder pointers (model summary, buses, regcontrols, pd_elements)
+  - per snapshot: pointers to the solve, summary, voltage violations, loading, voltages, transformers and each capacitor, plus **8 headline numbers** (feeder kW, losses kW, min and max V for each snapshot), which must match the artifact **exactly**
+  - the charger name and a pointer to its read-back
+  - recovery actions
+  - the LLM's own caveats (`value_unavailable`, `charger_name_changed`, `other`)
+  - `caveat_notes` on code caveats
+
+  The `submit_result` schema shrank from 8,971 to 6,623 characters.
+- **Models.** The old submission content is renamed `GridFacts`, unchanged (validators V1–V8 included). `GridResult` subclasses it. **The `GridResult` JSON is unchanged** apart from new optional fields: `artifacts`, and `Caveat.source` (`code` / `llm`) and `Caveat.llm_note`. Old results still load, so Agents 4 and 5, the fixtures and `recheck` work as before.
+- **Checks when the LLM submits** (errors go back to it and count against its 3 attempts):
+  - each pointer exists, is from the right tool, succeeded, and was taken in the right state;
+  - every capacitor has a pointer;
+  - the headline numbers match exactly;
+  - the charger's read-back matches what was set (`bus1`; kV, kW and pf within a relative 1e-6; `model` 1; wye);
+  - **the voltage-violation and loading calls used the study's limits,** including the limits the tool reports back (these tools keep a session-wide setting);
+  - **solve order:** the with-charger solve came after the last add or edit of the charger (added by Claude Code; kept);
+  - no code-only caveat codes from the LLM.
+- **Extraction (code)** builds `GridFacts` with no rounding:
+  - the summary values;
+  - voltage violations: node values below or above the limits, per table;
+  - **thermal violations from the loading table** (below);
+  - the charger-bus voltages, regulator taps and capacitor states;
+  - the run facts, including kV = `kv_base` × √3 and the convergence and iterations of the pointed solves;
+  - **the largest voltage drop,** over nodes present in both voltage tables, ties broken by node name.
+
+  Then V1–V8 and the comparison, as before. A parse error or a V1–V8 failure at this stage gives `unexpected_error` (stage `submission`) with partial results, not a retry: it's a code or physics problem, not an LLM slip.
+- **Code caveats** (`source = code`). They're raised in the header of the call that reveals them, and they can't be removed by the LLM, which can only attach an `llm_note`:
+  - `placeholder_line_ratings`, `regulator_at_tap_limit`, `controls_not_settled`, `losses_decreased`
+  - `no_service_transformer` and `assumed_power_factor` (always)
+  - an `other` caveat for a transformer it can't scale (below)
+
+### Thermal: a change of source (decided 2026-11-15)
+- **`get_violation_currents_elements_records` is no longer called.** It returns % loading, not amps (section 4.7, corrected). It's only a filter on the loading table, and it judges transformers on Terminal1 alone, so an overload only on the secondary winding would be missed.
+- **The rule:** for each element in the loading table, the highest value across the **phase columns** (`.1`, `.2`, `.3`) of **all terminals**. It's a violation if that value is **strictly over** the limit (100% of normal), which matches PowerMCP's threshold and V8.
+- **Each transformer winding is divided by its own rated current** (`normamps × kV1/kV_t`). This was checked against raw currents on the 13-bus, to 3 decimals, in another chat (py-dss-toolkit 0.20.0).
+  - **If a transformer has no usable `kvs`,** only its Terminal1 is used, and an `other` caveat says so.
+- **The neutral (`.0`) is not assessed,** as a stated limitation. Its current would be divided by the phase rating, which isn't a real limit, and the model has no neutral rating. Our balanced three-phase charger adds almost no neutral current. **It becomes relevant with single-phase chargers** (section 6.1).
+- **Later:** the toolkit scales by kV only, which assumes every winding has winding 1's kVA. When the large feeder is set up, check its split-phase transformers' winding kVAs. If they differ, code should compute each winding's rated current from its own kVA and kV.
+
+### Other changes
+- **`SKILL.md` 0.3.0:**
+  - headers, views, `read_artifact` and pointing;
+  - the LLM writes only the 8 headline numbers;
+  - old step 9 (largest drop) removed;
+  - a note that the "no solution" error names `solve_opendss_snapshot`, but the tool is `solve_snapshot`;
+  - the limits error added to the list of pointer errors.
+- **Settings** (defaults; placeholders, not tuned): `AGENT3_VIEW_THRESHOLD_CHARS=8000`, `AGENT3_VIEW_WORST_N=10`, `AGENT3_READ_DEFAULT_ROWS=20`, `AGENT3_READ_MAX_ROWS=100`. These are to be added to `.env.example` by the user.
+- **`REQUIRED_TOOLS`:** `get_violation_currents_elements_records` removed.
+- **Agent 5:** one approved line in `INTERPRET_PROMPT.md` explains `source` and `llm_note`. Agent 4's prompt is unchanged; it sees the notes as plain text.
+- **New files:** `agent3/artifacts.py`, `agent3/views.py`, `agent3/extract.py`, `agent3/testing/replay.py` (plays back recorded outputs), `agent3/testing/test_wrapper.py`, `agent3/testing/dump_tool_outputs.py` (`--kw`, `--out`, `--scrub`), and the recorded real outputs in `agent3/testing/fixtures/tool_outputs/kw600|kw480|kw3000/` (machine paths scrubbed).
+
+### Verified (free)
+- **pytest: 474 passed** (81 wrapper tests). **Stand-in checklist: 37/37.** The answer key is unchanged. The `GridResult` fixtures were regenerated: only the version, caveat wording and sources, `artifacts`, and the call count (32 → 30) changed; every physics value is identical.
+- **Independence:** `extract.py` doesn't import the reference code, and a test enforces that. The two differ in their thermal source, tie-breaking and capacitor parsing, so the checklist matching is real evidence.
+- **On the recorded 123-bus outputs:**
+  - leaving out `.0` changes no element and no value, at 600, 480 or 3000 kW;
+  - thermal: 5 elements at baseline, 12 with 3 MW, the same as the old method;
+  - the 3 MW case has the 9 node overvoltages.
+- **Largest drop:**
+
+| Charger | Node | Change (pu) |
+|---|---|---|
+| 600 kW | 83.1 | −0.0094 |
+| 480 kW | 83.1 | −0.007468 (1.047817713076082 → 1.0403494062772127) |
+| 3 MW | 63.1 | −0.0265 |
+
+  The live 480 kW run under v0.2.0 reported 63.1: a node-search error by the LLM, now impossible (section 6.3).
+- **Context, offline** (stand-in `ok_600`): the LLM receives 19,528 characters against 187,298 for the full tool results, about 10%. For example buses 48,662 → 126 and loading 26,838 → 340. The largest message is now regcontrols (4,330, sent in full).
+
+### Live `ok_600` (2026-11-16, run `20261116T051434Z_268ce3`, `claude-sonnet-5-5`)
+- **Result:** `ok` on the first submission; 30 tool calls in 9 turns; no pointer, limits, state, headline or charger errors; `read_artifact` not used.
+- **K-checks:** 11/11. The largest drop is 83.1 (−0.0094 pu).
+- **Cost:** **187,705 input and 2,987 output tokens, $0.4053**, against $1.3639 for v0.2.0 on the same case (−70%; −66% to −70% across the v0.2.0 runs). No prompt caching.
+- **How it was run:** through a scratchpad wrapper around `run_grid_agent`, for token counting and a $1.30 stop. `run_case` has neither (section 6.6).
+- **One detail:** the LLM passed kV `4.1599999999984` (a relative error of 4e-13, within the check). Left as is.
+- **Not yet measured under v0.3.0:** the 3 MW case live, the failure paths live (stand-in only so far), and a full pipeline run (estimated at about $0.48, not measured).
+- **Future option** (decided 2026-11-15 to leave for now): code could call the reading tools itself after each converged solve, which would be cheaper still. For now the LLM calls them.
