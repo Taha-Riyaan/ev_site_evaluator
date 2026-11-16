@@ -106,6 +106,18 @@ Each run writes `<run_id>/agent3/transcript.jsonl` (every model turn and tool ca
 
 Exit code: 0 completed, 2 stopped (no verdict, on purpose), 1 failed. Only three-phase stations (`dc_fast`, `level2_commercial`) are evaluated for now. Each run writes `runs/<run_id>/` with a subfolder per agent (`agentN/`, then `agentN/attempt_N/` on reruns) and `orchestrator/final_output.json` and `history.json`. Checkpoints go to `runs/checkpoints.sqlite`. Costs need prices in `FLOW_LLM_PRICES`; without them the cost shows as `-`.
 
+## HTTP API
+From the repository root with the project's `.venv` active, start the app:
+```
+python -m uvicorn back_end.main:app --reload
+```
+
+Open `http://127.0.0.1:8000/` to use the web form. The form submits the bus as a developer-mode request.
+
+After filling out the web form clicking the evaluate site button will commence the evaluation of the new load on the default grid.
+
+The endpoint runs the evaluation before responding with the `FinalOutput` JSON. Invalid request bodies return HTTP 422; evaluations that stop normally return their stop result in the response.
+
 ## Regenerating the answer key
 If the settings or the feeder change, run this from the repo root with the **PowerMCP** Python:
 ```
