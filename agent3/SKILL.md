@@ -2,7 +2,7 @@
 name: ev-charger-grid-study
 description: Run a baseline-versus-charger power-flow study for one EV charger at one bus of an OpenDSS feeder using the PowerMCP OpenDSS tools, and report it through submit_result by pointing to the saved tool results. Use for Agent 3 (Grid Agent) of the EV charging siting system.
 metadata:
-  version: "0.3.0"
+  version: "0.3.1"
   owner: Taha Riyaan
   scope: prototype (3-phase charger, constant power, pf 1.0, snapshot, built-in feeder load)
 ---
@@ -31,7 +31,7 @@ You **report facts**. You do not judge whether the site is good or whether the r
 5. **Problems that already exist are information, not failure.** If the baseline already has violations, carry on.
 6. **At most 3 attempts per problem.** After the third failed attempt, stop and submit the matching failure status. Record every retry in `recovery_actions`.
 7. **Anything unexpected** that these steps don't cover: stop and submit `status="unexpected_error"` with the stage and a one-line reason. Do not improvise.
-8. **Budget: 40 tool calls in total**, including `submit_result` and `read_artifact`. A normal run on a feeder with 4 capacitors uses 30. Don't repeat calls whose results you already have.
+8. **Budget: the tool-call budget given in the request** (it includes `submit_result`, and `read_artifact` counts too). A normal run uses about 22 calls plus 2 per capacitor, plus 1 per solve retry; check the capacitor count in step 2 against the budget. Don't repeat calls whose results you already have.
 9. **Copy the headline numbers exactly as the results summary gives them.** Never round, truncate or reformat them: code compares every digit.
 
 ## Steps (all mandatory, in this order)

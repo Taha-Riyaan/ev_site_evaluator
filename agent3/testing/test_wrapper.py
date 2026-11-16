@@ -25,7 +25,7 @@ from agent3.extract import (
     element_loadings, thermal_violation_values, untrusted_transformers, voltage_violation_values,
 )
 from agent3.models import ChargerSpec, GridRequest, GridResult, Limits
-from agent3.runner import ToolCallRecord, run_loop
+from agent3.runner import ToolCallRecord, run_loop, skill_version
 from agent3.settings import load_settings
 from agent3.testing import checklist as CL
 from agent3.testing.replay import ReplayServer, dump_folder
@@ -123,7 +123,7 @@ def test_snapshot_values_are_the_tools_values_unrounded(ok_runs, kw):
     assert f.charger_kv_ll == 2.4017771198288433 * math.sqrt(3) and f.charger_name == "ev_charger_60"
     assert (f.baseline_converged, f.charger_converged, f.charger_confirmed_in_model) == (True, True, True)
     assert (f.baseline_max_iterations, f.charger_max_iterations, f.control_mode) == (15, 15, "Static")
-    assert f.procedure_version == "0.3.0"
+    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.3.1"
 
 
 @pytest.mark.parametrize("kw,case", [(600, "ok_600"), (3000, "ok_3000")])

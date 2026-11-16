@@ -10,9 +10,13 @@ or the folder given with --out.
 Run from the project root:
     python -m agent3.testing.dump_tool_outputs                     # 3000 kW (the default)
     python -m agent3.testing.dump_tool_outputs --kw 600 --out agent3/testing/fixtures/tool_outputs/kw600 --scrub
+    python -m agent3.testing.dump_tool_outputs --feeder C:/path/to/Master.dss --bus m1047325 --kw 600
 
 --scrub replaces the feeder's folder with <FEEDER_DIR> in the saved text and index (use it for anything
 committed, e.g. the test fixtures). Without it the text is saved exactly as the runner receives it.
+--feeder (default AGENT3_TEST_FEEDER) and --bus (default 60) pick another feeder and charger bus.
+A solve that doesn't converge is retried with max_iterations 50, then 100 (SKILL.md's rule); a feeder
+whose first solve converges (the 123-bus) gives exactly the same calls as before.
 """
 
 from __future__ import annotations
@@ -42,14 +46,18 @@ def _scrub(text: str, feeder: Path) -> str:
     return text
 
 
-async def main(kw: float = KW, out: Path | None = None, scrub: bool = False) -> Path:
+async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
+               feeder: Path | None = None, bus: str = BUS) -> Path:
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools
 
     settings = load_settings()
-    if settings.test_feeder is None:
-        raise SystemExit("Set AGENT3_TEST_FEEDER to the IEEE123Master.dss path (see .env.example).")
-    feeder = Path(settings.test_feeder)
+    if feeder is None:
+        if settings.test_feeder is None:
+            raise SystemExit("Set AGENT3_TEST_FEEDER to the IEEE123Master.dss path (see .env.example), or give --feeder.")
+        feeder = Path(settings.test_feeder)
+    feeder = Path(feeder)
+    charger = CHARGER if bus == BUS else f"ev_charger_{bus}"
     bad = server_command_problem(settings)
     if bad:
         raise SystemExit(bad)
@@ -104,23 +112,34 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False) -> 
         pd = json.loads(await call("get_pd_elements_records"))["payload"]
 
         names = [n.lower() for n in buses["name"]]
-        kv_ln = buses["kv_base"][names.index(BUS)]
+        kv_ln = buses["kv_base"][names.index(bus.lower())]
         kv_ll = kv_ln * math.sqrt(3)
         caps = [n.split(".", 1)[1] for n in pd["name"] if n.lower().startswith("capacitor.")]
-        print(f"bus {BUS}: kv_base(LN)={kv_ln} -> charger kV={kv_ll}; capacitors={caps}", flush=True)
+        print(f"bus {bus}: kv_base(LN)={kv_ln} -> charger kV={kv_ll}; capacitors={caps}", flush=True)
+
+        async def solve() -> None:
+            """solve_snapshot, then SKILL.md's retries (50, 100) only if it didn't converge."""
+            text = await call("solve_snapshot")
+            for max_it in (50, 100):
+                try:
+                    if json.loads(text)["payload"].get("converged"):
+                        return
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    return  # not a normal solve result: keep it as is, no retry
+                text = await call("solve_snapshot", max_iterations=max_it)
 
         # b. readings BEFORE any solve
         await call("get_results_summary_records")
         await call("get_voltage_mag_ln_nodes_records")
 
         # c. baseline solve and readings
-        await call("solve_snapshot")
+        await solve()
         await readings(caps)
 
         # d. add the charger
-        await call("is_element_in_model", element_class="load", element_name=CHARGER)
-        await call("add_element", element_class="load", element_name=CHARGER,
-                   properties={"bus1": f"{BUS}.1.2.3", "phases": 3, "kV": kv_ll, "kW": kw,
+        await call("is_element_in_model", element_class="load", element_name=charger)
+        await call("add_element", element_class="load", element_name=charger,
+                   properties={"bus1": f"{bus}.1.2.3", "phases": 3, "kV": kv_ll, "kW": kw,
                                "pf": 1.0, "model": 1, "conn": "wye"})
 
         # e. readings AFTER add_element, BEFORE solving (stale-state behaviour)
@@ -128,9 +147,9 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False) -> 
         await call("get_voltage_mag_ln_nodes_records")
 
         # f. confirm, solve, readings
-        await call("is_element_in_model", element_class="load", element_name=CHARGER)
-        await call("get_element_data", element_class="load", element_name=CHARGER)
-        await call("solve_snapshot")
+        await call("is_element_in_model", element_class="load", element_name=charger)
+        await call("get_element_data", element_class="load", element_name=charger)
+        await solve()
         await readings(caps)
 
     print(f"\nwrote {len(index)} calls to {out_dir}")
@@ -139,8 +158,10 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False) -> 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kw", type=float, default=KW, help="Charger kW at bus 60 (default 3000)")
+    ap.add_argument("--kw", type=float, default=KW, help="Charger kW (default 3000)")
     ap.add_argument("--out", type=Path, help="Output folder (default runs/tests/tool_dumps/<stamp>/)")
     ap.add_argument("--scrub", action="store_true", help="Replace the feeder folder with <FEEDER_DIR>")
+    ap.add_argument("--feeder", type=Path, help="Master .dss file (default AGENT3_TEST_FEEDER)")
+    ap.add_argument("--bus", default=BUS, help=f"Charger bus (default {BUS})")
     a = ap.parse_args()
-    asyncio.run(main(a.kw, a.out, a.scrub))
+    asyncio.run(main(a.kw, a.out, a.scrub, a.feeder, a.bus))

@@ -26,7 +26,7 @@ class Agent3Settings(FlowSettings):
     )
 
     # --- Agent rules ---
-    max_tool_calls: int = Field(default=40, validation_alias="AGENT3_MAX_TOOL_CALLS")
+    max_tool_calls: int = Field(default=70, validation_alias="AGENT3_MAX_TOOL_CALLS")
     max_attempts: int = Field(  # shared counter: failed submissions count here too
         default=3, validation_alias="AGENT3_MAX_ATTEMPTS"
     )

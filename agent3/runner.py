@@ -17,7 +17,7 @@ How it works:
   problem: `unexpected_error` (stage `submission`) with partial results.
 - One shared attempt counter (3) for failed submissions.
 - One reminder if the LLM stops without submitting, then a failure result.
-- Hard cap of 40 tool calls (submit_result included) → `step_limit_reached`.
+- Hard cap of `max_tool_calls` (default 70) tool calls (submit_result included), stated to the LLM in the first message → `step_limit_reached`.
 - Preflight before any LLM call: the model file and the files it redirects to
   exist and sit under the allowed roots; the server command exists; the expected
   tools loaded.
@@ -217,10 +217,12 @@ def _failure(request, status, stage, reason, settings, n_calls=0, n_submits=0, l
     )
 
 
-def _first_message(request: GridRequest) -> str:
+def _first_message(request: GridRequest, max_tool_calls: int) -> str:
     return (
         "Run the EV charger grid study for this GridRequest, following your procedure exactly. "
-        "Finish by calling submit_result.\n\nGridRequest:\n" + request.model_dump_json(indent=2)
+        "Finish by calling submit_result.\n\n"
+        f"Tool-call budget for this run: {max_tool_calls} calls in total, including submit_result.\n\n"
+        "GridRequest:\n" + request.model_dump_json(indent=2)
     )
 
 
@@ -247,7 +249,7 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
     version = skill_version(skill_text)
     model = llm.bind_tools(list(tools) + [read_tool_spec(settings.read_default_rows, settings.read_max_rows),
                                           submit_tool_spec()])
-    messages = [SystemMessage(content=skill_text), HumanMessage(content=_first_message(request))]
+    messages = [SystemMessage(content=skill_text), HumanMessage(content=_first_message(request, settings.max_tool_calls))]
     store = ArtifactStore(run_dir=run_dir, ref_base=ref_base)
     run = AgentRun(result=None, store=store)  # type: ignore[arg-type]
     n_calls = n_submits = failed_submits = 0

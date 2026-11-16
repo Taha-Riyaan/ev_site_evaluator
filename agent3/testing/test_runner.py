@@ -80,7 +80,15 @@ def test_tool_call_cap():
             return '{"success": true, "payload": {"buses": 1}}'
     run, _ = loop(Looper(), [FakeTool()])
     assert run.result.status == "step_limit_reached"
-    assert run.result.tool_calls_used == S.max_tool_calls == 40
+    assert run.result.tool_calls_used == S.max_tool_calls
+
+
+def test_first_message_states_the_tool_call_budget():
+    from agent3.runner import _first_message
+    s = S.model_copy(update={"max_tool_calls": 55})
+    msg = _first_message(req(), s.max_tool_calls)
+    assert "Tool-call budget for this run: 55 calls in total, including submit_result." in msg
+    assert "GridRequest:" in msg
 
 
 def test_runner_fills_request_and_counts_not_the_llm():
