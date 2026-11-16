@@ -1,0 +1,41 @@
+# --- Secrets (never commit) ---
+.env
+.env.*
+!.env.example
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+
+# --- Run outputs (transcripts, results, checklist reports) ---
+runs/
+
+# --- Claude Code: personal files only (shared .claude/ files are committed) ---
+**/.claude/settings.local.json
+**/.claude/agent-memory-local/
+**/CLAUDE.local.md
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Packaged copies ---
+*.zip
+
+# --- Scratch ---
+msg.txt
+temp.md

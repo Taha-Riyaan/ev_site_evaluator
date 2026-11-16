@@ -1,0 +1,521 @@
+"""Offline tests for the Orchestrator's plain-code parts (phase 3): intake, the routing table, limits,
+history and cost, the final output, and the Agent 5 escalation pieces. No LLM, no grid, no LangGraph.
+
+    python -m pytest agent1/testing -q
+"""
+
+from __future__ import annotations
+
+import asyncio
+import typing
+from datetime import datetime, timezone
+
+import pytest
+from pydantic import ValidationError
+
+from agent1.escalation import failed_check_codes, guidance_for, rule_assignment
+from agent1.final_output import USER_MESSAGES, build_final_output, describe_failure, user_message
+from agent1.history import run_cost, step_cost
+from agent1.intake import grid_request, intake, site_request
+from agent1.limits import count_move
+from agent1.models import Counters, FinalOutput, HistoryEntry, RuleAssignment, StopReason
+from agent1.routing import ROUTING_TABLE, lookup, route_text
+from agent1.settings import load_settings
+from agent2.resolver import resolve_site
+from agent2.settings import load_settings as load_agent2_settings
+from agent4.models import CheckRequest
+from agent4.runner import run_result_checker
+from agent4.settings import load_settings as load_agent4_settings
+from agent4.testing.standin import ScriptedReviewer
+from agent5.checks import _walk_numbers, input_numbers
+from agent5.models import InterpretRequest
+from agent5.runner import run_interpreter
+from agent5.settings import load_settings as load_agent5_settings
+from agent5.testing.standin import ScriptedInterpreter
+from agent5.testing.test_interpreter import valid_3000, valid_600
+from config import ModelPrice
+from fixtures import load_grid_result
+from rubric import FiredRule, evaluate_rules
+from station import StationProfile
+
+FEEDER = "C:/feeders/123Bus/IEEE123Master.dss"
+S = load_settings(default_model_file=FEEDER)
+RUN_ID = "20261109T000000Z_test01"
+PROFILE = {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150}
+
+
+# ---------------------------------------------------------------- intake
+
+
+def test_intake_developer_mode_fills_the_default_feeder():
+    r = intake({"mode": "developer", "bus": "60", "station_profile": PROFILE}, S)
+    assert r.ok and r.request.model_file == S.default_model_file.as_posix() and r.stop_reason is None
+    assert r.request.station_profile.total_kw == 600.0 and r.request.station_profile.phases == 3
+
+
+def test_intake_developer_mode_keeps_a_given_model_file():
+    r = intake({"mode": "developer", "bus": "60", "model_file": "C:/other.dss", "station_profile": PROFILE}, S)
+    assert r.ok and r.request.model_file == "C:/other.dss"
+
+
+def test_intake_demo_mode():
+    r = intake({"mode": "demo", "demo_location": "demo_site_a", "station_profile": PROFILE}, S)
+    assert r.ok and r.request.model_file is None and r.request.demo_location == "demo_site_a"
+
+
+def test_intake_accepts_json_text():
+    r = intake('{"mode": "demo", "demo_location": "demo_site_a", "station_profile": '
+               '{"station_type": "level2_commercial", "ports": 10, "kw_per_port": 19.2, "simultaneity": 0.5}}', S)
+    assert r.ok and r.request.station_profile.total_kw == 10 * 19.2 * 0.5 and r.request.station_profile.phases == 3
+
+
+@pytest.mark.parametrize("form,expect", [
+    ({"mode": "developer", "station_profile": PROFILE}, "developer mode needs a bus"),
+    ({"mode": "demo", "station_profile": PROFILE}, "demo mode needs a demo_location"),
+    ({"mode": "demo", "demo_location": "demo_site_a", "bus": "60", "station_profile": PROFILE}, "demo_location only"),
+    ({"mode": "developer", "bus": "60", "demo_location": "x", "station_profile": PROFILE}, "not a demo_location"),
+    ({"mode": "satellite", "bus": "60", "station_profile": PROFILE}, "mode"),
+    ({"mode": "developer", "bus": "60"}, "station_profile"),
+    ({"mode": "developer", "bus": "60", "station_profile": {**PROFILE, "ports": 0}}, "ports"),
+    ({"mode": "developer", "bus": "60", "station_profile": {**PROFILE, "simultaneity": 1.5}}, "simultaneity"),
+    ({"mode": "developer", "bus": "60", "station_profile": {**PROFILE, "total_kw": 999}}, "total_kw"),
+    ({"mode": "developer", "bus": "60", "station_profile": PROFILE, "colour": "red"}, "colour"),
+    ("not json", "json"),
+])
+def test_intake_rejects_invalid_forms(form, expect):
+    r = intake(form, S)
+    assert not r.ok and r.stop_reason == "invalid_input" and expect.lower() in r.detail.lower(), r.detail
+
+
+def test_intake_without_any_feeder_is_invalid():
+    r = intake({"mode": "developer", "bus": "60", "station_profile": PROFILE}, load_settings(default_model_file=None))
+    assert r.stop_reason == "invalid_input" and "FLOW_DEFAULT_MODEL_FILE" in r.detail
+
+
+def test_intake_rejects_single_phase_before_any_agent():
+    r = intake({"mode": "developer", "bus": "60",
+                "station_profile": {"station_type": "level2_home", "ports": 1, "kw_per_port": 7.2}}, S)
+    assert r.stop_reason == "not_three_phase" and "level2_home" in r.detail and "1-phase" in r.detail
+
+
+def test_requests_for_agents_2_and_3():
+    r = intake({"mode": "developer", "bus": "60", "station_profile": PROFILE}, S)
+    sreq = site_request(r.request, RUN_ID)
+    assert (sreq.run_id, sreq.mode, sreq.bus, sreq.model_file) == (RUN_ID, "developer", "60", S.default_model_file.as_posix())
+    site = resolve_site(sreq)
+    g = grid_request(site, r.request.station_profile, S)
+    assert g.bus == "60" and g.model_file == S.default_model_file.as_posix() and g.charger.kw == 600.0
+    assert g.charger.power_factor == 1.0 and g.charger.phases == 3
+    assert (g.limits.v_min_pu, g.limits.v_max_pu, g.limits.thermal_limit_pct) == (S.v_min_pu, S.v_max_pu,
+                                                                                   S.thermal_limit_pct)
+
+
+def test_demo_site_goes_through_agent2_to_a_grid_request():
+    r = intake({"mode": "demo", "demo_location": "demo_site_a", "station_profile": PROFILE}, S)
+    site = resolve_site(site_request(r.request, RUN_ID), load_agent2_settings(ieee123_model_file=FEEDER))
+    g = grid_request(site, r.request.station_profile, S)
+    assert g.bus == "60" and g.model_file == FEEDER
+
+
+def test_grid_request_needs_a_resolved_site():
+    site = resolve_site(site_request(intake({"mode": "demo", "demo_location": "nowhere", "station_profile": PROFILE},
+                                            S).request, RUN_ID), load_agent2_settings(ieee123_model_file=FEEDER))
+    with pytest.raises(ValueError, match="outside_coverage"):
+        grid_request(site, StationProfile(**PROFILE), S)
+
+
+# ---------------------------------------------------------------- the routing table (every row of §2.4)
+
+
+LLM_FAIL = dict(llm_call_failed=True)
+ROWS = [
+    # (agent, outcome, kwargs, rule_id, action, target, stop_reason)
+    ("orchestrator", "ok", {}, "R-INTAKE-OK", "next_agent", "agent2", None),
+    ("orchestrator", "invalid_input", {}, "R-INTAKE-INVALID", "stop", None, "invalid_input"),
+    ("orchestrator", "not_three_phase", {}, "R-INTAKE-NOT-THREE-PHASE", "stop", None, "not_three_phase"),
+    ("agent2", "ok", {}, "R-A2-OK", "next_agent", "agent3", None),
+    ("agent2", "cannot_parse", {}, "R-A2-CANNOT-PARSE", "stop", None, "site_not_resolved"),
+    ("agent2", "outside_coverage", {}, "R-A2-OUTSIDE-COVERAGE", "stop", None, "site_not_resolved"),
+    ("agent3", "ok", {}, "R-A3-OK", "next_agent", "agent4", None),
+    ("agent3", "model_not_found", {}, "R-A3-MODEL-NOT-FOUND", "stop", None, "setup_problem"),
+    ("agent3", "compile_failed", {}, "R-A3-COMPILE-FAILED", "stop", None, "setup_problem"),
+    ("agent3", "bus_not_found", {"mode": "developer"}, "R-A3-BUS-NOT-FOUND", "stop", None, "bus_not_found"),
+    ("agent3", "bus_not_found", {"mode": "demo"}, "R-A3-BUS-NOT-FOUND", "stop", None, "bus_not_found"),
+    ("agent3", "phase_mismatch", {}, "R-A3-PHASE-MISMATCH", "stop", None, "phase_mismatch"),
+    ("agent3", "charger_add_failed", {}, "R-A3-CHARGER-ADD-FAILED", "rerun", "agent3", None),
+    ("agent3", "step_limit_reached", {}, "R-A3-STEP-LIMIT-REACHED", "rerun", "agent3", None),
+    ("agent3", "base_not_converged", {}, "R-A3-BASE-NOT-CONVERGED", "stop", None, "base_not_converged"),
+    ("agent3", "charger_not_converged", {}, "R-A3-CHARGER-NOT-CONVERGED", "stop", None, "charger_not_converged"),
+    ("agent3", "unexpected_error", LLM_FAIL, "R-A3-UNEXPECTED-LLM-CALL", "wait_and_retry", "agent3", None),
+    ("agent3", "unexpected_error", dict(llm_call_failed=False), "R-A3-UNEXPECTED-OTHER", "stop", None,
+     "grid_study_failed"),
+    ("agent3", "unexpected_error", {}, "R-A3-UNEXPECTED-OTHER", "stop", None, "grid_study_failed"),
+    # the text alone no longer matters: only the marker does
+    ("agent3", "unexpected_error", dict(llm_call_failed=False, reason="LLM call failed: x"), "R-A3-UNEXPECTED-OTHER",
+     "stop", None, "grid_study_failed"),
+    ("agent4", "proceed", {}, "R-A4-PROCEED", "next_agent", "agent5", None),
+    ("agent4", "proceed_with_warnings", {}, "R-A4-PROCEED-WITH-WARNINGS", "next_agent", "agent5", None),
+    ("agent4", "blocked", {}, "R-A4-BLOCKED", "back_to", "agent3", None),
+    ("agent5", "ok", {}, "R-A5-OK", "next_agent", "end", None),
+    ("agent5", "failed", {}, "R-A5-FAILED", "escalate", None, None),
+]
+
+
+@pytest.mark.parametrize("agent,outcome,kw,rule_id,action,target,stop_reason", ROWS)
+def test_routing_row(agent, outcome, kw, rule_id, action, target, stop_reason):
+    rule = lookup(agent, outcome, **kw)
+    assert (rule.rule_id, rule.action, rule.target, rule.stop_reason) == (rule_id, action, target, stop_reason)
+
+
+def test_every_table_row_is_tested_and_ids_are_unique():
+    ids = [r.rule_id for r in ROUTING_TABLE]
+    assert len(ids) == len(set(ids))
+    assert set(ids) == {row[3] for row in ROWS}
+
+
+@pytest.mark.parametrize("agent,outcome", [("agent3", "solar_flare"), ("agent4", "maybe"), ("agent6", "ok"),
+                                           ("agent5", "partial")])
+def test_unknown_outcome_is_no_match(agent, outcome):
+    assert lookup(agent, outcome) is None
+
+
+def test_a_real_llm_call_failure_is_marked_and_routed_to_the_retry():
+    """Agent 3's real loop with a fake LLM that fails: the runner sets the marker, the table retries."""
+    from agent3.models import ChargerSpec, GridRequest
+    from agent3.runner import run_loop
+    from agent3.settings import load_settings as load_agent3_settings
+
+    class FailingLLM:
+        model_label = "scripted-standin"
+        def bind_tools(self, tools): return self
+        async def ainvoke(self, messages): raise ConnectionError("network unreachable")
+
+    req = GridRequest(model_file="IEEE123Master.dss", bus="60", charger=ChargerSpec(kw=600))
+    run = asyncio.run(run_loop(req, FailingLLM(), [], load_agent3_settings(), lambda k, d: None))
+    gr = run.result
+    assert gr.status == "unexpected_error" and gr.llm_call_failed is True
+    rule = lookup("agent3", gr.status, llm_call_failed=gr.llm_call_failed)
+    assert (rule.rule_id, rule.action, rule.target) == ("R-A3-UNEXPECTED-LLM-CALL", "wait_and_retry", "agent3")
+
+
+def test_blocked_again_stops_with_blocked_by_checker():
+    assert lookup("agent4", "blocked").on_limit == "blocked_by_checker"
+    assert {r.on_limit for r in ROUTING_TABLE if r.rule_id != "R-A4-BLOCKED"} == {"limit_reached"}
+
+
+def test_route_text_names_the_rule():
+    assert route_text(lookup("agent3", "ok")) == "-> agent4 (R-A3-OK)"
+    assert route_text(lookup("agent3", "bus_not_found")) == "stop: bus_not_found (R-A3-BUS-NOT-FOUND)"
+    assert route_text(lookup("agent4", "blocked")) == "back to agent3 (R-A4-BLOCKED)"
+    assert route_text(lookup("agent5", "failed")) == "escalate (R-A5-FAILED)"
+
+
+def test_stop_reasons_in_the_table_are_all_known():
+    known = set(typing.get_args(StopReason))
+    assert {r.stop_reason for r in ROUTING_TABLE if r.stop_reason} <= known
+
+
+# ---------------------------------------------------------------- limits (§2.6)
+
+
+def test_agent3_rerun_limit_at_and_over():
+    c = Counters()
+    first = count_move(c, "rerun", "agent3", S)
+    assert first.limit_hit is None and first.counters == Counters(agent3_reruns=1, reroutes=1)   # at the limit
+    second = count_move(first.counters, "back_to", "agent3", S)
+    assert second.limit_hit == "Agent 3 reruns (1)" and second.counters == first.counters        # over it
+
+
+def test_agent5_rerun_limit_at_and_over():
+    c = Counters()
+    for _ in range(2):
+        c, hit = count_move(c, "rerun", "agent5", S)
+        assert hit is None
+    assert c == Counters(agent5_reruns=2, reroutes=2)
+    assert count_move(c, "wait_and_retry", "agent5", S).limit_hit == "Agent 5 reruns (2)"
+
+
+def test_total_reroute_limit_at_and_over():
+    c = Counters(agent5_reruns=1, reroutes=2)
+    c, hit = count_move(c, "back_to", "agent4", S)
+    assert hit is None and c.reroutes == 3                                                       # at the limit
+    assert count_move(c, "back_to", "agent4", S).limit_hit == "total reroutes (3)"               # over it
+
+
+@pytest.mark.parametrize("action", ["next_agent", "stop", "escalate"])
+def test_forward_moves_and_stops_are_free(action):
+    c = Counters(agent3_reruns=1, agent5_reruns=2, reroutes=3)
+    assert count_move(c, action, "agent4", S) == (c, None)
+
+
+def test_limits_come_from_settings(monkeypatch):
+    monkeypatch.setenv("AGENT1_MAX_REROUTES", "5")
+    s = load_settings()
+    assert (s.max_agent3_reruns, s.max_agent5_reruns, s.max_reroutes) == (1, 2, 5)
+
+
+# ---------------------------------------------------------------- history and cost (§4.5)
+
+
+def entry(**kw) -> HistoryEntry:
+    t = datetime(2026, 11, 9, tzinfo=timezone.utc)
+    return HistoryEntry(**{"step": 1, "agent": "agent3", "attempt": 1, "started_at": t, "ended_at": t, "outcome": "ok",
+                           "route": "-> agent4 (R-A3-OK)", **kw})
+
+
+PRICES = {"claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=3.0, output_usd_per_mtok=15.0)}
+
+
+def test_step_cost_from_tokens():
+    e = entry(input_tokens=1_000_000, output_tokens=10_000, llm_model="claude-sonnet-5-5")
+    assert step_cost(e, PRICES) == 3.0 + 0.15
+
+
+@pytest.mark.parametrize("kw,prices", [
+    (dict(input_tokens=10, output_tokens=10, llm_model="unknown-model"), PRICES),               # no price for it
+    (dict(input_tokens=10, output_tokens=10, llm_model="claude-sonnet-5-5"), {"claude-sonnet-5-5": ModelPrice()}),
+    (dict(input_tokens=None, output_tokens=None, llm_model=None), PRICES),                     # a step without an LLM
+])
+def test_missing_price_or_tokens_gives_empty_cost_not_zero(kw, prices):
+    assert step_cost(entry(**kw), prices) is None
+
+
+def test_run_cost():
+    priced = entry(input_tokens=1_000_000, output_tokens=0, llm_model="claude-sonnet-5-5")
+    no_llm = entry(step=2, agent="agent2")
+    assert run_cost([priced, no_llm], PRICES) == 3.0
+    assert run_cost([priced, entry(step=3, input_tokens=5, output_tokens=5, llm_model="x")], PRICES) is None
+
+
+def test_price_table_shape_in_settings(monkeypatch):
+    monkeypatch.setenv("FLOW_LLM_PRICES", '{"claude-sonnet-5-5": {"input_usd_per_mtok": 3, "output_usd_per_mtok": 15}}')
+    assert load_settings().llm_prices == {"claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=3, output_usd_per_mtok=15)}
+
+
+def test_history_entry_round_trip():
+    e = entry(input_tokens=1400000, output_tokens=9000, llm_model="claude-sonnet-5-5", note="guidance used")
+    assert HistoryEntry.model_validate_json(e.model_dump_json()) == e
+
+
+# ---------------------------------------------------------------- shared Agent 4 / Agent 5 results
+
+
+PROFILES = {"ok_600": StationProfile(**PROFILE), "ok_3000": StationProfile(station_type="dc_fast", ports=20,
+                                                                         kw_per_port=150)}
+
+
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("runs")
+    out = {}
+    for case in PROFILES:
+        gr = load_grid_result(case)
+        cr = asyncio.run(run_result_checker(CheckRequest(run_id=RUN_ID, grid_result=gr, station_profile=PROFILES[case]),
+                                            runs_root=root, settings=load_agent4_settings(), llm=ScriptedReviewer()))
+        out[case] = InterpretRequest(run_id=RUN_ID, grid_result=gr, check_result=cr, station_profile=PROFILES[case])
+    out["root"] = root
+    return out
+
+
+def interpret(runs, case, replies):
+    req = runs[case]
+    return asyncio.run(run_interpreter(req, runs_root=runs["root"], settings=load_agent5_settings(),
+                                       llm=ScriptedInterpreter(replies)))
+
+
+def ev(req):
+    return evaluate_rules(req.grid_result, req.check_result, req.station_profile)
+
+
+# ---------------------------------------------------------------- the final output (§4.6)
+
+
+STOP_CONTEXT = dict(detail="something specific", station_type="level2_home", phases=1, bus="26", limit="Agent 3 reruns (1)",
+                    last_failure=describe_failure("agent4", "blocked", "C09: with_charger max V 1.06 > 1.05"))
+
+
+@pytest.mark.parametrize("stop_reason", list(typing.get_args(StopReason)))
+def test_every_stop_reason_has_a_message(stop_reason):
+    out = build_final_output(run_id=RUN_ID, mode="developer", steps=3, stop_reason=stop_reason, **STOP_CONTEXT)
+    assert out.user_message and "{" not in out.user_message and "unknown" not in out.user_message
+    assert out.run_status == ("failed" if stop_reason in ("setup_problem", "service_unavailable",
+                                                          "interpretation_failed", "grid_study_failed") else "stopped")
+    assert out.verdict_source is None and out.notices == ["not_reviewed"] and out.run_folder == f"{RUN_ID}/"
+    assert set(USER_MESSAGES) == set(typing.get_args(StopReason))
+
+
+def test_charger_not_converged_states_no_cause():
+    msg = user_message("charger_not_converged")
+    assert msg == ("The feeder could not be solved with this charger, so no verdict could be given. You could try a "
+                   "smaller station.")
+
+
+def test_limit_reached_names_the_last_failure():
+    msg = user_message("limit_reached", limit="Agent 3 reruns (1)",
+                       last_failure=describe_failure("agent4", "blocked", "C09: max V 1.06 > 1.05"))
+    assert "Agent 3 reruns (1)" in msg and "the result checker found the grid numbers inconsistent (C09" in msg
+
+
+def test_completed_run_keeps_the_interpretation_unchanged(runs):
+    r = interpret(runs, "ok_600", [valid_600(ev(runs["ok_600"]))])
+    out = build_final_output(run_id=RUN_ID, mode="developer", steps=5, interpretation=r,
+                             check_result=runs["ok_600"].check_result)
+    assert out.run_status == "completed" and out.verdict_source == "agent5" and out.stop_reason is None
+    assert out.interpretation == r                                     # unchanged
+    assert out.notices == ["not_reviewed"] and out.needs_review is False and out.user_message is None
+    assert FinalOutput.model_validate_json(out.model_dump_json()) == out
+
+
+def test_notices_demo_mode_and_needs_review(runs):
+    r = interpret(runs, "ok_600", [valid_600(ev(runs["ok_600"]))])
+    cr = runs["ok_600"].check_result.model_copy(update={"needs_review": True})
+    out = build_final_output(run_id=RUN_ID, mode="demo", steps=5, interpretation=r, check_result=cr)
+    assert out.notices == ["not_reviewed", "illustrative_mapping", "needs_review"] and out.needs_review
+    stopped = build_final_output(run_id=RUN_ID, mode="demo", steps=2, stop_reason="site_not_resolved", detail="x")
+    assert stopped.notices == ["not_reviewed", "illustrative_mapping"]
+
+
+def test_rule_assigned_verdict(runs):
+    failed = interpret(runs, "ok_3000", [RuntimeError("down")] * 3)
+    assignment = rule_assignment(failed.failure.fired_rules)
+    out = build_final_output(run_id=RUN_ID, mode="developer", steps=7, interpretation=failed,
+                             check_result=runs["ok_3000"].check_result, assignment=assignment)
+    assert out.run_status == "completed" and out.verdict_source == "rule_assigned"
+    assert (out.assigned_verdict, out.assigned_confidence) == ("bad", "low")
+    assert out.assigned_reason.startswith("V-A1: 9 new overvoltage(s)")
+    assert out.interpretation == failed and "rule_assigned_verdict" in out.notices
+
+
+def test_final_output_rejects_inconsistent_envelopes():
+    with pytest.raises(ValidationError):
+        FinalOutput(run_id=RUN_ID, run_status="completed", needs_review=False, notices=["not_reviewed"],
+                    run_folder="x/", steps=1)                                  # completed without a verdict
+    with pytest.raises(ValidationError, match="run_status 'failed'"):
+        FinalOutput(run_id=RUN_ID, run_status="stopped", stop_reason="setup_problem", user_message="x",
+                    needs_review=False, notices=["not_reviewed"], run_folder="x/", steps=1)
+    with pytest.raises(ValueError, match="needs a stop_reason"):
+        build_final_output(run_id=RUN_ID, mode="developer", steps=1)
+
+
+# ---------------------------------------------------------------- escalation (§2.5)
+
+
+def test_guidance_for_a_forbidden_verdict(runs):
+    req = runs["ok_3000"]
+    forbidden = {**valid_3000(ev(req)), "verdict": "good"}
+    failed = interpret(runs, "ok_3000", [forbidden] * 3)
+    assert failed.failure.failure_type == "output" and failed_check_codes(failed, req) == ["1"]
+    note = guidance_for(failed, req)
+    assert note.startswith("Your verdict 'good' isn't allowed: rule V-A1 fired (9 new overvoltage(s); worst at ")
+    assert note.endswith("Choose marginal or bad, and explain why.")
+    found: set = set()
+    _walk_numbers(note, found)
+    assert found and found <= input_numbers(req)          # the note adds no new numbers
+
+
+def test_guidance_for_a_forbidden_confidence(runs):
+    req = runs["ok_600"]
+    failed = interpret(runs, "ok_600", [{**valid_600(ev(req)), "confidence": "high"}] * 3)
+    assert guidance_for(failed, req).startswith("Your confidence 'high' isn't allowed: rule C-1 fired (")
+
+
+@pytest.mark.parametrize("breaks,code,phrase", [
+    (lambda s: {**s, "limiting_factor": None}, "2", "A bad verdict needs a limiting factor"),
+    (lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "element": "150r"}}, "3", "isn't in the data"),
+    (lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "x", "value": 1.0562}]}]}, "4", "every digit"),
+    (lambda s: {**s, "required_statements": []}, "5", "R-B2, R-B4, R-LIM"),
+    (lambda s: {**s, "points": []}, "6", "at least one point"),
+    (lambda s: {"verdict": "bad"}, "schema", "required format"),
+])
+def test_guidance_templates(breaks, code, phrase, runs):
+    req = runs["ok_3000"]
+    failed = interpret(runs, "ok_3000", [breaks(valid_3000(ev(req)))] * 3)
+    assert failed_check_codes(failed, req) == [code]
+    assert phrase in guidance_for(failed, req)
+
+
+def test_no_guidance_for_a_service_failure(runs):
+    failed = interpret(runs, "ok_600", [RuntimeError("429")] * 3)
+    assert failed.failure.failure_type == "service" and guidance_for(failed, runs["ok_600"]) is None
+
+
+def test_fallback_with_a_violation_rule(runs):
+    a = rule_assignment(ev(runs["ok_3000"]).fired_rules)                      # V-A1 and C-1 fired
+    assert a == RuleAssignment(reason=a.reason) and (a.verdict, a.confidence) == ("bad", "low")
+    assert a.reason.startswith("V-A1: 9 new overvoltage(s)") and "C-1" not in a.reason
+
+
+def test_no_fallback_without_a_violation_rule(runs):
+    assert rule_assignment(ev(runs["ok_600"]).fired_rules) is None            # only C-1
+    only_vc = [FiredRule(rule_id="V-C2", rules_out=["good"], reason="needs_review", values={}),
+               FiredRule(rule_id="V-C3", rules_out=["good"], reason="controls_not_settled", values={})]
+    assert rule_assignment(only_vc) is None
+    assert rule_assignment([]) is None
+
+
+# ---------------------------------------------------------------- before phase 5: multi-model cost, guardrail 2
+
+
+def test_multi_model_step_is_priced_per_model_and_summed():
+    from agent1.models import ModelTokens
+    prices = {**PRICES, "claude-opus-5-5": ModelPrice(input_usd_per_mtok=15.0, output_usd_per_mtok=75.0)}
+    e = entry(input_tokens=3_000_000, output_tokens=20_000, llm_model="claude-opus-5-5+claude-sonnet-5-5",
+              tokens_by_model={"claude-sonnet-5-5": ModelTokens(input_tokens=2_000_000, output_tokens=10_000),
+                               "claude-opus-5-5": ModelTokens(input_tokens=1_000_000, output_tokens=10_000)})
+    assert step_cost(e, prices) == (2 * 3.0 + 0.01 * 15.0) + (1 * 15.0 + 0.01 * 75.0)
+    assert run_cost([e], prices) == step_cost(e, prices)
+    assert step_cost(e, PRICES) is None              # claude-opus-5-5 has no price: empty, not a partial sum
+
+
+def test_guardrail_2_finds_numbers_not_in_the_run(runs):
+    from agent1.escalation import note_numbers_not_in_run
+    req = runs["ok_3000"]
+    failed = interpret(runs, "ok_3000", [{**valid_3000(ev(req)), "limiting_factor": None}] * 3)
+    gr = req.grid_result
+    worst = gr.with_charger.v_max_pu
+    assert note_numbers_not_in_run(f"The worst overvoltage is {worst} pu at 150r.2; name it.", failed.failure, gr) == []
+    assert note_numbers_not_in_run("Choose the 9 new overvoltages as the reason.", failed.failure, gr) == []
+    assert note_numbers_not_in_run("The overvoltage is 1.07 pu; use 1.0562.", failed.failure, gr) == [1.0562, 1.07]
+    assert note_numbers_not_in_run("Name the limiting factor.", failed.failure, gr) == []
+
+
+def test_guidance_template_for_check_7(runs):
+    req = runs["ok_600"]
+    good = valid_600(ev(req))
+    bad = {**good, "points": [{**good["points"][0], "factor_id": "V-A1"}]}
+    failed = interpret(runs, "ok_600", [bad] * 3)
+    assert failed_check_codes(failed, req) == ["7"]
+    assert guidance_for(failed, req) == ("A point's factor_id names a rule that didn't fire. Only these rules fired: "
+                                         "C-1. Use one of them, a factor (F-...), or leave factor_id empty.")
+
+
+def test_default_router_uses_native_json_schema_output(tmp_path):
+    from agent1.agents import RouteQuestion, choice_schema, default_agents
+    seen = {}
+
+    class FakeRouterLLM:
+        def with_structured_output(self, schema, **kwargs):
+            seen.update(kwargs)
+            return self
+        async def ainvoke(self, messages):
+            return {"action": "stop", "reason": "x"}
+
+    agents = default_agents(load_settings(), router_llm=FakeRouterLLM())
+    schema = choice_schema(["rerun_agent3", "stop"])
+    q = RouteQuestion(agent="agent3", outcome="x", allowed_actions=["rerun_agent3", "stop"], history=[])
+    assert asyncio.run(agents.router(q, schema)) == {"action": "stop", "reason": "x"}
+    assert seen == {"method": "json_schema"}
+
+
+def test_router_schema_survives_the_anthropic_transform():
+    from anthropic import transform_schema
+    from agent1.agents import choice_schema
+    t = transform_schema(choice_schema(["rerun_agent3", "back_to_agent2", "stop"]))
+    assert set(t["properties"]) == {"action", "reason", "note"}
+    assert t["properties"]["action"]["enum"] == ["rerun_agent3", "back_to_agent2", "stop"]
+
+
+def test_router_schema_keeps_a_single_allowed_action():
+    from anthropic import transform_schema
+    from agent1.agents import choice_schema
+    assert transform_schema(choice_schema(["stop"]))["properties"]["action"]["enum"] == ["stop"]

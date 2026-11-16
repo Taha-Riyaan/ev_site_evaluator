@@ -1,0 +1,456 @@
+{
+  "status": "ok",
+  "failed_stage": null,
+  "reason": null,
+  "run_facts": {
+    "procedure_version": "0.2.0",
+    "bus_nodes": [
+      1,
+      2,
+      3
+    ],
+    "bus_kv_base_ln": 2.4017771198288433,
+    "charger_kv_ll": 4.16,
+    "charger_name": "ev_charger_60",
+    "control_mode": "Static",
+    "baseline_max_iterations": 15,
+    "charger_max_iterations": 15,
+    "baseline_converged": true,
+    "charger_converged": true,
+    "charger_confirmed_in_model": true,
+    "recovery_actions": []
+  },
+  "baseline": {
+    "feeder_kw": 3615.241896004296,
+    "feeder_kvar": 1311.51028054956,
+    "losses_kw": 95.97670734623415,
+    "losses_kvar": 192.4993570142668,
+    "v_max_pu": 1.0499609311749736,
+    "v_min_pu": 0.9792110315255553,
+    "charger_bus_v_pu": {
+      "1": 0.981599387871995,
+      "2": 1.0200337101070325,
+      "3": 0.9988839974218265
+    },
+    "voltage_violations": [],
+    "thermal_violations": [
+      {
+        "element": "line.l115",
+        "loading_pct": 157.8598929480138
+      },
+      {
+        "element": "line.l3",
+        "loading_pct": 153.3409969072237
+      },
+      {
+        "element": "line.l7",
+        "loading_pct": 151.0633522017086
+      },
+      {
+        "element": "line.l10",
+        "loading_pct": 139.51541056363135
+      },
+      {
+        "element": "line.sw1",
+        "loading_pct": 157.85973158597375
+      }
+    ],
+    "regulator_taps": {
+      "reg1a": 1.0375,
+      "reg2a": 1.0,
+      "reg3a": 1.0125,
+      "reg4a": 1.0625,
+      "reg3c": 1.0,
+      "reg4b": 1.025,
+      "reg4c": 1.0375
+    },
+    "capacitor_states": {
+      "c83": [
+        1
+      ],
+      "c88a": [
+        1
+      ],
+      "c90b": [
+        1
+      ],
+      "c92c": [
+        1
+      ]
+    }
+  },
+  "with_charger": {
+    "feeder_kw": 6864.715473690285,
+    "feeder_kvar": 1835.8104135751819,
+    "losses_kw": 349.9916165426994,
+    "losses_kvar": 717.5137427285139,
+    "v_max_pu": 1.0562380800731714,
+    "v_min_pu": 0.9527243504340747,
+    "charger_bus_v_pu": {
+      "1": 0.9550729950035893,
+      "2": 1.008670465907513,
+      "3": 0.986273405132843
+    },
+    "voltage_violations": [
+      {
+        "node": "150r.1",
+        "kind": "overvoltage",
+        "value_pu": 1.0562301269121597
+      },
+      {
+        "node": "150r.2",
+        "kind": "overvoltage",
+        "value_pu": 1.0562380800731714
+      },
+      {
+        "node": "150r.3",
+        "kind": "overvoltage",
+        "value_pu": 1.056236106095082
+      },
+      {
+        "node": "149.1",
+        "kind": "overvoltage",
+        "value_pu": 1.0562297034139843
+      },
+      {
+        "node": "149.2",
+        "kind": "overvoltage",
+        "value_pu": 1.0562377492627042
+      },
+      {
+        "node": "149.3",
+        "kind": "overvoltage",
+        "value_pu": 1.0562357337336965
+      },
+      {
+        "node": "1.2",
+        "kind": "overvoltage",
+        "value_pu": 1.05028137035982
+      },
+      {
+        "node": "2.2",
+        "kind": "overvoltage",
+        "value_pu": 1.0500618292156896
+      },
+      {
+        "node": "83.2",
+        "kind": "overvoltage",
+        "value_pu": 1.0510303316798486
+      }
+    ],
+    "thermal_violations": [
+      {
+        "element": "transformer.reg1a",
+        "loading_pct": 147.35008995096578
+      },
+      {
+        "element": "line.l115",
+        "loading_pct": 266.2150796390475
+      },
+      {
+        "element": "line.l3",
+        "loading_pct": 261.7987566455802
+      },
+      {
+        "element": "line.l7",
+        "loading_pct": 259.5660464666224
+      },
+      {
+        "element": "line.l10",
+        "loading_pct": 248.2727734128562
+      },
+      {
+        "element": "line.l52",
+        "loading_pct": 189.17951359537028
+      },
+      {
+        "element": "line.l53",
+        "loading_pct": 184.71576719168223
+      },
+      {
+        "element": "line.l55",
+        "loading_pct": 182.5849906857122
+      },
+      {
+        "element": "line.l58",
+        "loading_pct": 182.5849983013801
+      },
+      {
+        "element": "line.l116",
+        "loading_pct": 193.64130362918598
+      },
+      {
+        "element": "line.sw1",
+        "loading_pct": 266.214939494593
+      },
+      {
+        "element": "line.sw2",
+        "loading_pct": 193.64121117200648
+      }
+    ],
+    "regulator_taps": {
+      "reg1a": 1.05625,
+      "reg2a": 0.99375,
+      "reg3a": 1.0125,
+      "reg4a": 1.0875,
+      "reg3c": 0.99375,
+      "reg4b": 1.0375,
+      "reg4c": 1.05
+    },
+    "capacitor_states": {
+      "c83": [
+        1
+      ],
+      "c88a": [
+        1
+      ],
+      "c90b": [
+        1
+      ],
+      "c92c": [
+        1
+      ]
+    }
+  },
+  "largest_voltage_drop": {
+    "node": "63.1",
+    "baseline_pu": 0.9802197740711867,
+    "with_charger_pu": 0.9536858946907838
+  },
+  "caveats": [
+    {
+      "code": "placeholder_line_ratings",
+      "detail": "All lines have norm amps 400.0 (min = max)."
+    },
+    {
+      "code": "no_service_transformer",
+      "detail": "Charger modelled directly on bus 60."
+    },
+    {
+      "code": "assumed_power_factor",
+      "detail": "Charger power factor assumed 1.0."
+    }
+  ],
+  "comparison": {
+    "delta_feeder_kw": 3249.473577685989,
+    "delta_feeder_kvar": 524.3001330256218,
+    "delta_losses_kw": 254.01490919646523,
+    "charger_bus_delta_v_pu": {
+      "1": -0.026526392868405635,
+      "2": -0.011363244199519507,
+      "3": -0.012610592288983535
+    },
+    "largest_voltage_drop": {
+      "node": "63.1",
+      "baseline_pu": 0.9802197740711867,
+      "with_charger_pu": 0.9536858946907838,
+      "delta_pu": -0.02653387938040286
+    },
+    "tap_changes": {
+      "reg1a": {
+        "baseline": 1.0375,
+        "with_charger": 1.05625
+      },
+      "reg2a": {
+        "baseline": 1.0,
+        "with_charger": 0.99375
+      },
+      "reg4a": {
+        "baseline": 1.0625,
+        "with_charger": 1.0875
+      },
+      "reg3c": {
+        "baseline": 1.0,
+        "with_charger": 0.99375
+      },
+      "reg4b": {
+        "baseline": 1.025,
+        "with_charger": 1.0375
+      },
+      "reg4c": {
+        "baseline": 1.0375,
+        "with_charger": 1.05
+      }
+    },
+    "capacitor_changes": {},
+    "violation_counts": {
+      "new": {
+        "overvoltage": 9,
+        "thermal": 7
+      },
+      "made_worse": {
+        "thermal": 5
+      }
+    },
+    "violation_table": [
+      {
+        "element": "150r.2",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.0562380800731714,
+        "label": "new"
+      },
+      {
+        "element": "149.2",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.0562377492627042,
+        "label": "new"
+      },
+      {
+        "element": "150r.3",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.056236106095082,
+        "label": "new"
+      },
+      {
+        "element": "149.3",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.0562357337336965,
+        "label": "new"
+      },
+      {
+        "element": "150r.1",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.0562301269121597,
+        "label": "new"
+      },
+      {
+        "element": "149.1",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.0562297034139843,
+        "label": "new"
+      },
+      {
+        "element": "83.2",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.0510303316798486,
+        "label": "new"
+      },
+      {
+        "element": "1.2",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.05028137035982,
+        "label": "new"
+      },
+      {
+        "element": "2.2",
+        "kind": "overvoltage",
+        "baseline_value": null,
+        "with_charger_value": 1.0500618292156896,
+        "label": "new"
+      },
+      {
+        "element": "line.l116",
+        "kind": "thermal",
+        "baseline_value": null,
+        "with_charger_value": 193.64130362918598,
+        "label": "new"
+      },
+      {
+        "element": "line.sw2",
+        "kind": "thermal",
+        "baseline_value": null,
+        "with_charger_value": 193.64121117200648,
+        "label": "new"
+      },
+      {
+        "element": "line.l52",
+        "kind": "thermal",
+        "baseline_value": null,
+        "with_charger_value": 189.17951359537028,
+        "label": "new"
+      },
+      {
+        "element": "line.l53",
+        "kind": "thermal",
+        "baseline_value": null,
+        "with_charger_value": 184.71576719168223,
+        "label": "new"
+      },
+      {
+        "element": "line.l58",
+        "kind": "thermal",
+        "baseline_value": null,
+        "with_charger_value": 182.5849983013801,
+        "label": "new"
+      },
+      {
+        "element": "line.l55",
+        "kind": "thermal",
+        "baseline_value": null,
+        "with_charger_value": 182.5849906857122,
+        "label": "new"
+      },
+      {
+        "element": "transformer.reg1a",
+        "kind": "thermal",
+        "baseline_value": null,
+        "with_charger_value": 147.35008995096578,
+        "label": "new"
+      },
+      {
+        "element": "line.l115",
+        "kind": "thermal",
+        "baseline_value": 157.8598929480138,
+        "with_charger_value": 266.2150796390475,
+        "label": "made_worse"
+      },
+      {
+        "element": "line.sw1",
+        "kind": "thermal",
+        "baseline_value": 157.85973158597375,
+        "with_charger_value": 266.214939494593,
+        "label": "made_worse"
+      },
+      {
+        "element": "line.l3",
+        "kind": "thermal",
+        "baseline_value": 153.3409969072237,
+        "with_charger_value": 261.7987566455802,
+        "label": "made_worse"
+      },
+      {
+        "element": "line.l7",
+        "kind": "thermal",
+        "baseline_value": 151.0633522017086,
+        "with_charger_value": 259.5660464666224,
+        "label": "made_worse"
+      },
+      {
+        "element": "line.l10",
+        "kind": "thermal",
+        "baseline_value": 139.51541056363135,
+        "with_charger_value": 248.2727734128562,
+        "label": "made_worse"
+      }
+    ]
+  },
+  "request": {
+    "model_file": "IEEE123Master.dss",
+    "bus": "60",
+    "charger": {
+      "kw": 3000.0,
+      "power_factor": 1.0,
+      "phases": 3,
+      "conn": "wye",
+      "load_model": 1,
+      "name": null
+    },
+    "limits": {
+      "v_min_pu": 0.95,
+      "v_max_pu": 1.05,
+      "thermal_limit_pct": 100.0,
+      "current_limit_type": "norm_amps"
+    }
+  },
+  "tool_calls_used": 32,
+  "submission_attempts": 1,
+  "llm_model": "scripted-standin"
+}

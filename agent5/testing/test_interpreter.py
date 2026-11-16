@@ -1,0 +1,631 @@
+"""Offline tests for Agent 5 (Interpreter) and the shared rubric. No API key, no LLM, no grid.
+
+    python -m pytest agent5/testing -q
+
+Fixtures: the frozen ok_600 / ok_3000 GridResults (fixtures/), and CheckResults from Agent 4's
+runner with its scripted reviewer (all plausible). Rule cases are built with model_copy (no
+validation) from those fixtures.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from agent3.models import Caveat, ChargerSpec, GridRequest, GridResult, RunFacts, ViolationRow
+from agent4.models import CheckRequest, CheckResult, CheckWarning
+from agent4.runner import run_result_checker
+from agent4.settings import load_settings as load_agent4_settings
+from agent4.testing.standin import ScriptedReviewer
+from agent5.checks import check_submission, input_elements, input_numbers
+from agent5.models import InterpretationResult, InterpretationSubmission, InterpretRequest, submission_model
+from agent5.runner import run_interpreter
+from agent5.settings import load_settings
+from agent5.testing.standin import ScriptedInterpreter
+from fixtures import load_grid_result
+from rubric import RuleEvaluation, evaluate_rules
+from station import StationProfile
+
+S = load_settings()
+RUN_ID = "20261109T000000Z_test05"
+PROFILES = {"ok_600": StationProfile(station_type="dc_fast", ports=4, kw_per_port=150.0),
+            "ok_3000": StationProfile(station_type="dc_fast", ports=20, kw_per_port=150.0)}
+
+
+@pytest.fixture(scope="module")
+def check_results(tmp_path_factory) -> dict[str, CheckResult]:
+    """Agent 4 run with its scripted reviewer (all plausible) on each fixture."""
+    s4 = load_agent4_settings()
+    root = tmp_path_factory.mktemp("agent4_runs")
+    return {case: asyncio.run(run_result_checker(
+        CheckRequest(run_id=RUN_ID, grid_result=load_grid_result(case), station_profile=PROFILES[case]),
+        runs_root=root, settings=s4, llm=ScriptedReviewer())) for case in PROFILES}
+
+
+def gr_of(case: str) -> GridResult:
+    return load_grid_result(case)
+
+
+def with_caveats(gr: GridResult, add=(), drop=()) -> GridResult:
+    kept = [c for c in gr.caveats if c.code not in drop]
+    return gr.model_copy(update={"caveats": kept + [Caveat(code=code, detail=detail) for code, detail in add]})
+
+
+def with_violations(gr: GridResult, rows: list[ViolationRow]) -> GridResult:
+    counts: dict = {}
+    for r in rows:
+        counts.setdefault(r.label, {}).setdefault(r.kind, 0)
+        counts[r.label][r.kind] += 1
+    return gr.model_copy(update={"comparison": gr.comparison.model_copy(
+        update={"violation_counts": counts, "violation_table": rows})})
+
+
+def ids(ev: RuleEvaluation) -> list[str]:
+    return [f.rule_id for f in ev.fired_rules]
+
+
+def statement_ids(ev: RuleEvaluation) -> list[str]:
+    return [s.statement_id for s in ev.required_statements]
+
+
+def worst_new_overvoltage(gr: GridResult) -> ViolationRow:
+    return max((r for r in gr.comparison.violation_table if r.label == "new" and r.kind == "overvoltage"),
+               key=lambda r: r.with_charger_value)
+
+
+# ---------------------------------------------------------------- the worked examples (§10)
+
+
+def test_worked_example_600(check_results):
+    ev = evaluate_rules(gr_of("ok_600"), check_results["ok_600"], PROFILES["ok_600"])
+    assert ids(ev) == ["C-1"]
+    assert ev.allowed_verdicts == ["good", "marginal", "bad"] and ev.allowed_confidence == ["limited", "low"]
+    assert statement_ids(ev) == ["R-B2", "R-B4", "R-LIM"]
+
+
+def test_worked_example_3000(check_results):
+    gr = gr_of("ok_3000")
+    ev = evaluate_rules(gr, check_results["ok_3000"], PROFILES["ok_3000"])
+    assert ids(ev) == ["V-A1", "C-1"]
+    assert ev.allowed_verdicts == ["marginal", "bad"] and ev.allowed_confidence == ["limited", "low"]
+    va1 = ev.fired_rules[0]
+    w = worst_new_overvoltage(gr)
+    assert va1.values == {"new_overvoltage_count": 9, "v_max_pu": 1.05, "worst_overvoltage_value": w.with_charger_value}
+    assert w.with_charger_value == gr.with_charger.v_max_pu == 1.0562380800731714  # exact
+    assert f"9 new overvoltage(s); worst at {w.element}: 1.0562380800731714 pu > 1.05 pu" in va1.reason
+
+
+# ---------------------------------------------------------------- one firing and one non-firing case per rule
+
+
+def _cases(cr: CheckResult):
+    """rule_id -> (firing (gr, cr), non-firing (gr, cr))."""
+    g6, g3 = gr_of("ok_600"), gr_of("ok_3000")
+    under_new = ViolationRow(element="83.1", kind="undervoltage", baseline_value=None, with_charger_value=0.94, label="new")
+    over_worse = ViolationRow(element="83.1", kind="overvoltage", baseline_value=1.051, with_charger_value=1.06,
+                              label="made_worse")
+    over_same = ViolationRow(element="83.1", kind="overvoltage", baseline_value=1.051, with_charger_value=1.0515,
+                             label="unchanged")
+    real = dict(drop=["placeholder_line_ratings"])
+    review = cr.model_copy(update={"needs_review": True})
+    warned = cr.model_copy(update={"warnings": [CheckWarning(source="code", check_id="C04", message="x")],
+                                   "outcome": "proceed_with_warnings"})
+    return {
+        "V-A1": ((g3, cr), (g6, cr)),
+        "V-A1_under": ((with_violations(g6, [under_new]), cr), (g6, cr)),
+        "V-A2": ((with_violations(g6, [over_worse]), cr), (with_violations(g6, [over_same]), cr)),
+        "V-A3": ((with_caveats(g3, **real), cr), (g3, cr)),          # 7 new thermal; with placeholders it doesn't fire
+        "V-A4": ((with_caveats(g6, **real), cr), (g6, cr)),          # 5 made worse thermal
+        "V-C2": ((g6, review), (g6, cr)),
+        "V-C3": ((with_caveats(g6, add=[("controls_not_settled", "hit the control iteration limit")]), cr), (g6, cr)),
+        "C-1": ((g6, cr), (with_caveats(g6, **real), cr)),
+        "C-2": ((g6, warned), (g6, cr)),
+        "C-3": ((with_caveats(g6, add=[("value_unavailable", "largest_voltage_drop: table unreadable")]), cr), (g6, cr)),
+        "C-4": ((with_caveats(g6, add=[("controls_not_settled", "hit the control iteration limit")]), cr), (g6, cr)),
+        "C-5": ((g6, review), (g6, cr)),
+    }
+
+
+RULES = ["V-A1", "V-A1_under", "V-A2", "V-A3", "V-A4", "V-C2", "V-C3", "C-1", "C-2", "C-3", "C-4", "C-5"]
+
+
+@pytest.mark.parametrize("rule", RULES)
+def test_rule_fires_and_does_not_fire(rule, check_results):
+    (g_on, c_on), (g_off, c_off) = _cases(check_results["ok_600"])[rule]
+    rule_id = rule.split("_")[0]
+    assert rule_id in ids(evaluate_rules(g_on, c_on, PROFILES["ok_600"]))
+    assert rule_id not in ids(evaluate_rules(g_off, c_off, PROFILES["ok_600"]))
+
+
+def test_verdict_rules_rule_out_good_only(check_results):
+    cr = check_results["ok_600"].model_copy(update={"needs_review": True})
+    gr = with_caveats(gr_of("ok_3000"), add=[("controls_not_settled", "x")], drop=["placeholder_line_ratings"])
+    ev = evaluate_rules(gr, cr, PROFILES["ok_3000"])
+    for f in ev.fired_rules:
+        assert f.rules_out == (["high", "limited"] if f.rule_id == "C-5" else ["good"] if f.rule_id.startswith("V-")
+                               else ["high"])
+        assert f.reason
+
+
+def test_va2_reason_quotes_both_values(check_results):
+    row = ViolationRow(element="83.1", kind="overvoltage", baseline_value=1.051, with_charger_value=1.06, label="made_worse")
+    ev = evaluate_rules(with_violations(gr_of("ok_600"), [row]), check_results["ok_600"], PROFILES["ok_600"])
+    va2 = next(f for f in ev.fired_rules if f.rule_id == "V-A2")
+    assert "worst at 83.1: 1.051 pu -> 1.06 pu" in va2.reason and va2.values["overvoltage_worse_threshold"] == 0.001
+
+
+# ---------------------------------------------------------------- invariants
+
+
+def test_invariants_hold_when_every_rule_fires(check_results):
+    cr = check_results["ok_600"].model_copy(update={
+        "needs_review": True, "outcome": "proceed_with_warnings",
+        "warnings": [CheckWarning(source="llm", check_id="Q1", message="implausible: x")]})
+    gr = with_caveats(gr_of("ok_3000"), add=[("controls_not_settled", "x"), ("value_unavailable", "x")])
+    ev = evaluate_rules(gr, cr, PROFILES["ok_3000"])
+    assert ev.allowed_verdicts == ["marginal", "bad"] and ev.allowed_confidence == ["low"]
+
+
+def test_rule_evaluation_rejects_a_broken_invariant():
+    with pytest.raises(ValidationError, match="'bad' must always be allowed"):
+        RuleEvaluation(fired_rules=[], allowed_verdicts=["good"], allowed_confidence=["low"], required_statements=[])
+    with pytest.raises(ValidationError, match="'low' confidence"):
+        RuleEvaluation(fired_rules=[], allowed_verdicts=["bad"], allowed_confidence=["high"], required_statements=[])
+
+
+# ---------------------------------------------------------------- required statements
+
+
+def test_statements_partial_simultaneity(check_results):
+    sp = StationProfile(station_type="dc_fast", ports=8, kw_per_port=150.0, simultaneity=0.5)
+    ev = evaluate_rules(gr_of("ok_600"), check_results["ok_600"], sp)
+    assert statement_ids(ev) == ["R-B3", "R-B4", "R-LIM"]
+    assert "simultaneity of 0.5" in ev.required_statements[0].template
+
+
+def test_statements_with_warnings_review_and_missing_values(check_results):
+    cr = check_results["ok_600"].model_copy(update={
+        "needs_review": True, "outcome": "proceed_with_warnings",
+        "warnings": [CheckWarning(source="code", check_id="C10", message="rose"),
+                     CheckWarning(source="llm", check_id="Q2", message="unsure: x")]})
+    gr = with_caveats(gr_of("ok_600"), add=[("value_unavailable", "largest_voltage_drop: unreadable"),
+                                            ("losses_decreased", "losses 96.0 -> 95.0 kW; reg1a tapped")])
+    ev = evaluate_rules(gr, cr, PROFILES["ok_600"])
+    assert statement_ids(ev) == ["R-B2", "R-B4", "R-C1", "R-C2", "R-C6", "R-LIM"]
+    st = {s.statement_id: s for s in ev.required_statements}
+    assert st["R-C1"].must_cover == ["warning C10", "warning Q2"] and "C10: rose" in st["R-C1"].template
+    assert st["R-C6"].must_cover == ["what is missing", "why losses fell"]
+    assert "reg1a tapped" in st["R-C6"].template
+
+
+def test_r_lim_template(check_results):
+    ev = evaluate_rules(gr_of("ok_600"), check_results["ok_600"], PROFILES["ok_600"])
+    lim = ev.required_statements[-1]
+    assert lim.must_cover == ["one snapshot, not peak load", "a test feeder", "no service transformer",
+                              "the assumed power factor", "distance to existing stations not evaluated"]
+    assert "power factor of 1.0" in lim.template
+
+
+# ---------------------------------------------------------------- submissions used below
+
+
+def statements(ev: RuleEvaluation) -> list[dict]:
+    return [{"statement_id": s.statement_id, "text": s.template} for s in ev.required_statements]
+
+
+def valid_600(ev: RuleEvaluation) -> dict:
+    gr = gr_of("ok_600")
+    return {
+        "verdict": "good", "confidence": "limited",
+        "summary": "Voltage stays within limits with the charger; the thermal results can't be trusted because "
+                   "the line ratings are placeholders.",
+        "points": [
+            {"kind": "reason", "text": "Voltage stays between 0.9706 and 1.0436 pu with the charger.",
+             "values": [{"name": "v_min_pu", "value": gr.with_charger.v_min_pu}, {"name": "v_max_pu", "value": gr.with_charger.v_max_pu}],
+             "in_summary": True, "factor_id": "F-A8"},
+            {"kind": "caveat", "text": "Thermal overloads appear on placeholder ratings.", "in_summary": True,
+             "factor_id": "C-1"},
+            {"kind": "context", "text": "Losses rose.", "values": [{"name": "delta_losses_kw", "value": gr.comparison.delta_losses_kw}],
+             "in_summary": False, "factor_id": "F-A11"},
+        ],
+        "limiting_factor": None,
+        "required_statements": statements(ev),
+    }
+
+
+def valid_3000(ev: RuleEvaluation) -> dict:
+    gr = gr_of("ok_3000")
+    w = worst_new_overvoltage(gr)
+    return {
+        "verdict": "bad", "confidence": "limited",
+        "summary": "The station causes 9 new overvoltages after the regulators tap up.",
+        "points": [{"kind": "reason", "text": "9 new overvoltages.", "in_summary": True, "factor_id": "V-A1",
+                    "values": [{"name": "new overvoltages", "value": 9}, {"name": "worst", "value": w.with_charger_value}]}],
+        "limiting_factor": {"element": w.element, "kind": "overvoltage", "value": w.with_charger_value,
+                            "description": "Highest new overvoltage."},
+        "required_statements": statements(ev),
+    }
+
+
+def request_for(case: str, check_results, **kw) -> InterpretRequest:
+    return InterpretRequest(run_id=RUN_ID, grid_result=gr_of(case), check_result=check_results[case],
+                            station_profile=PROFILES[case], **kw)
+
+
+def interpret(request: InterpretRequest, llm, tmp_path, **kw) -> InterpretationResult:
+    return asyncio.run(run_interpreter(request, runs_root=tmp_path, settings=S, llm=llm, **kw))
+
+
+# ---------------------------------------------------------------- the code checks (§8), each rejected and accepted
+
+
+@pytest.fixture
+def ctx(check_results):
+    req = request_for("ok_3000", check_results)
+    ev = evaluate_rules(req.grid_result, req.check_result, req.station_profile)
+    return req, ev
+
+
+def _problems(sub: dict, ctx) -> list[str]:
+    req, ev = ctx
+    return check_submission(InterpretationSubmission.model_validate(sub), ev, req)
+
+
+def test_valid_submission_passes_every_check(ctx):
+    assert _problems(valid_3000(ctx[1]), ctx) == []
+
+
+@pytest.mark.parametrize("check,breaks", [
+    ("1", lambda s: {**s, "verdict": "good"}),
+    ("1", lambda s: {**s, "confidence": "high"}),
+    ("2", lambda s: {**s, "limiting_factor": None}),
+    ("3", lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "element": "150R.1"}}),  # case matters
+    ("4", lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "worst", "value": 1.0562}]}]}),        # rounded
+    ("4", lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "value": 1.06}}),
+    ("5", lambda s: {**s, "required_statements": s["required_statements"][:-1]}),
+    ("5", lambda s: {**s, "required_statements": [{**x, "text": " "} for x in s["required_statements"]]}),
+    ("6", lambda s: {**s, "points": []}),
+    ("6", lambda s: {**s, "summary": ""}),
+])
+def test_check_rejects(check, breaks, ctx):
+    problems = _problems(breaks(valid_3000(ctx[1])), ctx)
+    assert problems and all(p.startswith(check + " ") for p in problems), problems
+
+
+def test_check_1_names_the_rule(ctx):
+    [p] = _problems({**valid_3000(ctx[1]), "verdict": "good"}, ctx)
+    assert "V-A1" in p and "Choose one of marginal, bad" in p
+
+
+def test_check_3_accepts_every_kind_of_element(ctx):
+    req, ev = ctx
+    gr = req.grid_result
+    known = input_elements(gr)
+    assert {"60.1", "60.2", "60.3", "reg1a", "c83", gr.comparison.largest_voltage_drop.node, "line.l116"} <= known
+    for element in ("60.1", "reg1a", "c83"):
+        sub = {**valid_3000(ev), "limiting_factor": {"element": element, "kind": "other",
+                                                     "value": gr.with_charger.v_max_pu, "description": "x"}}
+        assert _problems(sub, ctx) == []
+
+
+def test_check_4_finds_numbers_anywhere_in_the_input(ctx):
+    req, ev = ctx
+    known = input_numbers(req)
+    assert 3000.0 in known                                   # station profile total_kw
+    assert 0.9167 in known                                   # check_result settings_used
+    assert 400.0 in known                                    # inside the placeholder caveat's text
+    sub = {**valid_3000(ev), "points": [{"kind": "context", "text": "x", "in_summary": False,
+                                         "values": [{"name": "total", "value": 3000}, {"name": "sanity", "value": 0.9167}]}]}
+    assert _problems(sub, ctx) == []
+
+
+@pytest.mark.parametrize("text,found", [
+    ("All lines have norm amps 400.0 (min = max).", {400.0}),
+    ("losses 96.0 -> 95.0 kW; reg1a tapped.", {96.0, 95.0}),
+    ("a drop of -0.0087 pu, then 1e-3.", {-0.0087, 0.001}),
+    ("worst at 150r.2", set()),                # digits inside a node name don't count
+    ("line.l116 and reg1a", set()),
+    ("run 20261108T171900Z_4fbe57", set()),
+    ("node 83.2 is fine", {83.2}),             # a standalone number does
+])
+def test_check_4_text_numbers_are_standalone_only(text, found):
+    from agent5.checks import _walk_numbers
+    got: set = set()
+    _walk_numbers(text, got)
+    assert got == found
+
+
+def test_check_4_rejects_an_invented_150(check_results):
+    """150 appears only inside the node name '150r.2' (this profile is 12 x 250 kW), so it's invented."""
+    sp = StationProfile(station_type="dc_fast", ports=12, kw_per_port=250.0)
+    req = InterpretRequest(run_id=RUN_ID, grid_result=gr_of("ok_3000"), check_result=check_results["ok_3000"],
+                           station_profile=sp)
+    ev = evaluate_rules(req.grid_result, req.check_result, sp)
+    assert worst_new_overvoltage(req.grid_result).element.startswith("150")
+    assert 150.0 not in input_numbers(req)
+    sub = {**valid_3000(ev), "points": [{"kind": "reason", "text": "x", "in_summary": True, "values": [{"name": "bus", "value": 150}]}]}
+    [p] = check_submission(InterpretationSubmission.model_validate(sub), ev, req)
+    assert p.startswith("4 points[0].values['bus'] = 150")
+
+
+def test_check_4_ignores_booleans():
+    from agent5.checks import _walk_numbers
+    found: set = set()
+    _walk_numbers({"a": True, "b": [False, 2]}, found)
+    assert found == {2.0}
+
+
+def test_check_2_not_needed_for_good(check_results):
+    req = request_for("ok_600", check_results)
+    ev = evaluate_rules(req.grid_result, req.check_result, req.station_profile)
+    assert check_submission(InterpretationSubmission.model_validate(valid_600(ev)), ev, req) == []
+
+
+# ---------------------------------------------------------------- the per-call schema
+
+
+def test_schema_limits_verdict_and_confidence():
+    schema = submission_model(["marginal", "bad"], ["limited", "low"]).model_json_schema()
+    assert schema["properties"]["verdict"]["enum"] == ["marginal", "bad"]
+    assert schema["properties"]["confidence"]["enum"] == ["limited", "low"]
+    full = InterpretationSubmission.model_json_schema()["properties"]["verdict"]["enum"]
+    assert full == ["good", "marginal", "bad"]
+
+
+# ---------------------------------------------------------------- the LLM stand-in through the runner
+
+
+def _ev(req):
+    return evaluate_rules(req.grid_result, req.check_result, req.station_profile)
+
+
+def test_valid_pick_is_accepted_first_time(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    llm = ScriptedInterpreter([valid_600(_ev(req))])
+    r = interpret(req, llm, tmp_path)
+    assert r.status == "ok" and r.verdict == "good" and r.confidence == "limited" and r.attempts == 1
+    assert [f.rule_id for f in r.rules_applied] == ["C-1"] and r.allowed_confidence == ["limited", "low"]
+    assert r.followup_request is None and r.nearest_station is None and r.contract_version == "0.1.0"
+    assert r.llm_model == "scripted-interpreter" and r.failure is None
+    first = llm.prompts[0][1].content
+    assert "'high' is ruled out: C-1" in first and "R-LIM" in first and "## The data" in first
+
+
+def test_forbidden_pick_then_valid(check_results, tmp_path):
+    req = request_for("ok_3000", check_results)
+    good = valid_3000(_ev(req))
+    llm = ScriptedInterpreter([{**good, "verdict": "good"}, good])
+    r = interpret(req, llm, tmp_path)
+    assert r.status == "ok" and r.verdict == "bad" and r.attempts == 2
+    assert llm.schemas[0].model_json_schema()["properties"]["verdict"]["enum"] == ["marginal", "bad"]
+    retry = llm.prompts[1][-1].content
+    assert "1 verdict 'good' isn't allowed" in retry and "V-A1" in retry and "attempt 1 of 3" in retry
+
+
+@pytest.mark.parametrize("problem,breaks", [
+    ("2 verdict 'bad' needs a limiting_factor", lambda s: {**s, "limiting_factor": None}),
+    ("4 points[0].values['worst'] = 1.0562", lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "worst", "value": 1.0562}]}]}),
+    ("5 required statement R-LIM is missing", lambda s: {**s, "required_statements": s["required_statements"][:-1]}),
+])
+def test_output_error_is_fed_back_then_fixed(problem, breaks, check_results, tmp_path):
+    req = request_for("ok_3000", check_results)
+    good = valid_3000(_ev(req))
+    llm = ScriptedInterpreter([breaks(good), good])
+    r = interpret(req, llm, tmp_path)
+    assert r.status == "ok" and r.attempts == 2
+    assert problem in llm.prompts[1][-1].content
+
+
+def test_output_errors_on_every_attempt_fail_as_output(check_results, tmp_path):
+    req = request_for("ok_3000", check_results)
+    bad = {**valid_3000(_ev(req)), "limiting_factor": None}
+    r = interpret(req, ScriptedInterpreter([bad, bad, bad]), tmp_path)
+    assert r.status == "failed" and r.attempts == 3 and r.verdict is None
+    assert r.failure.failure_type == "output" and len(r.failure.attempt_errors) == 3
+    assert r.failure.last_output["verdict"] == "bad" and [f.rule_id for f in r.failure.fired_rules] == ["V-A1", "C-1"]
+
+
+def test_service_errors_on_every_attempt_fail_as_service(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    llm = ScriptedInterpreter([RuntimeError("429 rate limit")] * 3)
+    r = interpret(req, llm, tmp_path)
+    assert r.status == "failed" and r.failure.failure_type == "service" and r.attempts == 3
+    assert all("429 rate limit" in e for e in r.failure.attempt_errors) and r.failure.last_output is None
+
+
+def test_mixed_errors_fail_as_output(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    bad = {**valid_600(_ev(req)), "points": []}
+    r = interpret(req, ScriptedInterpreter([RuntimeError("timeout"), bad, RuntimeError("timeout")]), tmp_path)
+    assert r.status == "failed" and r.failure.failure_type == "output"
+    assert [e.split(":")[0] for e in r.failure.attempt_errors] == ["service", "output", "service"]
+
+
+def test_service_error_then_success(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    r = interpret(req, ScriptedInterpreter([RuntimeError("timeout"), valid_600(_ev(req))]), tmp_path)
+    assert r.status == "ok" and r.attempts == 2
+
+
+def test_unparseable_reply_is_an_output_error(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    llm = ScriptedInterpreter([{"verdict": "good"}, valid_600(_ev(req))])  # most fields missing
+    r = interpret(req, llm, tmp_path)
+    assert r.status == "ok" and r.attempts == 2 and "schema summary" in llm.prompts[1][-1].content
+
+
+def test_max_attempts_setting(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    s = S.model_copy(update={"max_attempts": 1})
+    r = asyncio.run(run_interpreter(req, runs_root=tmp_path, settings=s, llm=ScriptedInterpreter([RuntimeError("x")])))
+    assert r.status == "failed" and r.attempts == 1
+
+
+# ---------------------------------------------------------------- guidance and the model override
+
+
+def test_guidance_is_passed_and_recorded(check_results, tmp_path):
+    note = "Your verdict 'good' isn't allowed: rule V-A1 fired (new overvoltage). Choose marginal or bad."
+    req = request_for("ok_3000", check_results, guidance=note)
+    llm = ScriptedInterpreter([valid_3000(_ev(req))])
+    r = interpret(req, llm, tmp_path)
+    assert r.guidance_used == note and note in llm.prompts[0][1].content
+    assert r.allowed_verdicts == ["marginal", "bad"]  # guidance can't change the allowed set
+
+
+def test_model_override_is_used(check_results, tmp_path):
+    req = request_for("ok_600", check_results, llm_model="openai:other-model")
+    r = interpret(req, ScriptedInterpreter([valid_600(_ev(req))], model_label=None), tmp_path)
+    assert r.llm_model == "openai:other-model"
+    r = interpret(request_for("ok_600", check_results), ScriptedInterpreter([valid_600(_ev(req))], model_label=None),
+                  tmp_path)
+    assert r.llm_model == S.llm_model
+
+
+def test_settings_override(monkeypatch):
+    monkeypatch.setenv("AGENT5_LLM_MODEL", "openai:some-model")
+    monkeypatch.setenv("AGENT5_MAX_ATTEMPTS", "2")
+    s = load_settings()
+    assert s.llm_model == "openai:some-model" and s.max_attempts == 2
+
+
+# ---------------------------------------------------------------- calling errors
+
+
+def test_non_ok_grid_result_raises(check_results, tmp_path):
+    failed = GridResult(status="phase_mismatch", failed_stage="bus_check", reason="bus 26 has nodes [1, 3]",
+                        run_facts=RunFacts(procedure_version="0.2.0"),
+                        request=GridRequest(model_file="IEEE123Master.dss", bus="26", charger=ChargerSpec(kw=600)),
+                        tool_calls_used=4, submission_attempts=1, llm_model="scripted-standin")
+    req = InterpretRequest(run_id=RUN_ID, grid_result=failed, check_result=check_results["ok_600"],
+                           station_profile=PROFILES["ok_600"])
+    with pytest.raises(ValueError, match="phase_mismatch"):
+        interpret(req, ScriptedInterpreter([]), tmp_path)
+
+
+def test_blocked_check_result_raises(tmp_path):
+    gr = gr_of("ok_600")
+    broken = gr.model_copy(update={"with_charger": gr.with_charger.model_copy(update={"v_max_pu": 1.06})})
+    blocked = asyncio.run(run_result_checker(
+        CheckRequest(run_id=RUN_ID, grid_result=broken, station_profile=PROFILES["ok_600"]),
+        runs_root=tmp_path, settings=load_agent4_settings(), llm=ScriptedReviewer()))
+    assert blocked.outcome == "blocked"
+    req = InterpretRequest(run_id=RUN_ID, grid_result=gr, check_result=blocked, station_profile=PROFILES["ok_600"])
+    with pytest.raises(ValueError, match="blocked"):
+        interpret(req, ScriptedInterpreter([]), tmp_path)
+
+
+# ---------------------------------------------------------------- models and tracing
+
+
+def test_interpretation_result_json_round_trip(check_results, tmp_path):
+    req = request_for("ok_3000", check_results)
+    ok = interpret(req, ScriptedInterpreter([valid_3000(_ev(req))]), tmp_path)
+    failed = interpret(req, ScriptedInterpreter([RuntimeError("x")] * 3), tmp_path)
+    for r in (ok, failed):
+        assert InterpretationResult.model_validate(r.model_dump(mode="json")) == r
+        assert InterpretationResult.model_validate_json(r.model_dump_json()) == r
+
+
+def test_result_status_consistency():
+    with pytest.raises(ValidationError, match="needs a failure report"):
+        InterpretationResult(status="failed", rules_applied=[], allowed_verdicts=["bad"], allowed_confidence=["low"],
+                             attempts=3, llm_model="x")
+    with pytest.raises(ValidationError, match="status 'ok' needs"):
+        InterpretationResult(status="ok", rules_applied=[], allowed_verdicts=["bad"], allowed_confidence=["low"],
+                             attempts=1, llm_model="x")
+
+
+def test_reserved_fields_say_so():
+    props = InterpretationResult.model_json_schema()["properties"]
+    for name in ("followup_request", "nearest_station"):
+        assert "Reserved for later; always empty" in props[name]["description"]
+
+
+def test_transcript_and_attempt_folder(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    good = valid_600(_ev(req))
+    interpret(req, ScriptedInterpreter([{**good, "points": []}, good]), tmp_path)
+    interpret(req, ScriptedInterpreter([good]), tmp_path, attempt=2)
+    base = tmp_path / RUN_ID / "agent5"
+    kinds = [json.loads(x)["kind"] for x in (base / "transcript.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert kinds == ["request", "rule_evaluation", "llm_prompt", "llm_reply", "checks", "llm_prompt", "llm_reply",
+                     "checks", "result"]
+    assert (base / "attempt_2" / "transcript.jsonl").is_file()
+
+
+# ---------------------------------------------------------------- after the first live run: check 7
+
+
+def test_check_7_rejects_a_rule_that_did_not_fire(check_results):
+    req = request_for("ok_600", check_results)
+    ev = evaluate_rules(req.grid_result, req.check_result, req.station_profile)      # only C-1 fired
+    sub = valid_600(ev)
+    sub["points"][1] = {**sub["points"][1], "factor_id": "V-A1"}                      # what the live run did
+    [p] = check_submission(InterpretationSubmission.model_validate(sub), ev, req)
+    assert p.startswith("7 points[1].factor_id 'V-A1' names a rule that didn't fire") and "fired: C-1" in p
+
+
+@pytest.mark.parametrize("factor_id", ["C-1", "F-A7", "F-A11", None])
+def test_check_7_accepts_fired_rules_and_factors(factor_id, check_results):
+    req = request_for("ok_600", check_results)
+    ev = evaluate_rules(req.grid_result, req.check_result, req.station_profile)
+    sub = valid_600(ev)
+    sub["points"][1] = {**sub["points"][1], "factor_id": factor_id}
+    assert check_submission(InterpretationSubmission.model_validate(sub), ev, req) == []
+
+
+def test_check_7_is_an_output_failure_that_is_retried(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    good = valid_600(_ev(req))
+    bad = {**good, "points": [{**good["points"][0], "factor_id": "V-C2"}]}
+    llm = ScriptedInterpreter([bad, good])
+    r = interpret(req, llm, tmp_path)
+    assert r.status == "ok" and r.attempts == 2 and "7 points[0].factor_id 'V-C2'" in llm.prompts[1][-1].content
+
+
+def test_prompt_states_the_placeholder_and_number_rules():
+    from agent5.runner import PROMPT_PATH
+    text = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "The thermal results must not drive the verdict" in text
+    assert "Choose the limiting factor (if one is needed) from the voltage results" in text
+    assert "Never state a difference, sum, ratio, percentage change or any other number you calculated" in text
+
+
+# ---------------------------------------------------------------- json_schema: Point.values as a list
+
+
+def test_interpreter_uses_native_json_schema_output(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    llm = ScriptedInterpreter([valid_600(_ev(req))])
+    interpret(req, llm, tmp_path)
+    assert llm.structured_kwargs == {"method": "json_schema"}
+
+
+@pytest.mark.parametrize("allowed", [(["good", "marginal", "bad"], ["high", "limited", "low"]),
+                                     (["marginal", "bad"], ["limited", "low"]), (["bad"], ["low"])])
+def test_schema_survives_the_anthropic_transform(allowed):
+    """Strict mode rewrites the schema: every field must survive, the per-call Literals too, and Point.values
+    must stay a list of {name, value} (a free-form map would be forced to an empty object)."""
+    from anthropic import transform_schema
+    t = transform_schema(submission_model(*allowed))
+    assert set(t["properties"]) == set(InterpretationSubmission.model_fields)
+    assert t["properties"]["verdict"]["enum"] == allowed[0] and t["properties"]["confidence"]["enum"] == allowed[1]
+    point = t["$defs"]["Point"]["properties"]
+    assert set(point) == {"kind", "text", "values", "in_summary", "factor_id"}
+    assert point["values"]["anyOf"][0] == {"type": "array", "items": {"$ref": "#/$defs/NamedValue"}}
+    assert set(t["$defs"]["NamedValue"]["properties"]) == {"name", "value"}
+    assert set(t["$defs"]["LimitingFactor"]["properties"]) == {"element", "kind", "value", "description"}
+    assert set(t["$defs"]["StatementText"]["properties"]) == {"statement_id", "text"}
+    assert "additionalProperties\": {" not in json.dumps(t)          # no free-form map anywhere
+
+
+def test_check_4_reads_the_list_form(ctx):
+    req, ev = ctx
+    sub = {**valid_3000(ev), "points": [{"kind": "reason", "text": "x", "in_summary": True,
+                                         "values": [{"name": "a", "value": 3000}, {"name": "b", "value": 1.07}]}]}
+    [p] = _problems(sub, ctx)
+    assert p.startswith("4 points[0].values['b'] = 1.07")
