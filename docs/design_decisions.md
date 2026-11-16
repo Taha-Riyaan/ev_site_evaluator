@@ -1,14 +1,13 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/EV_Siting_Design_Decisions.md` (copied 2026-11-08). Do not edit this copy; ask the user to update the original, then refresh this file.
-
 # EV Charging Siting Agent: System Design Decisions
 
-2026-11-01 · Taha Riyaan (with John Lopes)
+2026-11-01 · Taha Riyaan (with John Lopes) · last edited 2026-11-15 with Taha's permission
 
 > **🔒 PROTECTED DOCUMENT: READ THIS BEFORE DOING ANYTHING WITH IT**
 >
 > - **No chat may edit, rewrite, append to, reformat or replace this document without explicit permission from Taha** given in that chat for that specific change.
 > - It does not count as permission if a change seems helpful, a decision is made during a chat, another doc or chat suggests an update, or Taha approves related work.
 > - **When asking for permission, the chat must say that explicit permission is a requirement Taha set for this document.** For example: *"This doc is protected: you've required explicit permission before any edit. May I update section X with Y?"*
+> - **⚠ An edit request for this document is not a routine question.** The chat must ask in its own clearly marked block, separate from other content, starting with **"🔒 PROTECTED DOC: permission needed"**, then: *"This doc is protected: you've required explicit permission before any edit. May I update [sections] with [exact changes]?"* It must list exactly what will change, and wait for an explicit yes before editing.
 > - Reading and citing this document is always allowed. It is the **authoritative source** for system-wide design decisions. Where any other project doc conflicts with it, this document wins.
 
 Living record of system-wide design decisions.
@@ -32,16 +31,16 @@ Hub and spoke. Agent 1 routes everything. The other agents never talk to each ot
 | 3 | Grid Agent | Loads the model, solves the base case, adds the charger, solves again, returns the comparison |
 | 4 | Result Checker | Checks the grid results for plausibility (code rules plus LLM) |
 | 5 | Interpreter | Turns the checked results into a verdict, reasoning, risks and caveats |
-| 6 | Reviewer | Checks the interpretation against the data and fixed rules |
+| 6 | Reviewer (planned, not built) | Checks the interpretation against the data and fixed rules |
 
 - **Settled:** location validity is Agent 2's job. Agent 3 does not concern itself with it and assumes it receives a valid, resolved bus.
-- **Agent 3 is designed and built** (prototype v0.1.0, 2026-11-02) as an **LLM-led agent**: it follows a written procedure (`SKILL.md`) using PowerMCP's tools and ends with a typed `submit_result`. The full record is in `claude/Agent3_Grid_Agent_Record.md`. *(Updated 2026-11-08 with Taha's permission.)*
+- **Agent 3 is built and live-tested** (v0.2.0, 2026-11-08, plus two small changes for the Orchestrator on 2026-11-09) as an **LLM-led agent**: it follows a written procedure (`SKILL.md`) using PowerMCP's tools and ends with a typed `submit_result`; the comparison is computed by code. The full record is in `claude/Agent3_Grid_Agent_Record.md`. *(Updated 2026-11-15 with Taha's permission.)*
 
 ## 3. Decisions made
 
 ### 3.1 Orchestration: LangGraph
 - LangGraph runs the agents.
-- The graph will not be built until it is needed. The models and agents can be built before it.
+- **Built** (2026-11-09): the Orchestrator's graph (`agent1/graph.py`) with SQLite checkpointing. See `claude/agent_contracts/agent1_orchestrator.md`. *(Updated 2026-11-15 with Taha's permission.)*
 
 ### 3.2 Messages: Pydantic
 - Each agent's input and output is defined as a Pydantic model.
@@ -53,16 +52,16 @@ Hub and spoke. Agent 1 routes everything. The other agents never talk to each ot
 - **Agents are stateless.** Each is a plain function with its own typed input and output (e.g. `resolve_site(SiteRequest) -> SiteResult`). Agents never see the run state, so each can be tested on its own.
 - **A thin node wrapper** is the only code that touches the state. It reads just what its agent needs, builds the agent's input, calls the agent, and writes the output back to that agent's own slot.
 - Routing reads the state to decide which agent runs next.
-- **Consequence:** when the run is sent back to an earlier agent, every slot after it holds stale results. The policy for this is open (see §5).
+- **Consequence:** when the run is sent back to an earlier agent, every slot after it holds stale results. **Resolved:** every later slot is cleared, and the full history stays on disk in `attempt_N/` folders (§5; Orchestrator contract §2.8). *(Updated 2026-11-15 with Taha's permission.)*
 
 ### 3.4 Tools: PowerMCP and an agent are mandatory
 - Grid access goes through PowerMCP (MCP), not by importing OpenDSS directly.
-- The system must include at least one real agent. Exactly which agents use an LLM is still partly open (see §5).
+- The system must include at least one real agent. **Current split:** Agent 3 is LLM-led; Agents 4 and 5 are code checks plus an LLM; the Orchestrator uses a coded routing table with a bounded LLM fallback; Agent 2 is a stub with no LLM; the Reviewer is planned. *(Updated 2026-11-15 with Taha's permission.)*
 
 ### 3.5 LLMs: the system must work with any provider
 - No agent may depend on one provider's SDK.
 - Claude is used during testing.
-- Likely approach: LangChain's generic chat-model interface, with `with_structured_output(...)` for Pydantic outputs.
+- **Decided and built:** LangChain's `init_chat_model`. Agents 4 and 5 and the Orchestrator's fallback use `with_structured_output(..., method="json_schema", include_raw=True)`; Agent 3 ends with a typed `submit_result` tool call. One system-wide model (`FLOW_LLM_MODEL`) with optional per-agent overrides (`AGENTn_LLM_MODEL`). *(Updated 2026-11-15 with Taha's permission.)*
 
 ### 3.6 Environment and portability
 - The main development machine is Taha's Windows system.
@@ -85,54 +84,32 @@ The general direction is adopted. The exact shape may change.
 - **Idea:** a `read_artifact(ref, filter)` tool so LLM agents can look further into a file (e.g. "rows where V < 0.95") without the full data entering the state.
 - **MCP catch:** PowerMCP tools return their full data in the tool response. If an LLM calls them directly, the full tables enter its context no matter what the state policy says. Intended rule: large MCP outputs are written to disk before an LLM sees them, and the LLM gets a summary plus an `ArtifactRef`.
 
-### 3.8 Routing: hybrid (tentative)
-- Likely approach: a coded path for the normal flow, with the LLM consulted for cases the rules don't cover.
-- Still to be investigated.
+### 3.8 Routing: hybrid (decided)
+- **A coded routing table** (22 rules) for every known outcome, with **a bounded LLM** consulted only when no rule matches; it picks from a fixed list (rerun, go back, stop). Details: Orchestrator contract §2.4–2.7. *(Updated 2026-11-15 with Taha's permission.)*
 
-## 4. Data sources
+## 4. Data sources (summary of research)
 
-### What was found
-- **NYC is served by Con Edison.** Con Ed publishes **capacity data, not a network model**, through public ArcGIS services (anonymous, no key):
-  - feeder summer load capacity and EV headroom per 3-phase feeder (about 83,000 segments)
-  - capacity of 460 V transformers
-  - network load capacity polygons (89 networks, with 8760-hour forecast load curves)
-  - 33 kV feeders and PV hosting capacity layers
-- Caveats on the Con Ed data:
-  - it is indicative only and no substitute for an interconnection review
-  - it contains no impedances and no topology
-  - underground network feeder routes are not shown
-  - about 87% of Con Ed load is on underground meshed low-voltage networks, not radial feeders
-- **Other sources:** NY IEDR (iedr.nyserda.ny.gov) gathers hosting and EV load capacity from all NY utilities. The DOE's U.S. Atlas of Hosting Capacity Maps covers other states.
-- **Transmission models** (NYISO / FERC 715) are restricted as critical energy infrastructure information (CEII), so access requires an NDA and an approved request.
-
-### Main finding
-**Cities and utilities do not share a distribution model file (topology, impedances, ratings) that could be loaded into OpenDSS.** What they publish is GIS and capacity data only.
-
-### Direction
-**A synthetic dataset or test feeder is likely the way forward** for the power-flow check. Candidates:
-- **IEEE 342-node LV Network Test System:** urban meshed network, the closest structural match to Manhattan
-- **NREL SMART-DS:** full-scale synthetic feeders built on real building footprints (Bay Area, Austin, Greensboro, Santa Fe; no NYC)
-- **EPRI test circuits:** J1, K1, M1, Ckt5, Ckt7, Ckt24
-- **IEEE 13 / 34 / 37 / 123 / 8500:** radial feeders. The 13-bus and 123-bus are already in use
-
-The real Con Ed capacity data could still serve as a screening layer or cross-check. This is a possibility, not a decision.
+*(Shortened 2026-11-15 with Taha's permission; the full detail moved to the reference doc below.)*
+- **The original brief started from New York City.** Research on 2026-11-01 found that utilities, including Con Edison, publish capacity and GIS data but **no distribution model that can be solved in OpenDSS** (topology, impedances, ratings). Transmission models are restricted as CEII.
+- **So the power-flow check uses test or synthetic feeders.** The IEEE 123-bus is the working feeder.
+- **Full research record** (Con Ed services and fields, other capacity sources, candidate synthetic and test feeders, and how the Con Ed data could still serve as a screening layer): `claude/REFERENCE — Grid data sources research (NYC, synthetic).md`.
 
 ## 5. Open questions (parked)
 
-| Topic | Question |
+| Topic | Question / status (updated 2026-11-15 with Taha's permission) |
 |---|---|
 | Agent 3 | ~~Pure Python or an AI agent?~~ **Resolved 2026-11-08: an LLM-led agent** (see §2 and `claude/Agent3_Grid_Agent_Record.md`). The layer that diverts MCP output to disk (§3.7) is therefore needed. It's planned as Agent 3's wrapper stage and not built yet. *(Updated with Taha's permission.)* |
-| Routing | Details of the hybrid approach: which paths are coded and when the LLM is consulted |
-| LLM per agent | Same model for every agent, or different models by task? |
-| Failure handling | How agents report failure (a status field or exceptions); how many reroutes are allowed before the run stops |
-| Reroute invalidation | Clear every later slot when the run is sent back, or keep the ones still valid? |
-| Configuration | The mechanism (e.g. `pydantic-settings` plus `.env`). The requirement itself (no hard-coded paths) is decided |
-| Shared rules and units | One rules module shared by Agents 4 and 6; a units convention (kW or MW, per-unit voltage) |
-| Logging and tracing | LangGraph checkpointing (e.g. SQLite) for replaying runs; LangSmith optional |
-| Human checkpoints | Whether the user approves anything partway through a run |
-| Evaluation | Test cases with expected verdicts, deliberately bad inputs, possibly PowerAgentBench |
-| Objective function | The supervisor's objective was for ranking. Is it still needed now that the goal is evaluating one site? |
-| Data source | Which synthetic or test feeder to use, and whether the Con Ed data plays a role |
+| Routing | **Resolved:** coded table plus a bounded LLM (§3.8; Orchestrator contract §2.4–2.7) |
+| LLM per agent | **Resolved:** one system-wide model with optional per-agent overrides (§3.5) |
+| Failure handling | **Resolved:** each agent returns a status field with a reason; limits of 1 Agent 3 rerun, 2 Agent 5 reruns, 3 reroutes in total (Orchestrator contract §2.4–2.6) |
+| Reroute invalidation | **Resolved:** every later slot is cleared; the full history stays on disk in `attempt_N/` folders (Orchestrator contract §2.8) |
+| Configuration | **Resolved:** settings read from `.env`, with `FLOW_` (shared) and `AGENTn_` (per agent) prefixes; see `.env.example` in the repo |
+| Shared rules and units | **Resolved:** the rules module is `rubric.py`, used by Agent 5 and to be shared with the Reviewer (Agent 5 contract §3). Units: kW, per-unit voltage, % loading |
+| Logging and tracing | **Resolved:** SQLite checkpointing, a per-step history log, and a transcript per agent (Orchestrator contract §2.9, §4.5) |
+| Human checkpoints | **Resolved:** one checkpoint (confirm parsed input) once a free-text front end exists; a setting, off by default (Orchestrator contract §2.10) |
+| Evaluation | **Partly resolved:** offline tests, Agent 3's checklist against an independently generated answer key (37/37 live, 2026-11-15), and live 600 kW / 3 MW cases matching the expected verdicts in the contracts. Case studies on other test systems are still to do |
+| Objective function | Open. The supervisor's objective was for ranking; it may not be needed for evaluating one site (not confirmed) |
+| Data source | Open. A test feeder **with real line ratings** is needed (supervisor, 2026-11-09). Research: §4 and the reference doc |
 
 ## 6. Other relevant points
 
@@ -148,10 +125,10 @@ The real Con Ed capacity data could still serve as a screening layer or cross-ch
 
 ### Test feeders
 - **IEEE 13-bus:** no real line ratings (every line defaults to 400 A), so its thermal results are meaningless.
-- **IEEE 123-bus:** available and already run once.
+- **IEEE 123-bus:** the working feeder for the pipeline. Its line ratings are also OpenDSS defaults (400 A), so its thermal results are placeholders too. *(Updated 2026-11-15 with Taha's permission.)*
 
 ### Precedent
 - **PowerWF "Grid Impact Evaluation":** a working LangGraph app for a large new load at a candidate bus (baseline → add load → re-solve → contingency → LLM summary). Useful as a template for the graph's shape and tool calling, not to reuse directly.
 
-### Other project docs that are now out of date
-- The week-by-week schedule and the Sep 27 context handoff PDF still describe ranked candidate sites as the end goal. §1 replaces that.
+### Project docs
+- Older docs were archived, turned into reference docs, or removed in the 2026-11-15 cleanup. The current doc map is in `claude/Project_Overview_and_Status.md`. *(Updated 2026-11-15 with Taha's permission.)*

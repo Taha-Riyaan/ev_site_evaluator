@@ -72,3 +72,41 @@ def test_calculated_numbers_in_sentences_are_listed(tmp_path):
     r = asyncio.run(run_interpreter(req, runs_root=tmp_path, settings=load_agent5_settings(),
                                     llm=ScriptedInterpreter([answer])))
     assert prose_numbers_not_in_data(r, req) == [("summary", 21.0)]       # the rounded values pass; the difference doesn't
+
+
+# ---------------------------------------------------------------- a GridResult JSON file as the source
+
+
+P3000 = ["--station-type", "dc_fast", "--ports", "20", "--kw-per-port", "150"]
+
+
+@pytest.mark.parametrize("path", ["fixtures/grid_results/ok_3000.json", "fixtures/grid_results/ok_3000"])
+def test_recheck_a_grid_file_standin(path, tmp_path, capsys):
+    settings = load_settings(runs_dir=tmp_path / "runs")
+    assert main(["--grid-file", path, *P3000, "--standin"], settings=settings) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Recheck of file_ok_3000 -> ")
+    assert "Rules fired: V-A1 (rules out good): 9 new overvoltage(s)" in out and "C-1 (rules out high)" in out
+    assert "Allowed: verdict marginal, bad; confidence limited, low" in out
+    assert "Verdict: bad   Confidence: limited" in out and "C10 skipped" in out
+    [new] = list((tmp_path / "runs" / "tests" / "recheck_file_ok_3000").iterdir())
+    assert sorted(p.name for p in new.iterdir()) == ["agent4", "agent5", "recheck.json"]
+
+
+def test_grid_file_needs_a_matching_station_profile(tmp_path):
+    settings = load_settings(runs_dir=tmp_path / "runs")
+    with pytest.raises(SystemExit, match="needs the station profile"):
+        main(["--grid-file", "fixtures/grid_results/ok_3000.json", "--standin"], settings=settings)
+    with pytest.raises(SystemExit, match=r"total_kw \(600.0\) doesn't match the charger kW in the GridResult \(3000.0\)"):
+        main(["--grid-file", "fixtures/grid_results/ok_3000.json", "--station-type", "dc_fast", "--ports", "4",
+              "--kw-per-port", "150", "--standin"], settings=settings)
+
+
+def test_grid_file_errors(tmp_path):
+    settings = load_settings(runs_dir=tmp_path / "runs")
+    with pytest.raises(SystemExit, match="not found"):
+        main(["--grid-file", "fixtures/grid_results/nope", *P3000, "--standin"], settings=settings)
+    with pytest.raises(SystemExit):                        # neither a run ID nor a file (argparse error)
+        main([*P3000, "--standin"], settings=settings)
+    with pytest.raises(SystemExit):                        # both
+        main([SOURCE, "--grid-file", "fixtures/grid_results/ok_3000.json", *P3000], settings=settings)

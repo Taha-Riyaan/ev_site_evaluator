@@ -1,14 +1,17 @@
-"""Rerun only Agents 4 and 5 on the GridResult an earlier run saved. Agent 3 is never called.
+"""Rerun only Agents 4 and 5 on a saved GridResult. Agent 3 is never called.
 
     python -m agent1.recheck 20261109T111420Z_46a68d            # live: Agent 4 and Agent 5 LLM calls (cents)
     python -m agent1.recheck 20261109T111420Z_46a68d --standin  # free: scripted reviewer, code-built answer
+    python -m agent1.recheck --grid-file fixtures/grid_results/ok_3000.json \
+        --station-type dc_fast --ports 20 --kw-per-port 150         # a GridResult JSON file instead of a run
 
-Reads, from runs/<source run_id>/:
+The source is either an earlier run, read from runs/<source run_id>/:
 - agent3/transcript.jsonl (or its newest attempt_N/): the last 'result' entry, i.e. the GridResult
 - agent4/transcript.jsonl: the station profile from its 'request' entry (or give --station-type/--ports/
   --kw-per-port/--simultaneity)
-Writes a new run under runs/tests/recheck_<source run_id>/<new run_id>/ (agent4/, agent5/, recheck.json), so
-test reruns stay apart from system runs. Prints Agent 4's check, Agent 5's answer, any number in Agent 5's
+or a GridResult JSON file (--grid-file; '.json' may be left off), which needs the station profile options.
+Writes a new run under runs/tests/recheck_<source>/<new run_id>/ (agent4/, agent5/, recheck.json), where
+<source> is the run ID or file_<file name>, so test reruns stay apart from system runs. Prints Agent 4's check, Agent 5's answer, any number in Agent 5's
 sentences that isn't a value from the data (even rounded), the tokens and cost per agent, and any warnings.
 Agent 5 runs once (its own 3 attempts); there's no Orchestrator escalation here.
 """
@@ -90,20 +93,49 @@ def _entry(agent: str, outcome: str, tokens: dict) -> HistoryEntry:
                         **tokens)
 
 
-async def recheck(source_run_id: str, settings: Agent1Settings, profile: Optional[StationProfile] = None,
-                  standin: bool = False) -> dict:
+def grid_file_path(path: str) -> Path:
+    """The GridResult file: as given, else with '.json' added; relative paths from here, else the project root."""
+    import config
+    for candidate in (Path(path), Path(path + ".json")):
+        for base in (Path.cwd(), config.ROOT):
+            p = candidate if candidate.is_absolute() else base / candidate
+            if p.is_file():
+                return p
+    raise SystemExit(f"GridResult file not found: {path}")
+
+
+def load_source(settings: Agent1Settings, run_id: Optional[str] = None, grid_file: Optional[str] = None,
+                profile: Optional[StationProfile] = None) -> tuple[str, GridResult, StationProfile]:
+    """(source label, GridResult, station profile), from an earlier run or from a GridResult JSON file."""
+    if (run_id is None) == (grid_file is None):
+        raise SystemExit("give either a run ID or --grid-file, not both")
+    if run_id is not None:
+        source = Path(settings.runs_dir) / run_id
+        grid, label = saved_grid_result(source), run_id
+        profile = profile or saved_station_profile(source)
+        if profile is None:
+            raise SystemExit("no station profile in the source run: give --station-type, --ports and --kw-per-port")
+    else:
+        path = grid_file_path(grid_file)
+        grid, label = GridResult.model_validate_json(path.read_text(encoding="utf-8")), f"file_{path.stem}"
+        if profile is None:
+            raise SystemExit("a GridResult file needs the station profile: give --station-type, --ports and --kw-per-port")
+    if grid.status != "ok":
+        raise SystemExit(f"{label}: Agent 3's result is '{grid.status}', so there's nothing to check")
+    if profile.total_kw != grid.request.charger.kw:
+        raise SystemExit(f"the station profile's total_kw ({profile.total_kw}) doesn't match the charger kW in the "
+                         f"GridResult ({grid.request.charger.kw})")
+    return label, grid, profile
+
+
+async def recheck(source_run_id: Optional[str], settings: Agent1Settings, profile: Optional[StationProfile] = None,
+                  standin: bool = False, grid_file: Optional[str] = None) -> dict:
     from agent4.runner import run_result_checker
     from agent4.settings import load_settings as load4
     from agent5.runner import run_interpreter
     from agent5.settings import load_settings as load5
 
-    source = Path(settings.runs_dir) / source_run_id
-    grid = saved_grid_result(source)
-    if grid.status != "ok":
-        raise SystemExit(f"run {source_run_id}: Agent 3's result is '{grid.status}', so there's nothing to check")
-    profile = profile or saved_station_profile(source)
-    if profile is None:
-        raise SystemExit("no station profile in the source run: give --station-type, --ports and --kw-per-port")
+    source_run_id, grid, profile = load_source(settings, source_run_id, grid_file, profile)
 
     llm4 = llm5 = None
     if standin:
@@ -149,6 +181,9 @@ def render(out: dict, settings: Agent1Settings) -> str:
     r: Optional[InterpretationResult] = out.get("interpretation")
     if r is not None:
         lines.append(f"\nAgent 5: {r.status}   attempts: {r.attempts}   model: {r.llm_model}")
+        lines.append("  Rules fired: " + ("; ".join(f"{f.rule_id} (rules out {'/'.join(f.rules_out)}): {f.reason}"
+                                                     for f in r.rules_applied) or "none"))
+        lines.append(f"  Allowed: verdict {', '.join(r.allowed_verdicts)}; confidence {', '.join(r.allowed_confidence)}")
         if r.status == "ok":
             lines.append(f"  Verdict: {r.verdict}   Confidence: {r.confidence}")
             lf = r.limiting_factor
@@ -183,19 +218,22 @@ def render(out: dict, settings: Agent1Settings) -> str:
 
 def main(argv: Optional[list[str]] = None, *, settings: Optional[Agent1Settings] = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m agent1.recheck", description="Rerun Agents 4 and 5 on a saved GridResult.")
-    ap.add_argument("run_id", help="the earlier run whose GridResult to reuse")
+    ap.add_argument("run_id", nargs="?", help="the earlier run whose GridResult to reuse")
+    ap.add_argument("--grid-file", help="a GridResult JSON file instead of a run (needs the station profile options)")
     ap.add_argument("--standin", action="store_true", help="free: scripted reviewer and a code-built answer")
     ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial", "level2_home"])
     ap.add_argument("--ports", type=int)
     ap.add_argument("--kw-per-port", type=float)
     ap.add_argument("--simultaneity", type=float, default=1.0)
     a = ap.parse_args(argv)
+    if (a.run_id is None) == (a.grid_file is None):
+        ap.error("give either a run ID or --grid-file")
     settings = settings or load_settings()
     profile = None
     if a.station_type:
         profile = StationProfile(station_type=a.station_type, ports=a.ports, kw_per_port=a.kw_per_port,
                                  simultaneity=a.simultaneity)
-    out = asyncio.run(recheck(a.run_id, settings, profile, a.standin))
+    out = asyncio.run(recheck(a.run_id, settings, profile, a.standin, grid_file=a.grid_file))
     folder = Path(out["folder"])
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "recheck.json").write_text(json.dumps({
