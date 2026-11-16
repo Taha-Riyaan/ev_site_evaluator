@@ -597,10 +597,12 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - **Settings** (defaults; placeholders, not tuned): `AGENT3_VIEW_THRESHOLD_CHARS=8000`, `AGENT3_VIEW_WORST_N=10`, `AGENT3_READ_DEFAULT_ROWS=20`, `AGENT3_READ_MAX_ROWS=100`. These are to be added to `.env.example` by the user.
 - **`REQUIRED_TOOLS`:** `get_violation_currents_elements_records` removed.
 - **Agent 5:** one approved line in `INTERPRET_PROMPT.md` explains `source` and `llm_note`. Agent 4's prompt is unchanged; it sees the notes as plain text.
-- **New files:** `agent3/artifacts.py`, `agent3/views.py`, `agent3/extract.py`, `agent3/testing/replay.py` (plays back recorded outputs), `agent3/testing/test_wrapper.py`, `agent3/testing/dump_tool_outputs.py` (`--kw`, `--out`, `--scrub`), and the recorded real outputs in `agent3/testing/fixtures/tool_outputs/kw600|kw480|kw3000/` (machine paths scrubbed).
+- **New files:** `agent3/artifacts.py`, `agent3/views.py`, `agent3/extract.py`, `agent3/testing/replay.py` (plays back recorded outputs), `agent3/testing/test_wrapper.py`, `agent3/testing/dump_tool_outputs.py` (`--kw`, `--out`, `--scrub`).
+- **Recorded tool outputs are local test data, not committed** (`agent3/testing/fixtures/` is in `.gitignore`; decided 2026-11-16 to keep the repo small). On a fresh clone, Agent 3's replay tests are **skipped** (62 pass, 77 skip). To run them, regenerate the data for free, which needs PowerMCP: `python -m agent3.testing.dump_tool_outputs --kw <600|480|3000> --out agent3/testing/fixtures/tool_outputs/kw<kW> --scrub`. `fixtures/grid_results/` stays committed, because Agents 1, 4 and 5's tests load it.
+- **Commits on `agent3-wrapper`:** `cbe1e23` (v0.3.0), `c3e511a` (docs copies), `d9a6cfa` (skip the replay tests when the data is missing). Not merged to `main` yet.
 
 ### Verified (free)
-- **pytest: 474 passed** (81 wrapper tests). **Stand-in checklist: 37/37.** The answer key is unchanged. The `GridResult` fixtures were regenerated: only the version, caveat wording and sources, `artifacts`, and the call count (32 → 30) changed; every physics value is identical.
+- **pytest: 474 passed with the recorded data present** (81 wrapper tests). **Stand-in checklist: 37/37.** The answer key is unchanged. The `GridResult` fixtures were regenerated: only the version, caveat wording and sources, `artifacts`, and the call count (32 → 30) changed; every physics value is identical.
 - **Independence:** `extract.py` doesn't import the reference code, and a test enforces that. The two differ in their thermal source, tie-breaking and capacitor parsing, so the checklist matching is real evidence.
 - **On the recorded 123-bus outputs:**
   - leaving out `.0` changes no element and no value, at 600, 480 or 3000 kW;
@@ -622,6 +624,19 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - **K-checks:** 11/11. The largest drop is 83.1 (−0.0094 pu).
 - **Cost:** **187,705 input and 2,987 output tokens, $0.4053**, against $1.3639 for v0.2.0 on the same case (−70%; −66% to −70% across the v0.2.0 runs). No prompt caching.
 - **How it was run:** through a scratchpad wrapper around `run_grid_agent`, for token counting and a $1.30 stop. `run_case` has neither (section 6.6).
-- **One detail:** the LLM passed kV `4.1599999999984` (a relative error of 4e-13, within the check). Left as is.
+- **One detail:** the LLM passed kV `4.1599999999984` (a relative error of 4e-13, within the check). Left as is. **Option:** print `kv_base × √3` in the buses view, so the LLM copies the kV instead of computing it.
 - **Not yet measured under v0.3.0:** the 3 MW case live, the failure paths live (stand-in only so far), and a full pipeline run (estimated at about $0.48, not measured).
 - **Future option** (decided 2026-11-15 to leave for now): code could call the reading tools itself after each converged solve, which would be cheaper still. For now the LLM calls them.
+
+### Known gaps and build details (from the build report, 2026-11-16)
+- **Gaps:**
+  - The loading **view** applies the phase-only rule but not the `kvs` condition, since it doesn't see the transformers table. Extraction applies both, so the result is right; only the LLM's view could overstate a transformer's secondary loading.
+  - The `kvs` check covers only transformers that appear in the loading table.
+  - `step_limit_reached` still returns no partial results. This predates v0.3.0.
+- **Details decided by the builder:**
+  - Partial results after a V1–V8 failure: both snapshots if they validate, else the baseline alone, else neither.
+  - `no_service_transformer` and `assumed_power_factor` are added on every submission, failures included.
+  - Several `caveat_notes` on one code caveat are joined with " | ", and code caveat details name the artifact IDs.
+  - A `read_artifact` limit over 100 is capped, not rejected. Unknown tools and transport errors are still saved as artifacts, marked failed.
+  - Voltage violations are taken per table (below `v_min` from the undervoltage table, above `v_max` from the overvoltage table), as the reference does.
+  - The stand-in retries a failed solve (50, then 100 iterations), as SKILL.md says.

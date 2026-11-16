@@ -3,7 +3,7 @@
 An agentic tool that evaluates one EV charging site: it checks whether the local distribution grid can take the charger and explains the result. Built on PowerAgent; grid studies go through PowerMCP's OpenDSS tools. Six agents, orchestrated by LangGraph (see `.claude/CLAUDE.md` and `docs/design_decisions.md`).
 
 **Built so far:**
-- **Agent 3 (Grid Agent), v0.2.0.** An LLM-led agent that runs a baseline-versus-charger study on an OpenDSS feeder through PowerMCP and returns a validated `GridResult`; code computes the comparison. The design and every decision are recorded in `docs/agent3_record.md`.
+- **Agent 3 (Grid Agent), v0.3.0.** An LLM-led agent that runs a baseline-versus-charger study on an OpenDSS feeder through PowerMCP and returns a validated `GridResult`; code computes the comparison. The design and every decision are recorded in `docs/agent3_record.md`.
 - **Agent 4 (Result Checker), v0.1.0.** Code checks plus one LLM review of whether Agent 3's numbers are believable; returns a `CheckResult` (`docs/agent_contracts/agent4_result_checker.md`). Tested offline.
 - **Agent 5 (Interpreter), v0.1.0.** Code rules out verdicts the rubric forbids; the LLM picks the verdict and confidence and explains them; code checks every answer. Returns an `InterpretationResult` (`docs/agent_contracts/agent5_interpreter.md`). Tested offline.
 - **Orchestrator (Agent 1) and the Agent 2 stub.** Intake, the routing table, limits, history and cost, the final output and the Agent 5 escalation, wired into a LangGraph graph with SQLite checkpointing (`docs/agent_contracts/agent1_orchestrator.md`). Tested offline with stand-in agents; run it with `python -m agent1.run` (below).
