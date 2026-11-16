@@ -1,8 +1,8 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/agent_contracts/agent1_orchestrator.md` (copied 2026-11-09). Do not edit this copy; ask the user to update the original, then refresh this file.
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/agent_contracts/agent1_orchestrator.md` (copied 2026-11-15). Do not edit this copy; ask the user to update the original, then refresh this file.
 
 # Agent 1 (Orchestrator): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09)
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15
 
 This contract records what the Orchestrator takes in, how it routes the run and what it returns.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -52,7 +52,7 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | Agent 3 `charger_add_failed`, `step_limit_reached` | Rerun Agent 3 **once**, then stop |
 | Agent 3 `base_not_converged` | Stop: the feeder itself doesn't solve, and Agent 3 already retried |
 | Agent 3 `charger_not_converged` | **Report to the user that the feeder couldn't be solved with this charger, with no verdict and no stated cause.** The cause is unknown until it's investigated: it could be a real "load too large" result or purely numerical. A natural case for follow-up studies (D) later |
-| Agent 3 `unexpected_error` | It also covers non-service failures: three invalid submissions, no submission, a bad server command, missing tools. **Retry once, after a wait, only when the LLM call itself failed** (a service problem), which Agent 3 marks with **`GridResult.llm_call_failed`** (set by its runner, never by the LLM; added in phase 4, replacing a match on the reason text). Otherwise stop without a retry, with stop reason `grid_study_failed`, since a rerun costs about $3 and can't help *(decided in phase 0; marker phase 4)* |
+| Agent 3 `unexpected_error` | It also covers non-service failures: three invalid submissions, no submission, a bad server command, missing tools. **Retry once, after a wait, only when the LLM call itself failed** (a service problem), which Agent 3 marks with **`GridResult.llm_call_failed`** (set by its runner, never by the LLM; added in phase 4, replacing a match on the reason text). Otherwise stop without a retry, with stop reason `grid_study_failed`, since a rerun costs about $1.2–1.4 (measured, §6; first estimated at about $3) and can't help *(decided in phase 0; marker phase 4; cost updated 2026-11-15)* |
 | Agent 4 `proceed` / `proceed_with_warnings` | On to Agent 5. `needs_review` must appear in the final output |
 | Agent 4 `blocked` | Rerun Agent 3 **once** (most likely a copying slip). **If the rerun is blocked again, stop with `blocked_by_checker`** (not `limit_reached`) *(phase 3)*. Agent 4's `suggested_next` is advice only |
 | Agent 5 failure | The escalation ladder (2.5) |
@@ -290,3 +290,18 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
    - **First live run** (2026-11-09, run `20261109T111420Z_46a68d`, `demo_site_a`, 4 × 150 kW `dc_fast`): `completed` on the first attempt, no reruns. **Marginal, limited confidence** (only C-1 fired). Notices `not_reviewed`, `illustrative_mapping`.
    - **Tokens and cost** (at $2 / $10 per million): Agent 3 634,432 in / 4,992 out, $1.32; Agent 4 $0.02; Agent 5 $0.04; **total $1.38**.
    - **Fixed after that run** (Agent 5 contract §15): placeholder thermal results no longer drive the verdict; Agent 5's check 7 (rule IDs must have fired); no calculated numbers in sentences; `method="json_schema"` everywhere, with `Point.values` as a list. **Live recheck of Agents 4–5** (`python -m agent1.recheck`, run `20261109T112913Z_aecbe6`): good, limited confidence, no warnings, $0.056. 389 offline tests pass.
+4. **Live runs, 2026-11-15** (Toronto time; the run IDs are UTC, so they read 2026-11-16. All on the IEEE 123-bus, `dc_fast` at 150 kW per port; costs at $2 / $10 per million). Every run took the expected route with no reruns:
+
+| Run | Site | Load | Result | Agent 3 (in / out tokens, cost) | Agent 4 | Agent 5 | Total |
+|---|---|---|---|---|---|---|---|
+| `20261116T002931Z_1c652a` | `demo_site_a` (bus 60) | 600 kW | `completed`: good, limited (C-1). Notices `not_reviewed`, `illustrative_mapping` | 564,852 / 7,544, $1.2051 | $0.0165 | $0.0425 | $1.2642 |
+| `20261116T012717Z_9a4eb4` | `--bus 60` | 600 kW | `completed`: good, limited (C-1) | 644,349 / 7,519, $1.3639 | $0.0222 | $0.0410 | $1.4272 |
+| `20261116T005330Z_110742` | `--bus 60` | 480 kW (simultaneity 0.8) | `completed`: good, limited (C-1); R-B3 stated | 638,134 / 5,811, $1.3344 | $0.0158 | $0.0411 | $1.3912 |
+| `20261116T012517Z_986c68` | `--bus 60` | 3 MW (20 ports) | `completed`: **bad**, limited (V-A1, C-1). Limiting factor 150r.2, 1.0562380800731714 pu (9 new overvoltages; 6 regulators tapped) | 656,998 / 10,089, $1.4149 | $0.0201 | $0.0465 | $1.4815 |
+| `20261116T005248Z_37182c` | `demo_site_b` (bus 26) | 600 kW | `stopped`: `phase_mismatch` (`R-A3-PHASE-MISMATCH`). Asks for a three-phase bus and picks none | 87,296 / 688, $0.1815 | — | — | $0.1815 |
+| `20261116T012954Z_c00df5` | `--bus 26` | 600 kW | `stopped`: `phase_mismatch` | 87,281 / 681, $0.1814 | — | — | $0.1814 |
+| `20261116T013027Z_0cd7ed` | `--bus 999` | 600 kW | `stopped`: `bus_not_found` (`R-A3-BUS-NOT-FOUND`) | 87,294 / 591, $0.1805 | — | — | $0.1805 |
+| `20261116T013055Z_66e420` | `--bus 60`, missing model file | 600 kW | `failed`: `setup_problem` (`R-A3-MODEL-NOT-FOUND`). Agent 3's preflight stopped it before any LLM call | — | — | — | $0.0000 |
+
+   Notices: `not_reviewed` on every run, plus `illustrative_mapping` on the two demo-mode runs. All the expected verdicts in the contracts held (600 kW good, 3 MW bad on 150r.2).
+   - **Measured cost:** a completed run costs **$1.26–1.48** (five runs, including 2026-11-09), and Agent 3 is about 95% of it: $1.21–1.36 at 480–600 kW, $1.41 at 3 MW. Agents 4 and 5 together cost $0.06–0.07. A stop at Agent 3's bus check costs **$0.18** (three runs). A missing model file costs **$0**.

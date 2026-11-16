@@ -1,8 +1,8 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-09). Do not edit this copy; ask the user to update the original, then refresh this file.
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-15). Do not edit this copy; ask the user to update the original, then refresh this file.
 
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12)
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · last edited 2026-11-15 (live checklist 37/37, measured costs, §6.3 and §8 updated)
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -166,7 +166,11 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
   - **One stateful session per run, shut down at the end.**
 - **⚠ Critical:** `MultiServerMCPClient` is **stateless by default**. Every tool call opens a new session, which means a new server process, and the loaded circuit is lost. **Must** use `async with client.session(...)` plus `load_mcp_tools(session)`.
 - **Agent 3 is `async`**, because the MCP adapter is.
-- **Cost (Sonnet 5.5: $2 per million input tokens, $10 per million output):** revised after measuring (section 9). The first estimate of $1–1.50 per run was too low.
+- **Cost (Sonnet 5.5: $2 per million input tokens, $10 per million output), measured (2026-11-15, live pipeline runs on the 123-bus):**
+  - **OK run:** $1.21–1.36 at 480–600 kW (four runs, 565k–644k input tokens); $1.41 at 3 MW (one run, 657k input tokens).
+  - **Stop at the bus check** (`bus_not_found`, `phase_mismatch`): $0.18 (three runs, about 87k input tokens).
+  - **Missing model file:** $0, because the preflight stops it before the LLM.
+  - The stand-in estimate of about $2.85 (section 9) was too high, because the real LLM batches its tool calls into about 10 turns. The first estimate of $1–1.50 was about right. Run details: section 9, "Live runs".
 
 ## 4. Choices made during the build (please confirm)
 1. **"Worst 10" is per label *and* per kind** (thermal, undervoltage, overvoltage), not per label alone.
@@ -226,16 +230,17 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 - **The hard rule:** currently procedure text only. **Enforce it later** through the wrapper, which can block or flag `edit_element`, `disable_elements_by_type` and `add_line_in_vsource`.
 - **Recovery:** the full set of allowed recovery actions and attempt limits. Tonight's are placeholders.
 
-### 6.3 The LLM doing the comparison arithmetic (known prototype limitation)
-- **Decided 2026-11-08:** the comparison, labels and counts move into code (section 12). Copying errors remain until the wrapper stage.
-- **Risks:**
-  - misaligned rows
-  - labels wrong near the thresholds
-  - miscounts on long lists
-  - subtraction errors
-- **What catches it downstream:** the Result Checker catches some (e.g. "feeder power rose by about the charger's kW"), but not a single mislabel. The new validators (section 4.3) now catch label and threshold inconsistencies, but **not copying errors**.
-- **The permanent fix:** the wrapper saves tool results as artifacts, and code does the comparison. The LLM only points to artifacts (the stronger tracing).
-- **A possible middle step:** a helper tool `compare_violations(baseline_list, charger_list)` that does the matching, labelling and counting in code. It removes arithmetic and labelling errors, but the LLM still copies the lists in, so copying errors remain.
+### 6.3 Remaining LLM copying risk (after v0.2.0)
+*(Rewritten 2026-11-15. Until v0.2.0 the LLM also did the comparison: matching rows, subtracting, labelling and counting. The risks of that, misaligned rows, wrong labels near the thresholds, miscounts and subtraction errors, are gone: `build_comparison` now does all of it in code, and the label validators (section 4.3) stay as a check on that code.)*
+- **What the LLM still does by hand,** and what can go wrong:
+  1. **Copying values** from tool output into the snapshots (feeder kW, losses, min and max V, charger-bus voltages, violation values, taps). A wrong digit or a swapped node passes the validators unless it breaks internal consistency (section 12, item 4).
+  2. **Omitting a violation** from a list. The validators check that every listed violation really is outside its limit, not that the list is complete. Agent 4's C09 catches only the case where a list is empty but min or max V is past a limit; it doesn't catch one row missing out of several.
+  3. **Picking the largest-drop node.** The LLM searches the two LN voltage tables (about 12k characters each on the 123-bus) for the node; code only computes the difference. A wrong pick is caught only by the checklist (K-checks), which runs in testing, not in normal runs.
+- **What catches it now:** Agent 3's consistency validators, Agent 4's plausibility checks (code and LLM), and in testing the checklist against the independent answer key.
+- **The fixes, in order:**
+  1. **The provenance check** (section 6.6): code confirms every submitted number appears in a logged tool result. **Needs the transcript to keep full tool results;** it currently keeps only the first 4,000 characters of each (section 12).
+  2. **The wrapper** (section 6.5): tool results saved as artifacts, and the values extracted by code, so the LLM points to artifacts instead of copying.
+- *(The earlier "middle step", a `compare_violations` helper tool, is superseded by `build_comparison`.)*
 
 ### 6.4 Ending the run: future options
 - **Fallback to option B:** if the LLM never calls `submit_result`, fill the output from the transcript with `with_structured_output` instead of failing.
@@ -257,7 +262,7 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 - **An `improved` label:** "unchanged" currently also covers violations that got better but are still there (e.g. 112% → 108%).
 - ~~**A pre-flight check in code**~~ **Done** in the runner (section 9).
 - ~~**OpenDSS prints to stdout.**~~ **Confirmed and fixed** with `mcp_stdio_filter.py` (section 9).
-- **Prompt caching** to cut the cost of long runs: about $2.85 per OK run as measured (section 9).
+- **Prompt caching** to cut the cost of long runs: Agent 3 is about 95% of a full run's cost, **$1.21–1.41 per OK run as measured** (section 3.7). The procedure, tool schemas and earlier results are resent on every turn.
 - **Cost of `get_pd_elements_records`:** it's used only to find capacitor names, and it returns every element (about 12k characters on the 123-bus). A cheaper lookup would help on larger feeders.
 - **A provenance check (later):** code confirms that every submitted number appears in a logged tool result (from the transcript), and sends any miss back to the LLM. It's a cheap way to catch copying errors before the wrapper exists.
 
@@ -284,28 +289,26 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 Also: the violation tools default to **0.95 / 1.05** in the current source, although their descriptions still say 1.04. The design doc has been corrected.
 
 ## 8. Next steps
-1. **On your machine:**
-   - Set up the two environments and `.env` (see `README.md`).
-   - Run the **free** tests first: `pytest` and `checklist.py --mode standin`.
-   - Then run the live checklist, starting with `--cases ok_600`.
-2. **Read the live transcripts** (`runs/<id>/transcript.jsonl`) to see how the LLM actually follows the procedure: which steps it skips, merges or repeats, and whether its numbers match.
-3. ~~**Open item: the two 123-bus baselines**~~ **Closed 2026-11-08** (section 10).
-4. ~~**The v0.2.0 changes**~~ **Done 2026-11-08** (section 12). The live `ok_600` run passed 11/11. Optional: the remaining live cases (`ok_3000`, `bad_bus`, `phase_bus`, `missing_file`). Two small Orchestrator-driven changes followed on 2026-11-09 (`llm_call_failed`, `run_dir`; end of section 12).
-5. **Wrapper stage** (section 6.5).
+*(Rewritten 2026-11-15. The earlier list (set up, read the transcripts, the 123-bus baselines, v0.2.0, the remaining live cases) is done; see sections 9, 10 and 12.)*
+1. **The provenance check** (section 6.6). It needs the transcript to keep full tool results (section 6.3).
+2. **The wrapper stage** (section 6.5).
 
 ## 9. Runner and checklist: what was built, tested and found (2026-11-02)
 
 ### How to run it
-With the Agent 3 environment active (setup in `README.md`). **Since the restructure, the commands run from the repo root as modules.** The first two below are the verified v0.2.0 forms; the others are the v0.1.0 forms, so check `README.md` for their current equivalents.
+With the Agent 3 environment active (setup in `README.md`), from the repo root, as modules.
 
 | Command | What it does | Cost |
 |---|---|---|
 | `python -m pytest agent3/testing -q` | Offline tests (58 since 2026-11-09) | free |
 | `python -m agent3.testing.checklist --mode standin` | Full checklist with the scripted stand-in (tests the plumbing) | free |
-| `python testing\checklist.py --mode live --cases ok_600` | One live case with Claude | ~$3 |
-| `python testing\checklist.py --mode live --cases ok_3000 bad_bus phase_bus missing_file` | The remaining live cases | ~$3.50 |
-| `python testing\checklist.py --mode live` | All 5 cases plus the reset check | ~$6–7 |
-| `python run_case.py --bus 60 --kw 600` | One run by hand; prints a summary and the run folder | ~$3 |
+| `python -m agent3.testing.checklist --mode live --cases ok_600` | One live case with Claude | about $1.21–1.36 |
+| `python -m agent3.testing.checklist --mode live --cases ok_3000 bad_bus phase_bus missing_file` | The other live cases | about $1.77 (`ok_3000` $1.41, each bus case $0.18, `missing_file` $0) |
+| `python -m agent3.testing.checklist --mode live` | All 5 cases plus the reset check | about $3.0–3.1 |
+| `python -m agent3.run_case --bus 60 --kw 600 --standin` | One run by hand with the stand-in; prints a summary and the run folder | free |
+| `python -m agent3.run_case --bus 60 --kw 600` | One live run by hand | about $1.21–1.41 (an OK case) |
+
+*The checklist report doesn't print costs. The live checklist figures come from pipeline runs of the same Agent 3 cases (section 3.7), so for a checklist run they're estimates.*
 
 **Where runs go** (since 2026-11-08; `runs/` is ignored by git):
 
@@ -348,6 +351,36 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
 
 **First live result (2026-11-02, `claude-sonnet-5-5`):** `ok_600` passed all 11 checks, with 32 tool calls and 1 submission.
 
+### Live runs (2026-11-15, `claude-sonnet-5-5`)
+*Dates are Toronto time. The run IDs are UTC, so they read 2026-11-16.*
+
+**The full live checklist passes 37/37** in one session (`runs/tests/checklist_live_20261116T011806Z/`), including R01 (the two OK cases gave the same baseline). Both OK cases used 32 tool calls and 1 submission. Each failure case stopped at the right stage (`bus_check`, or `compile` for the missing file) with nothing solved or added first.
+
+**Earlier the same evening, each remaining case passed in its own session:**
+
+| Case | Result | Session |
+|---|---|---|
+| `ok_3000` | 11/11 (32 calls, 1 submission; counts, labels and the 6 tap changes match the key) | `checklist_live_20261116T010912Z` |
+| `bad_bus` | 5/5 | `checklist_live_20261116T011040Z` |
+| `phase_bus` | 5/5 | `checklist_live_20261116T011102Z` |
+| `missing_file` | 4/4 (F05 applies only to the bus cases) | `checklist_live_20261116T011142Z` |
+
+**Pipeline runs** (`python -m agent1.run`; Agent 3's part; full details in the Orchestrator contract §6):
+
+| Run | Case | Agent 3 status | Input / output tokens | Agent 3 cost |
+|---|---|---|---|---|
+| `20261109T111420Z_46a68d` | 600 kW, bus 60 | `ok` | 634,432 / 4,992 | $1.32 |
+| `20261116T002931Z_1c652a` | 600 kW, bus 60 | `ok` | 564,852 / 7,544 | $1.2051 |
+| `20261116T012717Z_9a4eb4` | 600 kW, bus 60 | `ok` | 644,349 / 7,519 | $1.3639 |
+| `20261116T005330Z_110742` | 480 kW, bus 60 | `ok` | 638,134 / 5,811 | $1.3344 |
+| `20261116T012517Z_986c68` | 3 MW, bus 60 | `ok` (downstream: bad on 150r.2) | 656,998 / 10,089 | $1.4149 |
+| `20261116T005248Z_37182c` | bus 26 (demo mode) | `phase_mismatch` | 87,296 / 688 | $0.1815 |
+| `20261116T012954Z_c00df5` | bus 26 | `phase_mismatch` | 87,281 / 681 | $0.1814 |
+| `20261116T013027Z_0cd7ed` | bus 999 | `bus_not_found` | 87,294 / 591 | $0.1805 |
+| `20261116T013055Z_66e420` | missing model file | `model_not_found` (preflight, no LLM call) | — | $0 |
+
+*The checklist report doesn't print costs, so the checklist sessions above have none recorded.*
+
 ### What the checklist checks (37 checks)
 - **Two OK cases** (600 kW and 3 MW at bus 60), 11 checks each:
   - status `ok`
@@ -379,14 +412,13 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
   - **the checklist itself** catches a wrong number, a wrong label, a missing caveat, a grid-changing call, a wrong status and differing baselines, and still allows fixing the charger
 - **The checklist passes 37/37 with the scripted stand-in through the real PowerMCP server,** run from a clean environment built from `requirements.txt`.
 - **A live run with a deliberately invalid key** reached Anthropic's API (401) and came back as a clean `unexpected_error` result. So model selection and the request path work up to authentication.
-- **Not tested here: an actual LLM run.** The stand-in proves the plumbing, not whether Claude follows the procedure. That's the live run on your machine.
+- **Not tested here: an actual LLM run.** The stand-in proves the plumbing, not whether Claude follows the procedure. That's the live run on your machine. *(Since done: see "Live runs" above.)*
 
 ### Found during the build
 1. **⚠ PowerMCP and Agent 3 need two separate Python environments.** PowerMCP requires `mcp>=2`; `langchain-mcp-adapters` (latest, 0.3.2) requires `mcp<2`. Agent 3 launches the server with PowerMCP's own Python (`AGENT3_MCP_COMMAND`), so this works. A client using mcp 1.30 talking to a server using mcp 2.3 was verified.
 2. **⚠ OpenDSS prints plain text on the MCP channel.** At shutdown the engine writes "Actor 1 terminated" to stdout, which crashed the MCP client after an otherwise complete run (the risk flagged in section 6.6). It's fixed on our side with `mcp_stdio_filter.py`: it forwards only JSON lines to the client and moves everything else to stderr. PowerMCP is untouched. It can be switched off with `AGENT3_FILTER_SERVER_STDOUT=false`.
-3. **Measured cost is higher than estimated.** The stand-in's run makes **32 model calls** (one tool call per turn), and the context grows from about 10k to about 65k tokens. That's about **1.4 million input tokens, or about $2.85 per OK run.** The full checklist costs about **$6–7**.
-   - A real model may batch several tool calls per turn and need fewer turns.
-   - **Prompt caching** would cut most of this, since the procedure, tool schemas and earlier results are resent on every call. It's the obvious next optimisation.
+3. **Estimated cost (stand-in, superseded):** the stand-in's run makes **32 model calls** (one tool call per turn), and the context grows from about 10k to about 65k tokens: about 1.4 million input tokens, or about $2.85 per OK run. **Superseded by the measured live runs** ($1.21–1.41 per OK run, section 3.7): the real LLM batches its calls into about 10 turns.
+   - **Prompt caching** would cut most of the cost, since the procedure, tool schemas and earlier results are resent on every call. It's the obvious next optimisation.
 4. **Preflight in code** (agreed): a missing model file, referenced files that don't exist, or a path outside the allowed folders now returns `model_not_found` **without starting the LLM**. Missing PowerMCP tools are also caught before any LLM call.
 5. **LLM errors** (bad key, no credits, network, rate limits) return `unexpected_error` with the reason, instead of crashing. Since 2026-11-09 they also set `llm_call_failed` (section 12).
 6. **Each run gets its own folder**, `runs/<run_id>/`, holding a transcript of every model turn and tool call. The checklist's allowed-tools check reads from it. This is a log only, not the wrapper.
