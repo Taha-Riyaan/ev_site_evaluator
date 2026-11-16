@@ -30,6 +30,14 @@ class Agent3Settings(FlowSettings):
     max_attempts: int = Field(  # shared counter: failed submissions count here too
         default=3, validation_alias="AGENT3_MAX_ATTEMPTS"
     )
+    # --- The wrapper (v0.3.0). Placeholder values, chosen by convention ---
+    view_threshold_chars: int = Field(  # other tools: full text up to this size, else the generic view
+        default=8000, validation_alias="AGENT3_VIEW_THRESHOLD_CHARS"
+    )
+    view_worst_n: int = Field(default=10, validation_alias="AGENT3_VIEW_WORST_N")
+    read_default_rows: int = Field(default=20, validation_alias="AGENT3_READ_DEFAULT_ROWS")
+    read_max_rows: int = Field(default=100, validation_alias="AGENT3_READ_MAX_ROWS")
+
     skill_path: Path = Field(
         default=Path(__file__).resolve().parent / "SKILL.md", validation_alias="AGENT3_SKILL_PATH"
     )

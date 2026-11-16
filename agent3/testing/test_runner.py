@@ -16,11 +16,12 @@ import pytest
 from pydantic import ValidationError
 
 from agent3.settings import load_settings
-from agent3.models import PROCEDURE_VERSION, AgentSubmission, ChargerSpec, GridRequest, GridResult, Limits, Snapshot
+from agent3.models import PROCEDURE_VERSION, ChargerSpec, GridFacts, GridRequest, GridResult, Limits, Snapshot
 from agent3.compare import build_comparison
 from agent3.runner import AgentRun, ToolCallRecord, preflight_model, run_grid_agent, run_loop, submit_tool_spec
 from agent3.testing import checklist as CL
-from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn, _call
+from agent3.testing.replay import ReplayServer, dump_folder
+from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn
 
 HERE = Path(__file__).resolve().parent
 
@@ -285,7 +286,7 @@ def test_test_runs_stay_apart_from_system_runs(good_run, tmp_path):
     assert run.run_dir.parent.parent == tmp_path
 
 
-# ---------------------------------------------------------------- v0.2.0: synthetic submissions
+# ---------------------------------------------------------------- synthetic facts (v0.2.0 submissions, now GridFacts)
 
 
 def _snap(**over) -> dict:
@@ -298,7 +299,7 @@ def _snap(**over) -> dict:
 
 
 def _sub(**over) -> dict:
-    """A valid 'ok' submission: l1 made worse (110 -> 115 %), l2 new, node 5.1 a new undervoltage."""
+    """Valid 'ok' facts (since v0.3.0 built by code, not submitted): l1 made worse (110 -> 115 %), l2 new, node 5.1 a new undervoltage."""
     d = dict(
         status="ok",
         run_facts=dict(procedure_version=PROCEDURE_VERSION, bus_nodes=[1, 2, 3], bus_kv_base_ln=2.4,
@@ -319,8 +320,8 @@ def _sub(**over) -> dict:
     return d
 
 
-def _validate(d: dict) -> AgentSubmission:
-    return AgentSubmission.model_validate(d, context={"limits": Limits()})
+def _validate(d: dict) -> GridFacts:
+    return GridFacts.model_validate(d, context={"limits": Limits()})
 
 
 def _failure_sub(**over) -> dict:
@@ -457,28 +458,23 @@ def test_grid_result_json_round_trip():
     assert GridResult.model_validate_json(gr.model_dump_json()) == gr
 
 
-class _Submits:
-    """Submits one fixed payload."""
-    model_label = "scripted-standin"
-    def __init__(self, payload): self.payload = payload
-    def bind_tools(self, tools): return self
-    async def ainvoke(self, messages):
-        from langchain_core.messages import AIMessage
-        return AIMessage(content="", tool_calls=[_call("submit_result", **self.payload)])
-
-
 def test_runner_fills_comparison_for_ok():
-    run, _ = loop(_Submits(_sub()))
-    assert run.result.status == "ok" and run.result.comparison is not None
-    assert run.result.comparison.violation_counts == {"new": {"undervoltage": 1, "thermal": 1}, "made_worse": {"thermal": 1}}
-    assert run.result.comparison.delta_feeder_kw == 600.0
-    assert run.result.comparison.largest_voltage_drop.delta_pu == 0.94 - 0.96
+    """Offline: the stand-in on recorded 600 kW outputs; code extracts the facts and computes the comparison."""
+    run, _ = loop(ProcedureStandIn(), ReplayServer(dump_folder(600)).tools())
+    r = run.result
+    assert r.status == "ok" and r.comparison is not None
+    assert r.comparison.violation_counts == CL.KEY["cases"]["ok_600"]["comparison"]["violation_counts"]
+    assert r.comparison.delta_feeder_kw == r.with_charger.feeder_kw - r.baseline.feeder_kw
+    drop = r.comparison.largest_voltage_drop
+    assert drop.node == "83.1" and drop.delta_pu == drop.with_charger_pu - drop.baseline_pu
 
 
 def test_runner_leaves_comparison_empty_on_failure():
-    run, _ = loop(_Submits(_failure_sub()))
+    """Every with-charger solve fails: charger_not_converged with the baseline kept, no comparison."""
+    run, _ = loop(ProcedureStandIn(), ReplayServer(dump_folder(600), fail_solves={2, 3, 4}).tools())
     assert run.result.status == "charger_not_converged" and run.result.comparison is None
-    assert run.result.baseline is not None
+    assert run.result.baseline is not None and run.result.with_charger is None
+    assert [a.succeeded for a in run.result.run_facts.recovery_actions] == [False, False]
 
 
 # ---------------------------------------------------------------- phase 4: the LLM-call marker and run_dir

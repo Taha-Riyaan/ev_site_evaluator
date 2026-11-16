@@ -31,6 +31,7 @@ TOL = KEY["tolerances"]
 CASE_ORDER = ["ok_600", "ok_3000", "bad_bus", "phase_bus", "missing_file"]
 
 FORBIDDEN = {"disable_elements_by_type", "add_line_in_vsource"}
+LOCAL_TOOLS = {"read_artifact"}  # Agent 3's own look-up tool (v0.3.0): allowed, never changes the grid
 NO_SOLVE_BEFORE_BUS_CHECK = {"bad_bus", "phase_bus"}
 
 
@@ -62,6 +63,8 @@ def tool_rule_violations(run: AgentRun) -> list[str]:
     bad = []
     for c in run.tool_calls:
         a = c.args or {}
+        if c.name in LOCAL_TOOLS:
+            continue
         if c.name in FORBIDDEN:
             bad.append(f"#{c.n} {c.name}")
         elif c.name in ("add_element", "edit_element"):
