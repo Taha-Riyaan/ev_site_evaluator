@@ -1,8 +1,6 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-22). Do not edit this copy; ask the user to update the original, then refresh this file.
-
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · last edited 2026-11-22
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · last edited 2026-11-22 (`study-setup-1` merged; live 8500 load-level run; next steps)
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -12,7 +10,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 
 - **Role:** given a feeder model, a bus and a charger, it solves the feeder **without** the charger (baseline), adds the charger, solves **again**, and compares the two. It reports **facts only**.
 - **Not its job:**
-  - Whether the location is valid: Agent 2.
+  - Whether the location is valid: Agent 2. *(Planned change, 2026-11-22: with Agent 2's removal, the bus check moves into Agent 3's code preflight; `claude/Agent2_Removal_Plan.md` §5. Not yet built.)*
   - Whether the results are believable: Agent 4 (Result Checker).
   - The verdict: Agent 5.
 - **Design: an LLM-led agent, not a Python core with a helper LLM.** The LLM drives the run from the first step using PowerMCP's tools. Consistency comes from three things:
@@ -134,7 +132,7 @@ See section 9 for what was tested and found.
 ### 3.6 Procedure (`SKILL.md`)
 *(This is the v0.2.0 procedure. In v0.3.0 (section 13): the LLM notes artifact IDs instead of copying values, `get_violation_currents_elements_records` is no longer called, and step 9 (largest drop) is done by code.)*
 1. **Load the model:** compile, then check the model summary.
-2. **Check the bus:** exists, has three phases, read its kV. Then list the regulators and capacitors. This comes **before** any solve.
+2. **Check the bus:** exists, has three phases, read its kV. Then list the regulators and capacitors. This comes **before** any solve. *(Planned, 2026-11-22: the exists / three-phase check moves to the code preflight and is removed from the procedure; `claude/Agent2_Removal_Plan.md` §5.)*
 3. **Solve the baseline.**
 4. **Record the baseline.**
 5. **Add the charger.**
@@ -291,14 +289,15 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 Also: the violation tools default to **0.95 / 1.05** in the current source, although their descriptions still say 1.04. The design doc has been corrected.
 
 ## 8. Next steps
-*(Rewritten 2026-11-16, at the end of the study-setup topic. Done: the wrapper (v0.3.0), its 8500 test (v0.3.1), and the study setup for large feeders (v0.3.2–0.3.3, section 14). The provenance check was dropped; section 6.6.)*
-1. **Merge `study-setup-1` into `main`** (through a pull request, if `main` is protected).
-2. **Optional live run on the 8500 at `--load-levels standard`** with the user's OK (about $2.30, estimated from the measured full run). *(The as-modelled live run under v0.3.3 is done: section 14.)*
-3. **Decide:** should confidence be capped when the verdict rests on service-level violations (section 14, "Open")? That would be an Agent 5 change.
-4. **More feeders,** one per session, free checks first: EPRI Ckt5, then Ckt24, and the IEEE 34-bus as a contrast case (section 14, "Candidate feeders").
-5. **Before using the 9500:** its storage divergence, open-switch nodes, 0-A cables and 69 kV classification (sections 13, 14).
+*(Rewritten 2026-11-22. Priorities for all project work are set in `claude/Project_Overview_and_Status.md` §7; this list covers Agent 3 and its studies. Done: the wrapper (v0.3.0), its 8500 test (v0.3.1), the study setup for large feeders (v0.3.2–0.3.3, section 14), the merge of `study-setup-1` into `main`, and the live 8500 run at `--load-levels standard` (section 14). The provenance check was dropped; section 6.6.)*
+1. **Check the 0.7 thermal results on the 8500** *(medium priority, top of the medium list)*: section 14, "8500, three levels (live)".
+2. **Bus check into the code preflight** (Agent 2 removal plan §5, approved; not yet built): bus missing → `bus_not_found`, not three-phase → `phase_mismatch`, before any LLM call; the step is removed from `SKILL.md`.
+3. **Decide:** should confidence be capped when the verdict rests on service-level violations (section 14, "Open")? That would be an Agent 5 change. *(Tentative; unchanged.)*
+4. **More feeders** *(high priority)*, one per session, free checks first: EPRI Ckt5, then Ckt24, and the IEEE 34-bus as a contrast case (section 14, "Candidate feeders").
+5. **Before using the 9500** *(parked)*: its storage divergence, open-switch nodes, 0-A cables and 69 kV classification (sections 13, 14).
 6. **Guards:** elements rated 0 A drop out of the loading table silently; the summary's minimum includes 0 pu nodes (section 13).
-7. **Cost:** prompt caching or a curated tool list (sections 6.2, 6.6); token logging and a cost guard for `run_case`; optionally, print `kv_base × √3` in the buses view.
+7. **Cost:** prompt caching or a curated tool list (sections 6.2, 6.6; curated tool set low priority, high effort); token logging and a cost guard for `run_case` (low); print `kv_base × √3` in the buses view (medium, low effort).
+8. **Half-winding ratings (D5)** *(low priority)*: compute each center-tap half-winding's rating, or state the limitation in the report (section 14).
 
 ## 9. Runner and checklist: what was built, tested and found (2026-11-02)
 
@@ -676,6 +675,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - **The default solve doesn't converge;** the 50-iteration retry does.
 - **Tool outputs are up to 2 MB** (buses 1.99 MB, pd_elements 1.26 MB, transformers 1.17 MB, loading 1.10 MB). New formats (3-winding `Terminal3` columns, null neutral columns) are handled.
 - **The test bus is `m1047325`:** three-phase, 12.47 kV, halfway down the feeder.
+- **Chosen as the project's final case and thermal case (2026-11-22);** the issues to state with its results are listed in the overview §7.1.
 
 **8500-node: the wrapper with the stand-in (free).**
 - **At the old cap of 40:** `step_limit_reached`. The procedure needs 43 calls.
@@ -699,7 +699,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 2. **C04 warned on a value that is probably real.** 0.9158 pu at a 120 V service node is below Range B (0.9167), which is a real service-voltage problem, but it lowered confidence through C-2. With real secondaries, C04 mixes up "implausible" and "severe" (a design point for Agents 4 and 5).
 3. **Substation buses appear as new overvoltages** (`_hvmv_sub_lsb.2` at 1.0526 pu; the source is set at 1.05).
 4. **Agents 4 and 5 receive the full violation lists** (193 and 334 entries here). Their cost grows with the number of violations. Option: pass counts plus the worst-10 tables instead (a change to Agents 4 and 5).
-5. **To verify:** Agent 5 wrote that `sx2748781a.1` fell "from 0.9256 pu", which is the feeder's baseline *minimum* (the summary gives no location). If the node's own baseline value differs, Agent 5 merged two facts. Not checked by code; the Reviewer's kind of check.
+5. **To verify:** Agent 5 wrote that `sx2748781a.1` fell "from 0.9256 pu", which is the feeder's baseline *minimum* (the summary gives no location). If the node's own baseline value differs, Agent 5 merged two facts. Not checked by code; the Reviewer's kind of check. *(2026-11-22: the live load-level run's as-modelled limiting factor again says "down from 0.9255562343023898 pu"; still unverified.)*
 
 **Other findings:**
 - **The results summary's minimum voltage includes 0 pu nodes,** and NaN passes through. It matters on the 9500, where Agent 4's C04 *fails* on any value ≤ 0.
@@ -708,7 +708,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 
 ## 14. Study setup for large feeders (v0.3.2–0.3.3, decided and built 2026-11-16)
 
-Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). Built by Claude Code on branch `study-setup-1`, in three builds. **Not yet merged to `main`.** Tests: 558 offline, stand-in checklist 37/37, answer key untouched.
+Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). Built by Claude Code on branch `study-setup-1`, in three builds. **Merged to `main` (by 2026-11-22).** Tests: 558 offline, stand-in checklist 37/37, answer key untouched.
 
 ### Decisions
 
@@ -718,7 +718,7 @@ Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). B
 | D2 | **High-voltage nodes are not assessed** (folded into D1) | Listed separately; not in the counts, the table or the rules |
 | D3 | **C04 sanity range 0.8–1.2 pu** (physical plausibility; a placeholder with no source) instead of ANSI Range B | Agent 4 settings. Severity stays with Agent 5's F-A7 |
 | D4 | **Optional load levels:** `--load-levels standard` = as modelled, 0.7, 0.4 (the user's choice; no planning standard). Off by default, so cost is unchanged | Orchestrator, Agent 3 (`status=fixed`), Agent 5 (R-LIM) |
-| D5 | **Center-tap service transformers:** each winding is rated at the full kVA, so secondary loading is probably understated | A stated limitation. Future work: compute each half-winding's rating |
+| D5 | **Center-tap service transformers:** each winding is rated at the full kVA, so secondary loading is probably understated | A stated limitation. Future work: compute each half-winding's rating *(low priority, 2026-11-22)* |
 | — | **Control-iteration limit 100** (found during D4 testing) | Agent 3 (v0.3.3) |
 
 ### D1: voltage levels (v0.3.2)
@@ -780,17 +780,30 @@ Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). B
 | 0.7 | 13 | 8,445.1 → 9,153.2 | 0 → 0 | 0 → 0 | 15 → 8 | 0 → 26 | bad (high) |
 | 0.4 | 20 | 5,159.7 → 5,814.5 | 0 → 0 | 0 → 0 | 30 → 8 | 0 → 0 | good (high) |
 
-- **The verdicts come from the stand-in's code-built answer,** so they test the plumbing, not real interpretation. A live run hasn't been made.
+- **The verdicts come from the stand-in's code-built answer,** so they test the plumbing, not real interpretation. *(The live run is below.)*
 - **At 0.4 the charger lowers the voltage** on a lightly loaded feeder (primary overvoltages 30 → 8), which is physically sensible.
 - **At 0.7, 26 new thermal violations** against 21 at full load: at full load many lines are already over 100% (made worse), while at 0.7 many sit just below it.
 
 ### 8500, live full run under v0.3.3 (as modelled)
 - **Result:** **bad, limited confidence,** at about **$0.76**. The run ID and the per-agent costs weren't recorded here.
 - **Confidence:** the stand-in gave "high". Live, **Agent 5 chose "limited" although "high" was also allowed**: no rule required it. That's within its rules, but it shows the LLM lowering confidence on its own judgement (likely the service-level results; not checked). Relevant to the tentative confidence cap below.
-- **Not yet run live:** `--load-levels standard`.
+
+### 8500, three levels (live, 2026-11-22; run `20261122T182118Z_1a033f`, 600 kW at `m1047325`)
+Total **$1.9631** (estimate was about $2.30). Every level `completed` on the first attempt; notice `not_reviewed` on each. `levels.json` in `runs/20261122T182118Z_1a033f/`.
+
+| Level | Child run | Verdict | Agent 4 | Rules | Cost (Agent 3 / 4 / 5) |
+|---|---|---|---|---|---|
+| as modelled | `_L100` | **bad, high** | `proceed` (plausible) | V-A1–V-A4 | $0.8151 ($0.5536 / $0.1153 / $0.1463) |
+| 0.7 | `_L070` | **bad, low** | `proceed_with_warnings` (Q2 and overall unsure) | V-A3, C-2 | $0.6212 ($0.5042 / $0.0523 / $0.0647) |
+| 0.4 | `_L040` | **good, high** | `proceed` (plausible) | — | $0.5267 ($0.4375 / $0.0329 / $0.0564) |
+
+- **As modelled:** 139 new undervoltages (70 service, 69 primary), 188 made worse. Limiting factor `sx2748781a.1` (service) 0.9255562343023898 → 0.9157734695299958 pu. 7 new primary overvoltages on phase 2 (worst `_hvmv_sub_lsb.2`, 1.0526 pu); 5 phase-3 overvoltages resolved. 21 lines newly over 100% (worst new `line.ln6318761-1`, just over 100%), 61 worse (`line.ln6291242-1` 138.6% → 148.4%). `vreg3_a` at maxtap in both runs (F-A9). Seven tap changes (e.g. `vreg4_a` 1.075 → 1.09375); no capacitor changes. **Confidence high,** where the earlier v0.3.3 live run of the same case gave limited.
+- **0.7:** 26 new thermal violations, all 101.18–101.52% (worst `line.ln6291242-1`, 101.52503611455815%), including `line.cap_1a` at 101.17888230206952% with `capbank1a` off (state 0). No undervoltages; min 0.9645661888776602 pu. 8 primary overvoltages unchanged, 7 resolved (about 1.0507–1.0519 pu falling below 1.05). `vreg4` taps rose; no capacitor changes. Agent 4 rated Q2 and overall **unsure**: the near-identical loadings, the capacitor line, and no `placeholder_line_ratings` caveat; it found the voltage and power numbers coherent (feeder +711.43 kW for the 600 kW charger; charger-bus drops −0.014 to −0.027 pu).
+- **0.4:** no new or worsened violations. 8 primary overvoltages remain (max 1.0506 pu with the charger vs 1.0517 before), 22 resolved. Min 0.9931 pu; no thermal violations in either snapshot. `vreg4` taps rose; none at a tap limit.
+- **To check (medium priority, top of the medium list; overview §7.3):** whether the 0.7 thermal pattern is real. Real: lines in series on one trunk carry about the same current, and `line.cap_1a` may be an ordinary line segment despite its name. Or an extraction fault: the rule takes the highest value across every phase and terminal, and windings are scaled by their own ratings. **How (free):** read the raw currents and ratings of these lines from the run folder's saved tool results and compare with the loading table and `extract.py`. The 0.7 verdict depends entirely on these values.
 
 ### Open
-- **Confidence is "high" at every level on the 8500 in the stand-in runs.** (Live, Agent 5 chose "limited" as modelled; see above.) The ratings are real, and no warning or caveat lowers it. But the service-level results rest on a weaker model (full-kVA windings, balanced loads, no service transformer for the charger). *Tentative:* cap confidence when the verdict rests on service-level violations (an Agent 5 change; not decided).
+- **Confidence on the 8500:** "high" at every level in the stand-in runs. Live, Agent 5 chose "limited" in the first v0.3.3 as-modelled run and "high" in the 2026-11-22 run of the same case. The ratings are real, and no warning or caveat lowers it. But the service-level results rest on a weaker model (full-kVA windings, balanced loads, no service transformer for the charger). *Tentative:* cap confidence when the verdict rests on service-level violations (an Agent 5 change; not decided).
 - **Candidate feeders** (`dss-extensions/electricdss-tst`, the same source as the 123-bus and 8500):
   - EPRI Ckt5 (about 3,000 buses) and Ckt24 (about 6,000), as different utilities' designs;
   - the IEEE 34-bus, as a long rural, voltage-limited contrast.
