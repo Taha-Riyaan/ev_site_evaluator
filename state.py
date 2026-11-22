@@ -79,6 +79,13 @@ class RunState(BaseModel):
     agent5_guidance: Optional[str] = None
     agent5_model: Optional[str] = None
 
+    # --- load level (D4): set for each level's run by agent1/graph.py run_evaluation_levels; empty otherwise ---
+    load_level: Optional[str] = Field(default=None, description="'as_modelled' or the multiplier, e.g. '0.7'. "
+                                                                "Empty = as modelled.")
+    level_model_file: Optional[str] = Field(
+        default=None, description="The generated master Agent 3 studies instead of the resolved model file "
+                                  "(a level other than as modelled).")
+
 
 def cleared_after(target: str) -> dict[str, None]:
     """The slot updates for going back to `target`: every slot after it is emptied (§2.8)."""

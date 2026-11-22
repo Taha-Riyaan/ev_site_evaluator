@@ -1,8 +1,8 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-16). Do not edit this copy; ask the user to update the original, then refresh this file.
+> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/Agent3_Grid_Agent_Record.md` (copied 2026-11-22). Do not edit this copy; ask the user to update the original, then refresh this file.
 
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · last edited 2026-11-16
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · last edited 2026-11-22
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -33,7 +33,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 
 | File | What it is |
 |---|---|
-| `runner.py` | The plain loop (`submit_result`, the shared 3-attempt counter, one reminder, the 40-call cap), preflight, one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call |
+| `runner.py` | The plain loop (`submit_result`, the shared 3-attempt counter, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight, one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call |
 | `config.py`, `.env.example` | All machine-specific settings, from `.env` |
 | `mcp_stdio_filter.py` | Keeps OpenDSS's plain-text prints off the MCP channel (section 9) |
 | `run_case.py` | Runs one case from the command line |
@@ -157,7 +157,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
 - **The loop is plain Python, not LangGraph:** model → tools → model.
   - **`submit_result` called:** validate it, then end, or send the errors back.
   - **No tool call:** remind once, then fail.
-  - **The cap is 40 tool calls** in total. Hitting it gives `step_limit_reached` plus partial results.
+  - **The cap is 70 tool calls** in total (40 until v0.3.1; `AGENT3_MAX_TOOL_CALLS`). Hitting it gives `step_limit_reached` plus partial results.
   - The loop plugs into the outer LangGraph later through a node wrapper. It can be turned into a LangGraph graph if the debugger or checkpointing is wanted.
 - **LLM:** LangChain `init_chat_model`, with the model chosen in configuration. Start with `anthropic:claude-sonnet-5-5`. **API key only**, from the project `.env`.
   - Not a system-wide `ANTHROPIC_API_KEY`: Claude Code would then bill your usage to the API instead of your Pro plan.
@@ -293,7 +293,7 @@ Also: the violation tools default to **0.95 / 1.05** in the current source, alth
 ## 8. Next steps
 *(Rewritten 2026-11-16, at the end of the study-setup topic. Done: the wrapper (v0.3.0), its 8500 test (v0.3.1), and the study setup for large feeders (v0.3.2–0.3.3, section 14). The provenance check was dropped; section 6.6.)*
 1. **Merge `study-setup-1` into `main`** (through a pull request, if `main` is protected).
-2. **Optional live run on the 8500** with the user's OK: as modelled (about $0.8) or `--load-levels standard` (about $2.30, estimated from the measured full run).
+2. **Optional live run on the 8500 at `--load-levels standard`** with the user's OK (about $2.30, estimated from the measured full run). *(The as-modelled live run under v0.3.3 is done: section 14.)*
 3. **Decide:** should confidence be capped when the verdict rests on service-level violations (section 14, "Open")? That would be an Agent 5 change.
 4. **More feeders,** one per session, free checks first: EPRI Ckt5, then Ckt24, and the IEEE 34-bus as a contrast case (section 14, "Candidate feeders").
 5. **Before using the 9500:** its storage divergence, open-switch nodes, 0-A cables and 69 kV classification (sections 13, 14).
@@ -352,7 +352,7 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
 | K08 | Regulator tap changes match |
 | K09 | The required caveats are present (placeholder line ratings, no service transformer, assumed power factor) |
 | K10 | Only allowed tool calls were made: no grid changes other than adding or fixing the charger |
-| K11 | The run stayed within the 40-call cap |
+| K11 | The run stayed within the tool-call cap (`AGENT3_MAX_TOOL_CALLS`; 40 until v0.3.1, now 70) |
 
 **Failure cases (F01–F05):** the right status, the right failed stage, a one-line reason, only allowed tool calls, and (for the two bus cases) nothing solved or added before the bus check. **Reset (R01):** when both OK cases are run together, their baselines must match.
 
@@ -399,7 +399,7 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
   - regulator tap changes
   - required caveats
   - **only allowed tool calls (no grid changes)**
-  - within the 40-call cap
+  - within the tool-call cap (70 since v0.3.1)
 - **Three failure cases**, each checked for the right status, the right stage and a reason:
   - **bus 999:** expect `bus_not_found`
   - **bus 26, which has nodes [1, 3]:** expect `phase_mismatch`
@@ -532,7 +532,7 @@ Two small changes to Agent 3, made for the Orchestrator. The procedure (SKILL.md
 
 ## 13. v0.3.0: the tool-result wrapper (designed 2026-11-15, built and live-tested 2026-11-16)
 
-Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `agent3-wrapper`, followed by one round of fixes. **Not yet merged to `main`.**
+Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `agent3-wrapper`, followed by one round of fixes. **Merged to `main`** (v0.3.0–0.3.1).
 
 **The principle ("Level 2"):** the LLM stays the **operator and investigator**. It runs the procedure, makes the decisions (bus, phases, kV, charger, recovery, failure status, its own caveats) and **points to saved tool results**. **Code fills every number** from those results. This finishes the v0.2.0 split (section 12), where code already did the arithmetic.
 
@@ -549,7 +549,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
     - loading: the count over the limit plus the worst 10
     - voltages: the charger bus, the feeder minimum and maximum, the node count
   - **other tools:** in full up to 8,000 characters; above that, a generic view (row count, columns, first 5 rows).
-- **`read_artifact(id, filter, offset, limit)`.** Filters take the form `field op value` (ops `= != < <= > >= contains`, joined with AND). It returns 20 rows by default, 100 at most, and counts against the 40-call cap. It's for targeted look-ups when investigating.
+- **`read_artifact(id, filter, offset, limit)`.** Filters take the form `field op value` (ops `= != < <= > >= contains`, joined with AND). It returns 20 rows by default, 100 at most, and counts against the tool-call cap (70 since v0.3.1). It's for targeted look-ups when investigating.
 - **The submission** (`AgentSubmission`, now pointer-based):
   - status, stage and reason
   - feeder pointers (model summary, buses, regcontrols, pd_elements)
@@ -598,12 +598,12 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
   - old step 9 (largest drop) removed;
   - a note that the "no solution" error names `solve_opendss_snapshot`, but the tool is `solve_snapshot`;
   - the limits error added to the list of pointer errors.
-- **Settings** (defaults; placeholders, not tuned): `AGENT3_VIEW_THRESHOLD_CHARS=8000`, `AGENT3_VIEW_WORST_N=10`, `AGENT3_READ_DEFAULT_ROWS=20`, `AGENT3_READ_MAX_ROWS=100`. These are to be added to `.env.example` by the user.
+- **Settings** (defaults; placeholders, not tuned): `AGENT3_VIEW_THRESHOLD_CHARS=8000`, `AGENT3_VIEW_WORST_N=10`, `AGENT3_READ_DEFAULT_ROWS=20`, `AGENT3_READ_MAX_ROWS=100`. Added to `.env.example` by the user (checked 2026-11-16).
 - **`REQUIRED_TOOLS`:** `get_violation_currents_elements_records` removed.
 - **Agent 5:** one approved line in `INTERPRET_PROMPT.md` explains `source` and `llm_note`. Agent 4's prompt is unchanged; it sees the notes as plain text.
 - **New files:** `agent3/artifacts.py`, `agent3/views.py`, `agent3/extract.py`, `agent3/testing/replay.py` (plays back recorded outputs), `agent3/testing/test_wrapper.py`, `agent3/testing/dump_tool_outputs.py` (`--kw`, `--out`, `--scrub`).
 - **Recorded tool outputs are local test data, not committed** (`agent3/testing/fixtures/` is in `.gitignore`; decided 2026-11-16 to keep the repo small). On a fresh clone, Agent 3's replay tests are **skipped** (62 pass, 77 skip). To run them, regenerate the data for free, which needs PowerMCP: `python -m agent3.testing.dump_tool_outputs --kw <600|480|3000> --out agent3/testing/fixtures/tool_outputs/kw<kW> --scrub`. `fixtures/grid_results/` stays committed, because Agents 1, 4 and 5's tests load it.
-- **Commits on `agent3-wrapper`:** `cbe1e23` (v0.3.0), `c3e511a` (docs copies), `d9a6cfa` (skip the replay tests when the data is missing). Not merged to `main` yet.
+- **Commits on `agent3-wrapper`:** `cbe1e23` (v0.3.0), `c3e511a` (docs copies), `d9a6cfa` (skip the replay tests when the data is missing). Since merged to `main`.
 
 ### Verified (free)
 - **pytest: 474 passed with the recorded data present** (81 wrapper tests). **Stand-in checklist: 37/37.** The answer key is unchanged. The `GridResult` fixtures were regenerated: only the version, caveat wording and sources, `artifacts`, and the call count (32 → 30) changed; every physics value is identical.
@@ -629,7 +629,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - **Cost:** **187,705 input and 2,987 output tokens, $0.4053**, against $1.3639 for v0.2.0 on the same case (−70%; −66% to −70% across the v0.2.0 runs). No prompt caching.
 - **How it was run:** through a scratchpad wrapper around `run_grid_agent`, for token counting and a $1.30 stop. `run_case` has neither (section 6.6).
 - **One detail:** the LLM passed kV `4.1599999999984` (a relative error of 4e-13, within the check). Left as is. **Option:** print `kv_base × √3` in the buses view, so the LLM copies the kV instead of computing it.
-- **Not yet measured under v0.3.0:** the 3 MW case live, the failure paths live (stand-in only so far), and a full pipeline run (estimated at about $0.48, not measured).
+- **Not yet measured under v0.3.0:** the 3 MW case live, the failure paths live (stand-in only so far), and a full pipeline run on the 123-bus. *(A full run on the 8500 has since been measured: $0.77, below.)*
 - **Future option** (decided 2026-11-15 to leave for now): code could call the reading tools itself after each converged solve, which would be cheaper still. For now the LLM calls them.
 
 ### Known gaps and build details (from the build report, 2026-11-16)
@@ -660,7 +660,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - New `--bus`, `--kw` and `--out` options. A custom case can't write to `answer_key.json`. `--out` is made absolute, because **OpenDSS changes the working directory during a compile,** so any relative path written after a compile lands in the feeder's folder.
 - A solve helper retries at 50 and 100 iterations.
 - **Check:** regenerating the 123-bus key reproduces `answer_key.json` (largest difference 1.9e-8).
-- **Open (approved 2026-11-16):** it matches regulator names case-sensitively. On the 8500 the regcontrols are uppercase and the transformers lowercase, so it finds no regulators. Agent 3's extraction already ignores case.
+- ~~**Open:** it matches regulator names case-sensitively.~~ **Fixed (2026-11-16):** on the 8500 the regcontrols are uppercase and the transformers lowercase, so it found no regulators. It now ignores case, as Agent 3's extraction does.
 
 **9500-node (parked):** the files are complete, but the model doesn't solve in PowerMCP's OpenDSS (11.0.0.1).
 - **Storage:** the two storage elements make every solve diverge, including with the model's own settings. It converges with both disabled.
@@ -708,7 +708,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 
 ## 14. Study setup for large feeders (v0.3.2–0.3.3, decided and built 2026-11-16)
 
-Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). Built by Claude Code on branch `study-setup-1`, in three builds. **Not yet merged to `main`.** Tests: 555 offline, stand-in checklist 37/37, answer key untouched.
+Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). Built by Claude Code on branch `study-setup-1`, in three builds. **Not yet merged to `main`.** Tests: 558 offline, stand-in checklist 37/37, answer key untouched.
 
 ### Decisions
 
@@ -765,10 +765,11 @@ Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). B
   - The runner states the value in the first message; `SKILL.md` 0.3.3 refers to it.
   - `run_facts` records `baseline_max_control_iter` and `charger_max_control_iter`, taken from the solve's own report.
   - Turning the pop-ups off would be a PowerMCP change, so it wasn't done.
-- **In progress (approved 2026-11-16):**
-  - a pointer check that rejects a solve that didn't use the configured limit;
-  - `reference.py` using the same limit;
-  - the precedent corrected to the 9500 wherever the build had cited the 8500.
+- **Done (2026-11-16, 558 tests, checklist 37/37):**
+  - **a pointer check** rejects a `baseline.solve` or `with_charger.solve` whose call omitted `max_control_iter` or passed a different value. The error goes back to the LLM and counts as an attempt, and `SKILL.md` lists it (still 0.3.3);
+  - **`reference.py` passes the same limit** (a new `--max-control-iter` option, since PowerMCP's Python can't import Agent 3's settings). The regenerated 123-bus key matches `answer_key.json` within 2e-8;
+  - **the precedent is corrected** to the 9500 master in `agent3/settings.py`.
+- **Cosmetic, left as is:** the committed answer key has `voltage_not_assessed: null` where a fresh one has `[]`, and its settings text still says "solver defaults". The checklist is unaffected.
 - **Effect:** no pop-ups, about 26 s per level, and `controls_not_settled` gone. The earlier 0.4 results were artifacts of unsettled controls.
 
 ### 8500, three levels (stand-in, free; run `20261116T161000Z_lvl8500mci`)
@@ -783,8 +784,13 @@ Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). B
 - **At 0.4 the charger lowers the voltage** on a lightly loaded feeder (primary overvoltages 30 → 8), which is physically sensible.
 - **At 0.7, 26 new thermal violations** against 21 at full load: at full load many lines are already over 100% (made worse), while at 0.7 many sit just below it.
 
+### 8500, live full run under v0.3.3 (as modelled)
+- **Result:** **bad, limited confidence,** at about **$0.76**. The run ID and the per-agent costs weren't recorded here.
+- **Confidence:** the stand-in gave "high". Live, **Agent 5 chose "limited" although "high" was also allowed**: no rule required it. That's within its rules, but it shows the LLM lowering confidence on its own judgement (likely the service-level results; not checked). Relevant to the tentative confidence cap below.
+- **Not yet run live:** `--load-levels standard`.
+
 ### Open
-- **Confidence is now "high" at every level on the 8500.** The ratings are real, and no warning or caveat lowers it. But the service-level results rest on a weaker model (full-kVA windings, balanced loads, no service transformer for the charger). *Tentative:* cap confidence when the verdict rests on service-level violations (an Agent 5 change; not decided).
+- **Confidence is "high" at every level on the 8500 in the stand-in runs.** (Live, Agent 5 chose "limited" as modelled; see above.) The ratings are real, and no warning or caveat lowers it. But the service-level results rest on a weaker model (full-kVA windings, balanced loads, no service transformer for the charger). *Tentative:* cap confidence when the verdict rests on service-level violations (an Agent 5 change; not decided).
 - **Candidate feeders** (`dss-extensions/electricdss-tst`, the same source as the 123-bus and 8500):
   - EPRI Ckt5 (about 3,000 buses) and Ckt24 (about 6,000), as different utilities' designs;
   - the IEEE 34-bus, as a long rural, voltage-limited contrast.
