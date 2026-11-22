@@ -62,7 +62,7 @@ class FlowSettings(BaseSettings):
     # --- Logs: one folder per run, runs/<run_id>/<agent>/... ---
     runs_dir: Path = ROOT / "runs"
 
-    # --- The default feeder: used when a developer-mode request names no model file ---
+    # --- The default feeder: used when a request names no model file ---
     default_model_file: Optional[Path] = Field(
         default=None, description="Master .dss file. Absolute, or relative to the project root.")
 

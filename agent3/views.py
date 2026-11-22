@@ -54,9 +54,7 @@ def header(art: dict, state_label: str, caveats: list[Caveat] = ()) -> str:
 def view_buses(art: dict, ctx: ViewContext) -> str:
     p = payload(art)
     n = len(p["name"])
-    row = bus_row(p, ctx.bus)
-    if row is None:
-        return f"bus {ctx.bus} not found among {n} buses"
+    row = bus_row(p, ctx.bus)  # the runner's preflight already checked the bus is there
     return f"{n} buses. Bus {ctx.bus}: name={row['name']}, nodes={row['nodes']}, kv_base={row['kv_base']!r}"
 
 

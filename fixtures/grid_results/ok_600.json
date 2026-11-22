@@ -3,7 +3,7 @@
   "failed_stage": null,
   "reason": null,
   "run_facts": {
-    "procedure_version": "0.3.3",
+    "procedure_version": "0.3.4",
     "bus_nodes": [
       1,
       2,

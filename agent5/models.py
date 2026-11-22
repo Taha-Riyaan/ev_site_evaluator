@@ -154,7 +154,6 @@ class InterpretationResult(_Strict):
     allowed_verdicts: list[Verdict] = Field(description="From RuleEvaluation, filled in by code.")
     allowed_confidence: list[Confidence] = Field(description="From RuleEvaluation, filled in by code.")
     followup_request: None = Field(default=None, description="Reserved for later; always empty.")
-    nearest_station: None = Field(default=None, description="Reserved for later; always empty.")
     failure: Optional[FailureReport] = Field(default=None, description="When failed.")
     attempts: int = Field(ge=0, description="Counted by code.")
     guidance_used: Optional[str] = Field(default=None, description="The guidance this call received, for tracing.")

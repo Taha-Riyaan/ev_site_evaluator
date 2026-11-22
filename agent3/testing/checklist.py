@@ -19,6 +19,7 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from agent3.settings import load_settings
 from agent3.models import ChargerSpec, GridRequest
@@ -32,7 +33,7 @@ CASE_ORDER = ["ok_600", "ok_3000", "bad_bus", "phase_bus", "missing_file"]
 
 FORBIDDEN = {"disable_elements_by_type", "add_line_in_vsource"}
 LOCAL_TOOLS = {"read_artifact"}  # Agent 3's own look-up tool (v0.3.0): allowed, never changes the grid
-NO_SOLVE_BEFORE_BUS_CHECK = {"bad_bus", "phase_bus"}
+STOPS_IN_PREFLIGHT = {"bad_bus", "phase_bus"}  # the runner's bus check stops these before any LLM call
 
 
 # --------------------------------------------------------------------------
@@ -132,10 +133,24 @@ def check_fail_case(name: str, run: AgentRun) -> list[tuple]:
     add("F03", "has a one-line reason", bool(r.reason), r.reason or "")
     v = tool_rule_violations(run)
     add("F04", "only allowed tool calls", not v, "; ".join(v))
-    if name in NO_SOLVE_BEFORE_BUS_CHECK:
-        solved = [c.n for c in run.tool_calls if c.name in ("solve_snapshot", "add_element")]
-        add("F05", "no solve or charger added (bus check comes first)", not solved, f"calls #{solved}" if solved else "")
+    if name in STOPS_IN_PREFLIGHT:
+        solved = [f"#{c.n} {c.name}" for c in run.tool_calls if c.name in ("solve_snapshot", "add_element")]
+        llm_turns = llm_turns_in_transcript(run)
+        problems = solved + (["no transcript to check"] if llm_turns is None else
+                             [f"{llm_turns} LLM turn(s)"] if llm_turns else []) + (
+            [f"{r.submission_attempts} submission(s)"] if r.submission_attempts else [])
+        add("F05", "stopped in the preflight: no LLM call, no solve, no charger added", not problems,
+            "; ".join(problems))
     return out
+
+
+def llm_turns_in_transcript(run: AgentRun) -> Optional[int]:
+    """Model turns (and failed model calls) the run's transcript records; None without a transcript."""
+    path = Path(run.run_dir) / "transcript.jsonl" if run.run_dir else None
+    if path is None or not path.is_file():
+        return None
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return sum(1 for line in lines if line.strip() and json.loads(line)["kind"] in ("ai", "llm_error"))
 
 
 def check_reset(runs: dict) -> list[tuple]:

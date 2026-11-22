@@ -16,13 +16,11 @@ from pydantic import ValidationError
 from agent1.escalation import failed_check_codes, guidance_for, rule_assignment
 from agent1.final_output import USER_MESSAGES, build_final_output, describe_failure, user_message
 from agent1.history import run_cost, step_cost
-from agent1.intake import grid_request, intake, site_request
+from agent1.intake import grid_request, intake
 from agent1.limits import count_move
 from agent1.models import Counters, FinalOutput, HistoryEntry, RuleAssignment, StopReason
 from agent1.routing import ROUTING_TABLE, lookup, route_text
 from agent1.settings import load_settings
-from agent2.resolver import resolve_site
-from agent2.settings import load_settings as load_agent2_settings
 from agent4.models import CheckRequest
 from agent4.runner import run_result_checker
 from agent4.settings import load_settings as load_agent4_settings
@@ -47,39 +45,37 @@ PROFILE = {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150}
 # ---------------------------------------------------------------- intake
 
 
-def test_intake_developer_mode_fills_the_default_feeder():
-    r = intake({"mode": "developer", "bus": "60", "station_profile": PROFILE}, S)
+def test_intake_fills_the_default_feeder():
+    r = intake({"bus": "60", "station_profile": PROFILE}, S)
     assert r.ok and r.request.model_file == S.default_model_file.as_posix() and r.stop_reason is None
     assert r.request.station_profile.total_kw == 600.0 and r.request.station_profile.phases == 3
 
 
-def test_intake_developer_mode_keeps_a_given_model_file():
-    r = intake({"mode": "developer", "bus": "60", "model_file": "C:/other.dss", "station_profile": PROFILE}, S)
+def test_intake_keeps_a_given_model_file():
+    r = intake({"bus": "60", "model_file": "C:/other.dss", "station_profile": PROFILE}, S)
     assert r.ok and r.request.model_file == "C:/other.dss"
 
 
-def test_intake_demo_mode():
-    r = intake({"mode": "demo", "demo_location": "demo_site_a", "station_profile": PROFILE}, S)
-    assert r.ok and r.request.model_file is None and r.request.demo_location == "demo_site_a"
+def test_intake_strips_the_bus():
+    r = intake({"bus": " 60 ", "station_profile": PROFILE}, S)
+    assert r.ok and r.request.bus == "60"
 
 
 def test_intake_accepts_json_text():
-    r = intake('{"mode": "demo", "demo_location": "demo_site_a", "station_profile": '
+    r = intake('{"bus": "60", "station_profile": '
                '{"station_type": "level2_commercial", "ports": 10, "kw_per_port": 19.2, "simultaneity": 0.5}}', S)
     assert r.ok and r.request.station_profile.total_kw == 10 * 19.2 * 0.5 and r.request.station_profile.phases == 3
 
 
 @pytest.mark.parametrize("form,expect", [
-    ({"mode": "developer", "station_profile": PROFILE}, "developer mode needs a bus"),
-    ({"mode": "demo", "station_profile": PROFILE}, "demo mode needs a demo_location"),
-    ({"mode": "demo", "demo_location": "demo_site_a", "bus": "60", "station_profile": PROFILE}, "demo_location only"),
-    ({"mode": "developer", "bus": "60", "demo_location": "x", "station_profile": PROFILE}, "not a demo_location"),
-    ({"mode": "satellite", "bus": "60", "station_profile": PROFILE}, "mode"),
-    ({"mode": "developer", "bus": "60"}, "station_profile"),
-    ({"mode": "developer", "bus": "60", "station_profile": {**PROFILE, "ports": 0}}, "ports"),
-    ({"mode": "developer", "bus": "60", "station_profile": {**PROFILE, "simultaneity": 1.5}}, "simultaneity"),
-    ({"mode": "developer", "bus": "60", "station_profile": {**PROFILE, "total_kw": 999}}, "total_kw"),
-    ({"mode": "developer", "bus": "60", "station_profile": PROFILE, "colour": "red"}, "colour"),
+    ({"station_profile": PROFILE}, "bus: field required"),
+    ({"bus": "  ", "station_profile": PROFILE}, "bus: string should have at least 1 character"),
+    ({"bus": "60", "model_file": "", "station_profile": PROFILE}, "model_file: string should have at least 1"),
+    ({"bus": "60"}, "station_profile"),
+    ({"bus": "60", "station_profile": {**PROFILE, "ports": 0}}, "ports"),
+    ({"bus": "60", "station_profile": {**PROFILE, "simultaneity": 1.5}}, "simultaneity"),
+    ({"bus": "60", "station_profile": {**PROFILE, "total_kw": 999}}, "total_kw"),
+    ({"bus": "60", "station_profile": PROFILE, "colour": "red"}, "colour"),
     ("not json", "json"),
 ])
 def test_intake_rejects_invalid_forms(form, expect):
@@ -88,40 +84,22 @@ def test_intake_rejects_invalid_forms(form, expect):
 
 
 def test_intake_without_any_feeder_is_invalid():
-    r = intake({"mode": "developer", "bus": "60", "station_profile": PROFILE}, load_settings(default_model_file=None))
+    r = intake({"bus": "60", "station_profile": PROFILE}, load_settings(default_model_file=None))
     assert r.stop_reason == "invalid_input" and "FLOW_DEFAULT_MODEL_FILE" in r.detail
 
 
 def test_intake_rejects_single_phase_before_any_agent():
-    r = intake({"mode": "developer", "bus": "60",
-                "station_profile": {"station_type": "level2_home", "ports": 1, "kw_per_port": 7.2}}, S)
+    r = intake({"bus": "60", "station_profile": {"station_type": "level2_home", "ports": 1, "kw_per_port": 7.2}}, S)
     assert r.stop_reason == "not_three_phase" and "level2_home" in r.detail and "1-phase" in r.detail
 
 
-def test_requests_for_agents_2_and_3():
-    r = intake({"mode": "developer", "bus": "60", "station_profile": PROFILE}, S)
-    sreq = site_request(r.request, RUN_ID)
-    assert (sreq.run_id, sreq.mode, sreq.bus, sreq.model_file) == (RUN_ID, "developer", "60", S.default_model_file.as_posix())
-    site = resolve_site(sreq)
-    g = grid_request(site, r.request.station_profile, S)
+def test_request_for_agent3():
+    r = intake({"bus": "60", "station_profile": PROFILE}, S)
+    g = grid_request(r.request, r.request.station_profile, S)
     assert g.bus == "60" and g.model_file == S.default_model_file.as_posix() and g.charger.kw == 600.0
     assert g.charger.power_factor == 1.0 and g.charger.phases == 3
     assert (g.limits.v_min_pu, g.limits.v_max_pu, g.limits.thermal_limit_pct) == (S.v_min_pu, S.v_max_pu,
                                                                                    S.thermal_limit_pct)
-
-
-def test_demo_site_goes_through_agent2_to_a_grid_request():
-    r = intake({"mode": "demo", "demo_location": "demo_site_a", "station_profile": PROFILE}, S)
-    site = resolve_site(site_request(r.request, RUN_ID), load_agent2_settings(ieee123_model_file=FEEDER))
-    g = grid_request(site, r.request.station_profile, S)
-    assert g.bus == "60" and g.model_file == FEEDER
-
-
-def test_grid_request_needs_a_resolved_site():
-    site = resolve_site(site_request(intake({"mode": "demo", "demo_location": "nowhere", "station_profile": PROFILE},
-                                            S).request, RUN_ID), load_agent2_settings(ieee123_model_file=FEEDER))
-    with pytest.raises(ValueError, match="outside_coverage"):
-        grid_request(site, StationProfile(**PROFILE), S)
 
 
 # ---------------------------------------------------------------- the routing table (every row of §2.4)
@@ -130,17 +108,13 @@ def test_grid_request_needs_a_resolved_site():
 LLM_FAIL = dict(llm_call_failed=True)
 ROWS = [
     # (agent, outcome, kwargs, rule_id, action, target, stop_reason)
-    ("orchestrator", "ok", {}, "R-INTAKE-OK", "next_agent", "agent2", None),
+    ("orchestrator", "ok", {}, "R-INTAKE-OK", "next_agent", "agent3", None),
     ("orchestrator", "invalid_input", {}, "R-INTAKE-INVALID", "stop", None, "invalid_input"),
     ("orchestrator", "not_three_phase", {}, "R-INTAKE-NOT-THREE-PHASE", "stop", None, "not_three_phase"),
-    ("agent2", "ok", {}, "R-A2-OK", "next_agent", "agent3", None),
-    ("agent2", "cannot_parse", {}, "R-A2-CANNOT-PARSE", "stop", None, "site_not_resolved"),
-    ("agent2", "outside_coverage", {}, "R-A2-OUTSIDE-COVERAGE", "stop", None, "site_not_resolved"),
     ("agent3", "ok", {}, "R-A3-OK", "next_agent", "agent4", None),
     ("agent3", "model_not_found", {}, "R-A3-MODEL-NOT-FOUND", "stop", None, "setup_problem"),
     ("agent3", "compile_failed", {}, "R-A3-COMPILE-FAILED", "stop", None, "setup_problem"),
-    ("agent3", "bus_not_found", {"mode": "developer"}, "R-A3-BUS-NOT-FOUND", "stop", None, "bus_not_found"),
-    ("agent3", "bus_not_found", {"mode": "demo"}, "R-A3-BUS-NOT-FOUND", "stop", None, "bus_not_found"),
+    ("agent3", "bus_not_found", {}, "R-A3-BUS-NOT-FOUND", "stop", None, "bus_not_found"),
     ("agent3", "phase_mismatch", {}, "R-A3-PHASE-MISMATCH", "stop", None, "phase_mismatch"),
     ("agent3", "charger_add_failed", {}, "R-A3-CHARGER-ADD-FAILED", "rerun", "agent3", None),
     ("agent3", "step_limit_reached", {}, "R-A3-STEP-LIMIT-REACHED", "rerun", "agent3", None),
@@ -174,7 +148,7 @@ def test_every_table_row_is_tested_and_ids_are_unique():
 
 
 @pytest.mark.parametrize("agent,outcome", [("agent3", "solar_flare"), ("agent4", "maybe"), ("agent6", "ok"),
-                                           ("agent5", "partial")])
+                                           ("agent5", "partial"), ("agent2", "ok")])
 def test_unknown_outcome_is_no_match(agent, outcome):
     assert lookup(agent, outcome) is None
 
@@ -282,7 +256,7 @@ def test_missing_price_or_tokens_gives_empty_cost_not_zero(kw, prices):
 
 def test_run_cost():
     priced = entry(input_tokens=1_000_000, output_tokens=0, llm_model="claude-sonnet-5-5")
-    no_llm = entry(step=2, agent="agent2")
+    no_llm = entry(step=2, agent="orchestrator")
     assert run_cost([priced, no_llm], PRICES) == 3.0
     assert run_cost([priced, entry(step=3, input_tokens=5, output_tokens=5, llm_model="x")], PRICES) is None
 
@@ -336,7 +310,7 @@ STOP_CONTEXT = dict(detail="something specific", station_type="level2_home", pha
 
 @pytest.mark.parametrize("stop_reason", list(typing.get_args(StopReason)))
 def test_every_stop_reason_has_a_message(stop_reason):
-    out = build_final_output(run_id=RUN_ID, mode="developer", steps=3, stop_reason=stop_reason, **STOP_CONTEXT)
+    out = build_final_output(run_id=RUN_ID, steps=3, stop_reason=stop_reason, **STOP_CONTEXT)
     assert out.user_message and "{" not in out.user_message and "unknown" not in out.user_message
     assert out.run_status == ("failed" if stop_reason in ("setup_problem", "service_unavailable",
                                                           "interpretation_failed", "grid_study_failed") else "stopped")
@@ -358,7 +332,7 @@ def test_limit_reached_names_the_last_failure():
 
 def test_completed_run_keeps_the_interpretation_unchanged(runs):
     r = interpret(runs, "ok_600", [valid_600(ev(runs["ok_600"]))])
-    out = build_final_output(run_id=RUN_ID, mode="developer", steps=5, interpretation=r,
+    out = build_final_output(run_id=RUN_ID, steps=5, interpretation=r,
                              check_result=runs["ok_600"].check_result)
     assert out.run_status == "completed" and out.verdict_source == "agent5" and out.stop_reason is None
     assert out.interpretation == r                                     # unchanged
@@ -366,19 +340,17 @@ def test_completed_run_keeps_the_interpretation_unchanged(runs):
     assert FinalOutput.model_validate_json(out.model_dump_json()) == out
 
 
-def test_notices_demo_mode_and_needs_review(runs):
+def test_notices_needs_review(runs):
     r = interpret(runs, "ok_600", [valid_600(ev(runs["ok_600"]))])
     cr = runs["ok_600"].check_result.model_copy(update={"needs_review": True})
-    out = build_final_output(run_id=RUN_ID, mode="demo", steps=5, interpretation=r, check_result=cr)
-    assert out.notices == ["not_reviewed", "illustrative_mapping", "needs_review"] and out.needs_review
-    stopped = build_final_output(run_id=RUN_ID, mode="demo", steps=2, stop_reason="site_not_resolved", detail="x")
-    assert stopped.notices == ["not_reviewed", "illustrative_mapping"]
+    out = build_final_output(run_id=RUN_ID, steps=4, interpretation=r, check_result=cr)
+    assert out.notices == ["not_reviewed", "needs_review"] and out.needs_review
 
 
 def test_rule_assigned_verdict(runs):
     failed = interpret(runs, "ok_3000", [RuntimeError("down")] * 3)
     assignment = rule_assignment(failed.failure.fired_rules)
-    out = build_final_output(run_id=RUN_ID, mode="developer", steps=7, interpretation=failed,
+    out = build_final_output(run_id=RUN_ID, steps=7, interpretation=failed,
                              check_result=runs["ok_3000"].check_result, assignment=assignment)
     assert out.run_status == "completed" and out.verdict_source == "rule_assigned"
     assert (out.assigned_verdict, out.assigned_confidence) == ("bad", "low")
@@ -394,7 +366,7 @@ def test_final_output_rejects_inconsistent_envelopes():
         FinalOutput(run_id=RUN_ID, run_status="stopped", stop_reason="setup_problem", user_message="x",
                     needs_review=False, notices=["not_reviewed"], run_folder="x/", steps=1)
     with pytest.raises(ValueError, match="needs a stop_reason"):
-        build_final_output(run_id=RUN_ID, mode="developer", steps=1)
+        build_final_output(run_id=RUN_ID, steps=1)
 
 
 # ---------------------------------------------------------------- escalation (§2.5)
@@ -510,9 +482,9 @@ def test_default_router_uses_native_json_schema_output(tmp_path):
 def test_router_schema_survives_the_anthropic_transform():
     from anthropic import transform_schema
     from agent1.agents import choice_schema
-    t = transform_schema(choice_schema(["rerun_agent3", "back_to_agent2", "stop"]))
+    t = transform_schema(choice_schema(["rerun_agent5", "back_to_agent3", "stop"]))
     assert set(t["properties"]) == {"action", "reason", "note"}
-    assert t["properties"]["action"]["enum"] == ["rerun_agent3", "back_to_agent2", "stop"]
+    assert t["properties"]["action"]["enum"] == ["rerun_agent5", "back_to_agent3", "stop"]
 
 
 def test_router_schema_keeps_a_single_allowed_action():

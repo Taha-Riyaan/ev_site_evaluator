@@ -6,18 +6,17 @@ RunState itself (§4.4) is built in phase 4 (state.py).
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from agent2.models import Mode
 from agent5.models import InterpretationResult
 from station import StationProfile
 
-AgentName = Literal["orchestrator", "agent2", "agent3", "agent4", "agent5", "agent6"]
+AgentName = Literal["orchestrator", "agent3", "agent4", "agent5", "agent6"]
 
 StopReason = Literal[
-    "invalid_input", "not_three_phase", "site_not_resolved", "setup_problem", "bus_not_found", "phase_mismatch",
+    "invalid_input", "not_three_phase", "setup_problem", "bus_not_found", "phase_mismatch",
     "charger_not_converged", "base_not_converged", "blocked_by_checker", "limit_reached", "service_unavailable",
     "interpretation_failed", "grid_study_failed",
 ]
@@ -25,7 +24,7 @@ StopReason = Literal[
 FAILED_STOP_REASONS: frozenset[str] = frozenset(
     {"setup_problem", "service_unavailable", "interpretation_failed", "grid_study_failed"})
 
-Notice = Literal["not_reviewed", "illustrative_mapping", "needs_review", "rule_assigned_verdict"]
+Notice = Literal["not_reviewed", "needs_review", "rule_assigned_verdict"]
 
 
 class _Strict(BaseModel):
@@ -37,37 +36,21 @@ class _Strict(BaseModel):
 # --------------------------------------------------------------------------
 
 
-class EvaluationRequest(_Strict):
-    """The user's form. developer mode needs `bus`; demo mode needs `demo_location`."""
+NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
-    mode: Mode
-    bus: Optional[str] = Field(default=None, description="developer mode: the bus to test.")
-    model_file: Optional[str] = Field(
-        default=None, description="developer mode only: the feeder's master .dss file. Default: FLOW_DEFAULT_MODEL_FILE.")
-    demo_location: Optional[str] = Field(default=None, description="demo mode: a name from the demo table.")
+
+class EvaluationRequest(_Strict):
+    """The user's form: the bus to test, optionally the feeder, and the station."""
+
+    bus: NonEmpty = Field(description="The bus to test, passed to Agent 3 as given (surrounding spaces removed).")
+    model_file: Optional[NonEmpty] = Field(
+        default=None, description="The feeder's master .dss file. Default: FLOW_DEFAULT_MODEL_FILE.")
     station_profile: StationProfile
     load_levels: Literal["as_modelled", "standard"] = Field(
         default="as_modelled",
-        description="Either mode. 'as_modelled': one study at the model's own load level. 'standard': three "
+        description="'as_modelled': one study at the model's own load level. 'standard': three "
                     "independent studies, as modelled and with the model's loads scaled by 0.7 and 0.4 "
                     "(agent1/load_levels.py: LEVEL_SETS).")
-
-    @model_validator(mode="after")
-    def _fields_match_mode(self) -> "EvaluationRequest":
-        problems = []
-        if self.mode == "developer":
-            if self.bus is None:
-                problems.append("developer mode needs a bus")
-            if self.demo_location is not None:
-                problems.append("developer mode takes a bus, not a demo_location")
-        else:
-            if self.demo_location is None:
-                problems.append("demo mode needs a demo_location")
-            if self.bus is not None or self.model_file is not None:
-                problems.append("demo mode takes a demo_location only, not a bus or model_file")
-        if problems:
-            raise ValueError("; ".join(problems))
-        return self
 
 
 # --------------------------------------------------------------------------

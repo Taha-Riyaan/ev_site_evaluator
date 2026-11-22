@@ -22,7 +22,7 @@ from langchain_core.callbacks import get_usage_metadata_callback
 from agent1.agents import Agents, RouteQuestion, choice_schema
 from agent1.escalation import guidance_for, note_numbers_not_in_run, rule_assignment
 from agent1.final_output import build_final_output, describe_failure
-from agent1.intake import grid_request, intake, site_request
+from agent1.intake import grid_request, intake
 from agent1.limits import count_move
 from agent1.models import HistoryEntry, ModelTokens
 from agent1.routing import lookup, route_text
@@ -32,8 +32,8 @@ from agent5.models import InterpretRequest
 from state import AGENT_ORDER, PendingChoice, RunState, StopInfo, cleared_after
 
 # When the bounded LLM stops the run (or its call fails): the stop reason, by the agent that just ran.
-LLM_STOP_REASON = {"orchestrator": "invalid_input", "agent2": "site_not_resolved", "agent3": "grid_study_failed",
-                   "agent4": "blocked_by_checker", "agent5": "interpretation_failed"}
+LLM_STOP_REASON = {"orchestrator": "invalid_input", "agent3": "grid_study_failed", "agent4": "blocked_by_checker",
+                   "agent5": "interpretation_failed"}
 
 
 def _now() -> datetime:
@@ -74,13 +74,6 @@ class Nodes:
     # ------------------------------------------------------------------ helpers
 
     @staticmethod
-    def _mode(state: RunState) -> str:
-        if state.request is not None:
-            return state.request.mode
-        form = state.form if isinstance(state.form, dict) else {}
-        return form.get("mode") if form.get("mode") in ("developer", "demo") else "developer"
-
-    @staticmethod
     def _entry(state: RunState, agent: str, attempt: int, started: datetime, outcome: str, route: str,
                tokens: Optional[dict] = None, note: Optional[str] = None) -> HistoryEntry:
         return HistoryEntry(step=len(state.history) + 1, agent=agent, attempt=attempt, started_at=started,
@@ -115,7 +108,7 @@ class Nodes:
 
     async def _follow_table(self, state: RunState, agent: str, outcome: str, *, ctx: dict,
                             detail: Optional[str] = None, **facts) -> tuple[dict, str]:
-        rule = lookup(agent, outcome, mode=self._mode(state), **facts)
+        rule = lookup(agent, outcome, **facts)
         if rule is None:  # no rule: the bounded LLM decides
             return ({"pending_choice": PendingChoice(agent=agent, outcome=outcome, detail=detail),
                      "next_node": "route_llm"}, "-> route_llm (no matching rule)")
@@ -145,23 +138,12 @@ class Nodes:
         return {**updates, **moves,
                 "history": state.history + [self._entry(state, "orchestrator", 1, started, outcome, route)]}
 
-    # ------------------------------------------------------------------ Agent 2
-
-    async def agent2(self, state: RunState) -> dict:
-        started = _now()
-        attempt, attempts = self._attempt(state, "agent2")
-        site = self.agents.agent2(site_request(state.request, state.run_id))
-        moves, route = await self._follow_table(state, "agent2", site.status, ctx={"detail": site.reason},
-                                                detail=site.reason)
-        return {"site_result": site, "attempts": attempts, **moves,
-                "history": state.history + [self._entry(state, "agent2", attempt, started, site.status, route)]}
-
     # ------------------------------------------------------------------ Agent 3 (async)
 
     async def agent3(self, state: RunState) -> dict:
         started = _now()
         attempt, attempts = self._attempt(state, "agent3")
-        request = grid_request(state.site_result, state.station_profile, self.settings, load_level=state.load_level,
+        request = grid_request(state.request, state.station_profile, self.settings, load_level=state.load_level,
                                level_model_file=state.level_model_file)
         run_dir = agent_dir(self.settings.runs_dir, state.run_id, "agent3", attempt)
         with token_usage() as usage:
@@ -308,7 +290,7 @@ class Nodes:
     async def finish(self, state: RunState) -> dict:
         stop = state.stop
         out = build_final_output(
-            run_id=state.run_id, mode=self._mode(state), steps=len(state.history),
+            run_id=state.run_id, steps=len(state.history),
             interpretation=state.interpretation, check_result=state.check_result, assignment=state.assignment,
             stop_reason=stop.stop_reason if stop else None, **(stop.context if stop else {}))
         folder = Path(self.settings.runs_dir) / state.run_id / "orchestrator"

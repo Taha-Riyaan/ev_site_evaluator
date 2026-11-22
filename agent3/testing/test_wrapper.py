@@ -123,7 +123,7 @@ def test_snapshot_values_are_the_tools_values_unrounded(ok_runs, kw):
     assert f.charger_kv_ll == 2.4017771198288433 * math.sqrt(3) and f.charger_name == "ev_charger_60"
     assert (f.baseline_converged, f.charger_converged, f.charger_confirmed_in_model) == (True, True, True)
     assert (f.baseline_max_iterations, f.charger_max_iterations, f.control_mode) == (15, 15, "Static")
-    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.3.3"
+    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.3.4"
 
 
 @pytest.mark.parametrize("kw,case", [(600, "ok_600"), (3000, "ok_3000")])
@@ -463,12 +463,6 @@ def test_transformers_view_needs_the_regcontrols():
     assert body(a, ViewContext(bus="60", limits=LIM)).endswith("use read_artifact(id, filter) for specific rows")
     rc = st.record(2, "get_regcontrols_records", {}, raw(600, 4))
     assert body(a, ViewContext(bus="60", limits=LIM, regcontrols=rc)).startswith("8 transformers. Regulator transformers (7")
-
-
-def test_bus_not_found_view():
-    st = ArtifactStore()
-    a = st.record(1, "get_buses_records", {}, raw(600, 3))
-    assert body(a, ViewContext(bus="999", limits=LIM)) == "bus 999 not found among 132 buses"
 
 
 # ================================================================ read_artifact

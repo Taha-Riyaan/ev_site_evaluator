@@ -1,6 +1,6 @@
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · last edited 2026-11-22 (`study-setup-1` merged; live 8500 load-level run; next steps)
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · last edited 2026-11-22
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -9,8 +9,8 @@ This is the complete record of what was decided for Agent 3, what has been built
 ## 1. What Agent 3 is
 
 - **Role:** given a feeder model, a bus and a charger, it solves the feeder **without** the charger (baseline), adds the charger, solves **again**, and compares the two. It reports **facts only**.
+- **Checking the bus** (it exists, it has three phases): **Agent 3's code preflight, since v0.3.4 (2026-11-22; section 15)**, before any LLM call. This was Agent 2's job in the design; Agent 2 has been removed (Orchestrator contract §2.2).
 - **Not its job:**
-  - Whether the location is valid: Agent 2. *(Planned change, 2026-11-22: with Agent 2's removal, the bus check moves into Agent 3's code preflight; `claude/Agent2_Removal_Plan.md` §5. Not yet built.)*
   - Whether the results are believable: Agent 4 (Result Checker).
   - The verdict: Agent 5.
 - **Design: an LLM-led agent, not a Python core with a helper LLM.** The LLM drives the run from the first step using PowerMCP's tools. Consistency comes from three things:
@@ -31,7 +31,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 
 | File | What it is |
 |---|---|
-| `runner.py` | The plain loop (`submit_result`, the shared 3-attempt counter, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight, one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call |
+| `runner.py` | The plain loop (`submit_result`, the shared 3-attempt counter, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight (since v0.3.4 also the bus check, `bus_preflight`), one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call |
 | `config.py`, `.env.example` | All machine-specific settings, from `.env` |
 | `mcp_stdio_filter.py` | Keeps OpenDSS's plain-text prints off the MCP channel (section 9) |
 | `run_case.py` | Runs one case from the command line |
@@ -95,6 +95,7 @@ See section 9 for what was tested and found.
   - `ok`
   - the failures: `model_not_found`, `compile_failed`, `bus_not_found`, `phase_mismatch`, `charger_add_failed`, `base_not_converged`, `charger_not_converged`, `unexpected_error`
   - `step_limit_reached`, set by the runner
+  - **Since v0.3.4:** `bus_not_found` and `phase_mismatch` (stage `bus_check`) are set only by the code preflight. The LLM's submission schema no longer offers them or the `bus_check` stage (section 15). `GridResult` / `GridFacts` keep them.
 - **The failure flag:** any status other than `ok`, together with a **`failed_stage`** and a one-line **`reason`**. **Since 2026-11-09, `llm_call_failed`** (true / false, set by the runner, never by the LLM) marks an `unexpected_error` caused by the LLM call itself (section 12). **Partial results ride along**, e.g. the baseline is returned even if the run with the charger fails.
 - **`run_facts`:**
   - procedure version
@@ -132,7 +133,7 @@ See section 9 for what was tested and found.
 ### 3.6 Procedure (`SKILL.md`)
 *(This is the v0.2.0 procedure. In v0.3.0 (section 13): the LLM notes artifact IDs instead of copying values, `get_violation_currents_elements_records` is no longer called, and step 9 (largest drop) is done by code.)*
 1. **Load the model:** compile, then check the model summary.
-2. **Check the bus:** exists, has three phases, read its kV. Then list the regulators and capacitors. This comes **before** any solve. *(Planned, 2026-11-22: the exists / three-phase check moves to the code preflight and is removed from the procedure; `claude/Agent2_Removal_Plan.md` §5.)*
+2. **Check the bus:** exists, has three phases, read its kV. Then list the regulators and capacitors. This comes **before** any solve. *(Since v0.3.4, 2026-11-22: the exists / three-phase check is done by the code preflight and removed from the procedure; the LLM still reads the bus's kV and lists regulators and capacitors. Section 15.)*
 3. **Solve the baseline.**
 4. **Record the baseline.**
 5. **Add the charger.**
@@ -169,7 +170,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
 - **Agent 3 is `async`**, because the MCP adapter is.
 - **Cost (Sonnet 5.5: $2 per million input tokens, $10 per million output), measured (2026-11-15, live pipeline runs on the 123-bus):**
   - **OK run:** $1.21–1.36 at 480–600 kW (four runs, 565k–644k input tokens); $1.41 at 3 MW (one run, 657k input tokens).
-  - **Stop at the bus check** (`bus_not_found`, `phase_mismatch`): $0.18 (three runs, about 87k input tokens).
+  - **Stop at the bus check** (`bus_not_found`, `phase_mismatch`): $0.18 (three runs, about 87k input tokens). **$0 since v0.3.4:** the code preflight stops it before the LLM (section 15).
   - **Missing model file:** $0, because the preflight stops it before the LLM.
   - The stand-in estimate of about $2.85 (section 9) was too high, because the real LLM batches its tool calls into about 10 turns. The first estimate of $1–1.50 was about right. Run details: section 9, "Live runs".
   - **v0.3.0 (the wrapper), measured 2026-11-16:** **$0.41** for one live `ok_600` run (187,705 input, 2,987 output tokens), about 70% less than v0.2.0. The figures above are for v0.2.0. Details: section 13. On the IEEE 8500-node feeder: **$0.4785** (219,818 / 3,885 tokens), 43 calls in 9 turns.
@@ -184,7 +185,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
    - The runner can also build a `GridResult` itself, for `step_limit_reached` or when nothing was submitted.
 3. **The validators check each label against its threshold.** E.g. a row marked `unchanged` that got worse by more than the threshold is rejected, and the error tells the LLM which label to use. This partly addresses the risk of the LLM doing the comparison arithmetic (section 6.3). It catches mislabels and inconsistencies, **not copying errors**. *(From v0.2.0 the labels are computed by code, and these validators stay as a safety check on that code's output; section 12.)*
 4. **Caveats are coded** (code plus detail) rather than free text, so later agents and code can act on them.
-5. **A missing model file is detected through the model summary.** `compile_opendss_file` reports success even when the file doesn't exist (OpenDSS only prints "not found" on the server's stdout). So step 1 checks `get_model_summary_records`: 0 buses → `model_not_found`.
+5. **A missing model file is detected through the model summary.** `compile_opendss_file` reports success even when the file doesn't exist (OpenDSS only prints "not found" on the server's stdout). So step 1 checks `get_model_summary_records`: 0 buses → `model_not_found`. *(Since v0.3.4 the code preflight does this check first; section 15.)*
 6. **The charger bus's voltage comes from the LN voltage table.** `get_element_data` on a load returns its properties but no voltages, which was checked. The table is about 9k characters on the 123-bus, and it's also needed for the largest voltage drop.
 7. **Thermal % comes from `get_current_loading_percent_records`.** ~~The thermal violation tool returns currents in amps, not percentages.~~ **Corrected 2026-11-16:** the violation tool returns **% loading** too. It builds the same loading table and keeps the rows over 100% (strictly), checking only Terminal1 on transformers (verified in the py-dss-toolkit source and on the dump: an exact match on every value). Until v0.3.0 the procedure used it to find the violating elements, then read their % from the loading table. **Since v0.3.0, code takes thermal violations from the loading table alone** (section 13).
 8. **The voltage violation tool lists a whole bus** if any of its nodes violates, along with values for all its nodes. The procedure counts only node values actually outside the limits. In testing, node 83.1 at 1.0434 pu was listed beside the real violation at 83.2.
@@ -207,12 +208,12 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 ## 6. Notes and future work
 
 ### 6.1 Beyond the prototype (scope)
-- **More phase configurations.** Add single-phase and others, inferring phases from the station type:
+- **More phase configurations** *(single-phase chargers: medium priority, 2026-11-22)*. Add single-phase and others, inferring phases from the station type:
   - DC fast charger: three-phase
   - commercial Level 2: three-phase, balanced across the site
   - home Level 2: single-phase
 
-  The Site Resolver might be involved. Single-phase gives about **4× the voltage drop** (123-bus sweep).
+  Single-phase gives about **4× the voltage drop** (123-bus sweep). The preflight's three-phase rule (section 15) would need to follow the charger's phases.
 - **kV for single-phase:** three-phase loads take line-to-line kV, while a single-phase load takes the voltage it's actually connected across (line-to-neutral if wye). Write this into the procedure when single-phase is added.
 - **Load model:** look into it properly. Constant power is the current assumption.
 - **The `Vminpu` / `Vmaxpu` issue.** Below `Vminpu` (default 0.95) or above `Vmaxpu` (default 1.05), OpenDSS switches a load to constant impedance. The charger's power is then **understated during voltage sags**. Consider lowering `Vminpu` on the charger (e.g. 0.85). Deferred; the prototype keeps the default.
@@ -258,12 +259,12 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 
 ### 6.6 Other possible improvements
 - **An `improved` label:** "unchanged" currently also covers violations that got better but are still there (e.g. 112% → 108%).
-- ~~**A pre-flight check in code**~~ **Done** in the runner (section 9).
+- ~~**A pre-flight check in code**~~ **Done** in the runner (section 9); **extended to the bus check in v0.3.4** (section 15).
 - ~~**OpenDSS prints to stdout.**~~ **Confirmed and fixed** with `mcp_stdio_filter.py` (section 9).
-- **Prompt caching and a curated tool list** to cut cost. Since v0.3.0 an OK run costs about $0.41 (section 13). About 140k of its 188k input tokens are the fixed procedure plus the schemas of all 55 PowerMCP tools (15,934 tokens on the first turn), resent on every one of the 9 turns. Caching that part, or binding only the tools the procedure uses (section 6.2), are the next savings.
+- **Prompt caching and a curated tool list** to cut cost *(lower cost: high priority, 2026-11-22; curated tool set: low priority, high effort)*. Since v0.3.0 an OK run costs about $0.41 (section 13). About 140k of its 188k input tokens are the fixed procedure plus the schemas of all 55 PowerMCP tools (15,934 tokens on the first turn), resent on every one of the 9 turns. Caching that part, or binding only the tools the procedure uses (section 6.2), are the next savings.
 - ~~**Cost of `get_pd_elements_records`**~~ **Resolved in v0.3.0:** the LLM gets a view with only the capacitor names (27,752 → 127 characters). The full result is on disk.
 - ~~**A provenance check**~~ **Dropped in v0.3.0:** the LLM no longer copies numbers. The 8 headline numbers it still writes are checked exactly against the pointed artifact (section 13). Numbers in its free text (reasons, notes) stay unchecked.
-- **Token logging and a cost guard for `run_case`** *(added 2026-11-16)*. The v0.3.0 live run used a scratchpad wrapper to count tokens and stop at $1.30, because `run_case` has neither. Every standalone Agent 3 run should log both.
+- **Token logging and a cost guard for `run_case`** *(added 2026-11-16; low priority)*. The v0.3.0 live run used a scratchpad wrapper to count tokens and stop at $1.30, because `run_case` has neither. Every standalone Agent 3 run should log both.
 - **The LLM's reasoning can't be inspected.** Its thinking blocks come back empty (signature only), and the transcript stores the raw content blocks. Noted, not a fault.
 
 ## 7. Verified tool behaviour (123-bus and 13-bus, 2026-11-02)
@@ -289,14 +290,14 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 Also: the violation tools default to **0.95 / 1.05** in the current source, although their descriptions still say 1.04. The design doc has been corrected.
 
 ## 8. Next steps
-*(Rewritten 2026-11-22. Priorities for all project work are set in `claude/Project_Overview_and_Status.md` §7; this list covers Agent 3 and its studies. Done: the wrapper (v0.3.0), its 8500 test (v0.3.1), the study setup for large feeders (v0.3.2–0.3.3, section 14), the merge of `study-setup-1` into `main`, and the live 8500 run at `--load-levels standard` (section 14). The provenance check was dropped; section 6.6.)*
+*(Rewritten 2026-11-22. Priorities for all project work are set in `claude/Project_Overview_and_Status.md` §7; this list covers Agent 3 and its studies. Done: the wrapper (v0.3.0), its 8500 test (v0.3.1), the study setup for large feeders (v0.3.2–0.3.3, section 14), the merge of `study-setup-1` into `main`, the live 8500 run at `--load-levels standard` (section 14), and the bus check in the code preflight (v0.3.4, section 15). The provenance check was dropped; section 6.6.)*
 1. **Check the 0.7 thermal results on the 8500** *(medium priority, top of the medium list)*: section 14, "8500, three levels (live)".
-2. **Bus check into the code preflight** (Agent 2 removal plan §5, approved; not yet built): bus missing → `bus_not_found`, not three-phase → `phase_mismatch`, before any LLM call; the step is removed from `SKILL.md`.
+2. ~~**Bus check into the code preflight**~~ **Done 2026-11-22 (v0.3.4, section 15).**
 3. **Decide:** should confidence be capped when the verdict rests on service-level violations (section 14, "Open")? That would be an Agent 5 change. *(Tentative; unchanged.)*
 4. **More feeders** *(high priority)*, one per session, free checks first: EPRI Ckt5, then Ckt24, and the IEEE 34-bus as a contrast case (section 14, "Candidate feeders").
 5. **Before using the 9500** *(parked)*: its storage divergence, open-switch nodes, 0-A cables and 69 kV classification (sections 13, 14).
 6. **Guards:** elements rated 0 A drop out of the loading table silently; the summary's minimum includes 0 pu nodes (section 13).
-7. **Cost:** prompt caching or a curated tool list (sections 6.2, 6.6; curated tool set low priority, high effort); token logging and a cost guard for `run_case` (low); print `kv_base × √3` in the buses view (medium, low effort).
+7. **Cost:** prompt caching or binding fewer tools (sections 6.2, 6.6; **high priority**); curated tool set with the grid rule in code (low priority, high effort); token logging and a cost guard for `run_case` (low); print `kv_base × √3` in the buses view (medium, low effort).
 8. **Half-winding ratings (D5)** *(low priority)*: compute each center-tap half-winding's rating, or state the limitation in the report (section 14).
 
 ## 9. Runner and checklist: what was built, tested and found (2026-11-02)
@@ -308,11 +309,11 @@ With the Agent 3 environment active (setup in `README.md`), from the repo root, 
 |---|---|---|
 | `python -m pytest agent3/testing -q` | Offline tests (58 since 2026-11-09) | free |
 | `python -m agent3.testing.checklist --mode standin` | Full checklist with the scripted stand-in (tests the plumbing) | free |
-| `python -m agent3.testing.checklist --mode live --cases ok_600` | One live case with Claude | about $1.21–1.36 |
-| `python -m agent3.testing.checklist --mode live --cases ok_3000 bad_bus phase_bus missing_file` | The other live cases | about $1.77 (`ok_3000` $1.41, each bus case $0.18, `missing_file` $0) |
-| `python -m agent3.testing.checklist --mode live` | All 5 cases plus the reset check | about $3.0–3.1 |
+| `python -m agent3.testing.checklist --mode live --cases ok_600` | One live case with Claude | about $1.21–1.36 (v0.2.0) |
+| `python -m agent3.testing.checklist --mode live --cases ok_3000 bad_bus phase_bus missing_file` | The other live cases | about $1.77 (v0.2.0: `ok_3000` $1.41, each bus case $0.18, `missing_file` $0). **Since v0.3.4 the bus cases cost $0** |
+| `python -m agent3.testing.checklist --mode live` | All 5 cases plus the reset check | about $3.0–3.1 (v0.2.0) |
 | `python -m agent3.run_case --bus 60 --kw 600 --standin` | One run by hand with the stand-in; prints a summary and the run folder | free |
-| `python -m agent3.run_case --bus 60 --kw 600` | One live run by hand | about $1.21–1.41 (an OK case) |
+| `python -m agent3.run_case --bus 60 --kw 600` | One live run by hand | about $1.21–1.41 (an OK case, v0.2.0) |
 
 *The checklist report doesn't print costs. The live checklist figures come from pipeline runs of the same Agent 3 cases (section 3.7), so for a checklist run they're estimates. **They're v0.2.0 figures;** under v0.3.0 an `ok_600` run measured $0.41 (section 13), and the others haven't been measured yet.*
 
@@ -333,8 +334,8 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
 |---|---|---|
 | `ok_600` | 600 kW at bus 60 | `ok` |
 | `ok_3000` | 3 MW at bus 60 (stress case) | `ok`, with new violations |
-| `bad_bus` | bus 999 (doesn't exist) | `bus_not_found` |
-| `phase_bus` | bus 26 (only 2 phases) | `phase_mismatch` |
+| `bad_bus` | bus 999 (doesn't exist) | `bus_not_found` (since v0.3.4 from the code preflight, no LLM call) |
+| `phase_bus` | bus 26 (only 2 phases) | `phase_mismatch` (since v0.3.4 from the code preflight, no LLM call) |
 | `missing_file` | a file that doesn't exist | `model_not_found` |
 
 ### The 11 checks for each OK case
@@ -353,12 +354,12 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
 | K10 | Only allowed tool calls were made: no grid changes other than adding or fixing the charger |
 | K11 | The run stayed within the tool-call cap (`AGENT3_MAX_TOOL_CALLS`; 40 until v0.3.1, now 70) |
 
-**Failure cases (F01–F05):** the right status, the right failed stage, a one-line reason, only allowed tool calls, and (for the two bus cases) nothing solved or added before the bus check. **Reset (R01):** when both OK cases are run together, their baselines must match.
+**Failure cases (F01–F05):** the right status, the right failed stage, a one-line reason, only allowed tool calls, and (for the two bus cases) nothing solved or added before the bus check. **Since v0.3.4, F05 reads "stopped in the preflight: no LLM call, no solve, no charger added"** (section 15). **Reset (R01):** when both OK cases are run together, their baselines must match.
 
 **First live result (2026-11-02, `claude-sonnet-5-5`):** `ok_600` passed all 11 checks, with 32 tool calls and 1 submission.
 
 ### Live runs (2026-11-15, `claude-sonnet-5-5`)
-*Dates are Toronto time. The run IDs are UTC, so they read 2026-11-16.*
+*Dates are Toronto time. The run IDs are UTC, so they read 2026-11-16. These ran before v0.3.4: the bus cases were then caught by the LLM.*
 
 **The full live checklist passes 37/37** in one session (`runs/tests/checklist_live_20261116T011806Z/`), including R01 (the two OK cases gave the same baseline). Both OK cases used 32 tool calls and 1 submission. Each failure case stopped at the right stage (`bus_check`, or `compile` for the missing file) with nothing solved or added first.
 
@@ -404,7 +405,7 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
   - **bus 26, which has nodes [1, 3]:** expect `phase_mismatch`
   - **missing file:** expect `model_not_found`
 
-  For the two bus cases, the checklist also checks that **nothing was solved or added before the bus check**.
+  For the two bus cases, the checklist also checks that **nothing was solved or added before the bus check**, and since v0.3.4 that **no LLM call was made** (F05).
 - **Reset:** two back-to-back runs give the same baseline.
 - **Carried over from the old 17 criteria:** the allowed-tools check, the preflight and the reset check.
 - **Dropped:** "limits passed on every call". It's redundant while PowerMCP's default (0.95/1.05) matches ours. Add it back if the configured limits ever differ from the tool default.
@@ -425,7 +426,7 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
 2. **⚠ OpenDSS prints plain text on the MCP channel.** At shutdown the engine writes "Actor 1 terminated" to stdout, which crashed the MCP client after an otherwise complete run (the risk flagged in section 6.6). It's fixed on our side with `mcp_stdio_filter.py`: it forwards only JSON lines to the client and moves everything else to stderr. PowerMCP is untouched. It can be switched off with `AGENT3_FILTER_SERVER_STDOUT=false`.
 3. **Estimated cost (stand-in, superseded):** the stand-in's run makes **32 model calls** (one tool call per turn), and the context grows from about 10k to about 65k tokens: about 1.4 million input tokens, or about $2.85 per OK run. **Superseded by the measured live runs** ($1.21–1.41 per OK run, section 3.7): the real LLM batches its calls into about 10 turns.
    - **Prompt caching** would cut most of the cost, since the procedure, tool schemas and earlier results are resent on every call. It's the obvious next optimisation.
-4. **Preflight in code** (agreed): a missing model file, referenced files that don't exist, or a path outside the allowed folders now returns `model_not_found` **without starting the LLM**. Missing PowerMCP tools are also caught before any LLM call.
+4. **Preflight in code** (agreed): a missing model file, referenced files that don't exist, or a path outside the allowed folders now returns `model_not_found` **without starting the LLM**. Missing PowerMCP tools are also caught before any LLM call. *(Extended to the bus check in v0.3.4, section 15.)*
 5. **LLM errors** (bad key, no credits, network, rate limits) return `unexpected_error` with the reason, instead of crashing. Since 2026-11-09 they also set `llm_call_failed` (section 12).
 6. **Each run gets its own folder**, `runs/<run_id>/`, holding a transcript of every model turn and tool call. The checklist's allowed-tools check reads from it. This is a log only, not the wrapper.
 
@@ -541,7 +542,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - **What the LLM sees:**
   - **errors:** the full text, always;
   - **six named tools, always as a view:**
-    - buses: the requested bus's row plus the bus count
+    - buses: the requested bus's row plus the bus count *(the "not found" line was removed in v0.3.4: the preflight guarantees the bus exists)*
     - pd_elements: the capacitor names
     - transformers: the regulators' tap, mintap, maxtap and kvs
     - voltage violations: the count plus the worst 10 node values per kind
@@ -652,7 +653,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - **The checklist's K11** checks against the setting.
 - **The fixtures were regenerated;** only `procedure_version` changed.
 - **Tests:** 475 pass; the stand-in checklist is 37/37.
-- *(`PROCEDURE_VERSION = "0.3.0"` in `models.py` is a stale fallback; `SKILL.md`'s version is read first. Update it with the next `models.py` change.)*
+- *(`PROCEDURE_VERSION = "0.3.0"` in `models.py` was a stale fallback; updated to match `SKILL.md` in v0.3.4.)*
 
 **`reference.py` fixed for the installed PowerMCP:**
 - The `ensure_engine` import and call are removed.
@@ -809,3 +810,44 @@ Total **$1.9631** (estimate was about $2.30). Every level `completed` on the fir
   - the IEEE 34-bus, as a long rural, voltage-limited contrast.
   - **Edge cases only:** the IEEE 37-bus (delta, where the wye charger is in question) and the LV networked test case (a meshed secondary).
   - Check each one's origin in its own documentation before citing it.
+
+## 15. v0.3.4: the bus check in the code preflight (decided and built 2026-11-22)
+
+Part of Agent 2's removal (`claude/Agent2_Removal_Plan.md`; Orchestrator contract §2.2). Approved by Taha. Built by Claude Code; git by Taha.
+
+### What it does
+- **Where:** a new `bus_preflight` function in `runner.py`. It runs after the existing preflight checks (missing model file, missing referenced files, paths outside the allowed folders, missing PowerMCP tools) and **before the LLM is created**, in the run's own PowerMCP session.
+- **Calls:** `compile_opendss_file` (`force_recompile=true`), then `get_model_summary_records`, then `get_buses_records`. **Each call is retried once** if it fails.
+- **Outcomes** (none of them makes an LLM call):
+
+| Case | Status / stage | Reason text |
+|---|---|---|
+| Compile fails twice | `compile_failed` / `compile` | `compile_opendss_file failed 2 times: <error>` |
+| Summary fails twice | `compile_failed` / `compile` | `get_model_summary_records failed 2 times: <error>` |
+| Summary shows 0 buses | `model_not_found` / `compile` | `model summary shows 0 buses: the model file was not found or is empty` |
+| Buses table fails twice, or can't be read | `unexpected_error` / `bus_check` | `get_buses_records failed 2 times: <error>` |
+| Bus missing | `bus_not_found` / `bus_check` | e.g. `bus '999' not found among 132 buses` |
+| Bus lacks phases 1, 2 and 3 | `phase_mismatch` / `bus_check` | e.g. `bus '26' has nodes [1, 3]; a 3-phase charger needs 1, 2, 3` |
+
+- **Bus names match regardless of case,** using the same `bus_row` function the extraction already uses.
+- **Fallbacks (decided 2026-11-22):** one code retry per call, then a clean stop. **No hand-off to the LLM** after a preflight failure: the procedure's only compile recovery is to reload, which the code retry already does, and a hand-off would leave the bus unchecked.
+- **Recording:** one `preflight_tool` line per call attempt in `transcript.jsonl` (tool, arguments, attempt number, ok, result size, the error if it failed); a failure then writes the existing `preflight` line with its reason. The calls also go into the run's list of tool calls, numbered 0 and marked "preflight", so the checklist's tool-rule checks (F04, F05) can inspect them. They don't count toward the LLM's tool budget. The 48 KB buses table stays out of the transcript.
+- **The procedure still reloads the model** in its own step 1 (`force_recompile=true`), as before.
+
+### Removed from the LLM's side (no backstop)
+- the bus check in `SKILL.md` step 2 (the LLM still reads the bus's kV and lists regulators and capacitors);
+- the `bus_not_found` / `phase_mismatch` options and the `bus_check` stage in the submission schema (`AgentSubmission` has its own narrower lists; `GridResult` / `GridFacts` keep them, since the preflight sets them);
+- the stand-in's bus check;
+- the buses view's "not found" line (the bus always exists by then).
+- **Versions:** `SKILL.md` and `PROCEDURE_VERSION` in `models.py` are both **0.3.4**.
+
+### Tests (free)
+- **pytest: 544 pass** (558 before; the Agent 2, demo, site and view tests went, 13 new Agent 3 tests came in):
+  - bus 999 and bus 26 stop with no LLM call and only the three preflight calls (nothing solved or added); bus 60 lets the LLM start;
+  - a call that fails once is retried; a call that fails twice stops the run, for each of the three tools, with both an error reply and an exception;
+  - 0 buses gives `model_not_found`; bus names match regardless of case;
+  - the LLM can no longer submit a bus-check failure.
+- **Stand-in checklist: 37/37.** "No LLM call" is folded into F05, now "stopped in the preflight: no LLM call, no solve, no charger added". No check was dropped.
+- **Fixtures:** `fixtures/grid_results/ok_600.json` and `ok_3000.json` regenerated; only `procedure_version` changed (0.3.3 → 0.3.4). No physics values moved.
+- **Stand-in pipeline runs:** bus 60 completed (good, limited, 4 steps); bus 26 `phase_mismatch`; bus 999 `bus_not_found` (both exit code 2).
+- **Not yet run live** under v0.3.4. A bad bus should now cost $0.

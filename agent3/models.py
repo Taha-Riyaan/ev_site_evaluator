@@ -17,7 +17,9 @@ Since v0.3.0 (the wrapper) the LLM writes no facts except 8 "headline" numbers:
   runner owns (the original request, tool-call count, model id, the artifacts used, and
   the comparison, which code computes from the two snapshots: agent3/compare.py).
   The runner also builds a GridResult itself when the LLM can't submit
-  (step limit reached, or no submission after one reminder).
+  (step limit reached, or no submission after one reminder), and when its preflight
+  stops the run before any LLM call (including the bus check: bus_not_found,
+  phase_mismatch, stage bus_check).
 
 v0.2.0 GridResult JSON (saved runs, old fixtures) still loads: every field added in
 v0.3.0 is optional with a default.
@@ -32,7 +34,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-PROCEDURE_VERSION = "0.3.0"  # fallback only: the runner reads the version from SKILL.md's metadata
+PROCEDURE_VERSION = "0.3.4"  # fallback only: the runner reads the version from SKILL.md's metadata
 
 # Thresholds for the "made_worse" label.
 VOLTAGE_WORSE_THRESHOLD_PU = 0.001
@@ -92,7 +94,8 @@ class GridRequest(_Strict):
     """What the orchestrator sends Agent 3."""
 
     model_file: str = Field(description="Path to the master .dss file, under the configured allowed roots.")
-    bus: str = Field(description="Bus from Agent 2. Agent 3 assumes the location itself is valid.")
+    bus: str = Field(description="Bus from the user's form. The runner's preflight checks it is in the model "
+                                 "and three-phase before any LLM call.")
     charger: ChargerSpec
     limits: Limits = Field(default_factory=Limits)
     load_level: Optional[str] = Field(
@@ -122,6 +125,21 @@ Status = Literal[
 FailedStage = Literal[
     "compile", "bus_check", "baseline", "charger_add", "charger_run", "submission", "agent_loop"
 ]
+
+# What the LLM may submit. The bus check is code's (the runner's preflight, before any LLM call), so
+# bus_not_found, phase_mismatch and the bus_check stage are not among the LLM's options.
+SubmissionStatus = Literal[
+    "ok",
+    "model_not_found",
+    "compile_failed",
+    "charger_add_failed",
+    "base_not_converged",
+    "charger_not_converged",
+    "step_limit_reached",
+    "unexpected_error",
+]
+
+SubmissionStage = Literal["compile", "baseline", "charger_add", "charger_run", "submission", "agent_loop"]
 
 Label = Literal["new", "made_worse", "unchanged", "resolved"]
 ViolationKind = Literal["undervoltage", "overvoltage", "thermal"]
@@ -632,8 +650,8 @@ class CaveatNote(_Strict):
 class AgentSubmission(_Strict):
     """Arguments of the `submit_result` tool: pointers to artifacts. No numbers except the headlines."""
 
-    status: Status
-    failed_stage: Optional[FailedStage] = Field(default=None, description="Required when status is not 'ok'.")
+    status: SubmissionStatus
+    failed_stage: Optional[SubmissionStage] = Field(default=None, description="Required when status is not 'ok'.")
     reason: Optional[str] = Field(default=None, description="One line. Required when status is not 'ok'.")
     feeder: Optional[FeederPointers] = Field(default=None, description="Required for 'ok' (all four IDs).")
     baseline: Optional[SnapshotPointers] = Field(default=None, description="Include whenever the baseline solved, even on failure.")

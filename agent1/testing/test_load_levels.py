@@ -19,8 +19,7 @@ from agent1.load_levels import (
 from agent1.models import EvaluationRequest
 from agent1.run import form_from_args, main, parse_args
 from agent1.settings import load_settings
-from agent1.testing.standins import ScriptedGrid, dev_form, demo_form, gr_fail, gr_ok, make_agents, rules_for
-from agent2.models import SiteResult
+from agent1.testing.standins import ScriptedGrid, dev_form, gr_fail, gr_ok, make_agents, rules_for
 from agent3.models import ChargerSpec, GridRequest, GridResult
 from agent5.testing.standin import ScriptedInterpreter
 from agent5.testing.test_interpreter import valid_600
@@ -150,10 +149,9 @@ def test_a_multiplier_must_be_positive(roots):
 STATION = ["--station-type", "dc_fast", "--ports", "4", "--kw-per-port", "150"]
 
 
-def test_the_form_field_defaults_to_as_modelled_and_works_in_both_modes():
+def test_the_form_field_defaults_to_as_modelled():
     assert EvaluationRequest.model_validate(dev_form()).load_levels == "as_modelled"
     assert EvaluationRequest.model_validate(dev_form(load_levels="standard")).load_levels == "standard"
-    assert EvaluationRequest.model_validate({**demo_form(), "load_levels": "standard"}).load_levels == "standard"
     with pytest.raises(ValueError, match="load_levels"):
         EvaluationRequest.model_validate(dev_form(load_levels="peak"))
     assert intake(dev_form(load_levels="peak"), FlowSettings(default_model_file="x.dss")).stop_reason == "invalid_input"
@@ -162,7 +160,7 @@ def test_the_form_field_defaults_to_as_modelled_and_works_in_both_modes():
 def test_cli_parsing():
     assert "load_levels" not in form_from_args(parse_args(["--bus", "60", *STATION]))        # unchanged form
     assert form_from_args(parse_args(["--bus", "60", *STATION, "--load-levels", "standard"]))["load_levels"] == "standard"
-    assert form_from_args(parse_args(["--demo", "demo_site_a", *STATION, "--load-levels", "as_modelled"]))[
+    assert form_from_args(parse_args(["--bus", "60", *STATION, "--load-levels", "as_modelled"]))[
         "load_levels"] == "as_modelled"
     with pytest.raises(SystemExit):
         parse_args(["--bus", "60", *STATION, "--load-levels", "peak"])
@@ -171,10 +169,10 @@ def test_cli_parsing():
 
 
 def test_grid_request_carries_the_load_level_and_the_generated_master():
-    site = SiteResult(status="ok", bus="60", model_file="m.dss", match_confidence="exact", source="developer_input")
+    form = EvaluationRequest.model_validate(dev_form(model_file="m.dss"))
     sp, fs = StationProfile(station_type="dc_fast", ports=4, kw_per_port=150), FlowSettings()
-    assert grid_request(site, sp, fs).load_level == "as_modelled" and grid_request(site, sp, fs).model_file == "m.dss"
-    req = grid_request(site, sp, fs, load_level="0.4", level_model_file="d/m__loadmult_0.40.dss")
+    assert grid_request(form, sp, fs).load_level == "as_modelled" and grid_request(form, sp, fs).model_file == "m.dss"
+    req = grid_request(form, sp, fs, load_level="0.4", level_model_file="d/m__loadmult_0.40.dss")
     assert (req.load_level, req.model_file, req.bus) == ("0.4", "d/m__loadmult_0.40.dss", "60")
 
 
@@ -263,21 +261,6 @@ def test_a_stop_or_failure_at_one_level_does_not_stop_the_others(lsettings):
     assert out.levels[2].state is None and "server gone" in out.levels[2].error
 
 
-def test_demo_mode_resolves_the_site_first(lsettings, roots):
-    from agent2.resolver import resolve_site
-    from agent2.settings import load_settings as load_agent2_settings
-    model, derived, _ = roots
-    grid, agents = agents_for(gr_ok(), gr_ok(), gr_ok())
-    a2 = load_agent2_settings(ieee123_model_file=model)
-    agents.agent2 = lambda req: resolve_site(req, a2)
-    out = asyncio.run(run_evaluation_levels({**demo_form(), "load_levels": "standard"}, settings=lsettings,
-                                            agents=agents, run_id="20261116T000000Z_lvl004"))
-    assert [c["request"].model_file for c in grid.calls] == [
-        model.as_posix(), (derived.resolve() / "Master__loadmult_0.70.dss").as_posix(),
-        (derived.resolve() / "Master__loadmult_0.40.dss").as_posix()]
-    assert all("illustrative_mapping" in lr.state.final_output.notices for lr in out.levels)
-
-
 def test_a_missing_derived_folder_stops_the_run_with_invalid_input(lsettings, tmp_path):
     grid, agents = agents_for(gr_ok())
     bad = lsettings.model_copy(update={"derived_models_dir": tmp_path / "OpenDSS" / "nope"})
@@ -288,13 +271,6 @@ def test_a_missing_derived_folder_stops_the_run_with_invalid_input(lsettings, tm
     assert final.stop_reason == "invalid_input" and "FLOW_DERIVED_MODELS_DIR is missing" in final.user_message
     rec = json.loads((bad.runs_dir / "20261116T000000Z_lvl005" / "levels.json").read_text(encoding="utf-8"))
     assert rec["levels"] == [] and rec["stop_reason"] == "invalid_input"
-
-
-def test_an_unknown_demo_site_stops_before_any_level(lsettings):
-    grid, agents = agents_for(gr_ok())
-    out = asyncio.run(run_evaluation_levels({**demo_form("nowhere"), "load_levels": "standard"}, settings=lsettings,
-                                            agents=agents, run_id="20261116T000000Z_lvl006"))
-    assert grid.calls == [] and out.stopped[0].stop_reason == "site_not_resolved"
 
 
 def test_the_cli_prints_each_level_then_the_summary(lsettings, capsys):

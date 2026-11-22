@@ -1,8 +1,6 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/agent_contracts/agent5_interpreter.md` (copied 2026-11-09). Do not edit this copy; ask the user to update the original, then refresh this file.
-
 # Agent 5 (Interpreter): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built in phase 2; live-tested 2026-11-09; changes after the first live run in section 15)
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built in phase 2; live-tested 2026-11-09; changes after the first live run in section 15) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)**
 
 This contract defines what Agent 5 receives, how its verdict is constrained and what it returns, so it can be built without knowing how the other agents work inside.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -25,7 +23,9 @@ Turns the checked grid results into a response for the user:
 
 It must not invent numbers or claim causes the data doesn't support.
 
-**Scope for now: grid feasibility only,** for the requested station type. Distance to the nearest station is parked: it needs real coordinates from Agent 2. It has a reserved output slot.
+**Scope: grid feasibility only,** for the requested station type. Distance to the nearest station is out of scope: it needed real coordinates from Agent 2, which was removed on 2026-11-22. Its reserved output slot (`nearest_station`) was removed with it (section 17).
+
+**Planned (high priority, 2026-11-22):** the final response should put more weight on how the bus and feeder change relative to the baseline, likely as a separate section next to the overall assessment (overview §7.2). Not yet designed.
 
 ## 2. Decided approach: modified C (2026-11-09)
 
@@ -48,7 +48,7 @@ It must not invent numbers or claim causes the data doesn't support.
    - **The values come in from outside:**
      - limits from the request
      - feeder facts from Agent 3's caveats
-     - later, per-utility planning criteria from a settings profile
+     - *(per-utility planning criteria from a settings profile: benched 2026-11-22; overview §7.7)*
    - **Nothing feeder-specific is written into the module.** The Reviewer can import the same module later.
 4. **Attempts: up to 3,** each with the exact error from the previous one. This matches Agent 3, and is our convention, not a sourced number.
 5. **If all 3 fail,** Agent 5 returns a **failure report** (section 9) to the Orchestrator. **Escalation is the Orchestrator's job.**
@@ -86,6 +86,8 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | V-A4 | A thermal overload **made worse**, same condition as V-A3 | good | Same reasoning as V-A3. "Made worse" means more than 1 percentage point |
 | V-C2 | Agent 4 set **`needs_review`** (the LLM rated the numbers implausible) | good | **Assumption:** a "good" verdict on numbers flagged as doubtful contradicts that flag |
 | V-C3 | Agent 3's caveat **`controls_not_settled`** | good | **Assumption:** the results may not be final. No source found |
+
+**Since 2026-11-16,** V-A1 and V-A2 act on the comparison, which covers only the **assessed** voltage levels (service and primary). Not-assessed nodes (≥ 100 kV) are context only (section 16).
 
 **With placeholder ratings,** V-A3 and V-A4 don't fire. The LLM still sees the thermal results, together with the caveat, and confidence can't be high (4.3). **The thermal results must not drive the verdict** *(prompt rule, 2026-11-09, after the first live run gave marginal on them)*: their doubt is already counted in the limited confidence and R-LIM, so counting it again in the verdict would count it twice. The verdict rests on what can be trusted (voltage, taps and capacitors, convergence); the limiting factor, if any, comes from the voltage results; the heaviest thermal loading is mentioned only as context. **Expected for the 123-bus 600 kW case:** good, with limited confidence (confirmed as acceptable, 2026-11-09).
 
@@ -127,7 +129,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | R-C1 | Agent 4 warnings exist | Each warning, by check ID |
 | R-C2 | `needs_review` | A prominent notice that the numbers were flagged for review |
 | R-C6 | `value_unavailable` or `losses_decreased` | What's missing, or why losses fell |
-| R-LIM | Always | **The standard limitations:** one snapshot (not peak load); a test feeder; the charger placed on the primary feeder with no service transformer; the assumed power factor; distance to existing stations was not evaluated |
+| R-LIM | Always | **The standard limitations:** one snapshot **at the stated load level** *(changed 2026-11-16; was "not peak load")*; a test feeder; the charger placed on the primary feeder with no service transformer; the assumed power factor; distance to existing stations was not evaluated |
 
 ### 4.6 Mechanics
 
@@ -136,7 +138,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | D1 | Precedence | Rules only rule options out, so they simply combine. **Invariants:** **bad** is never ruled out, and **low** confidence is never ruled out, so at least one choice always remains |
 | D2 | What comes out | Section 9 |
 | D3 | The main limiting factor | **Required when the verdict is marginal or bad,** and it must point to something specific in the data (an element and its value). **Optional for good:** it may be "none", and anything near a limit is labelled as information, not as a limiting factor, so no issue is inflated |
-| D4 | Reserved slots | `followup_request` and `nearest_station`: they exist in the output but are **always empty in this version**. Their descriptions must say "reserved for later; always empty". They're there so the Orchestrator, Reviewer and tests don't need changing when these features arrive |
+| D4 | Reserved slot | **`followup_request` only** *(changed 2026-11-22: `nearest_station` removed, section 17)*. It exists in the output but is **always empty in this version**, and its description says "reserved for later; always empty". It's there so the Orchestrator, Reviewer and tests don't need changing when follow-up studies arrive |
 | D5 | When it runs | Only when Agent 4 says `proceed` or `proceed_with_warnings`. A `blocked` result never reaches Agent 5 |
 
 ## 5. Input: `InterpretRequest`
@@ -190,8 +192,8 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | Field | Type | Required | Meaning | Example |
 |---|---|---|---|---|
 | `statement_id` | text | yes | The ID from 4.5 | `R-LIM` |
-| `template` | text | yes | Code's wording. The LLM may adjust it | `This is one snapshot study on a test feeder...` |
-| `must_cover` | list of text | yes | The items the statement must keep | `["snapshot", "test feeder", "no service transformer", "assumed power factor", "distance not evaluated"]` |
+| `template` | text | yes | Code's wording. The LLM may adjust it | `This is a single snapshot study (one loading condition: the model's own load level) on a test feeder...` |
+| `must_cover` | list of text | yes | The items the statement must keep | `["one snapshot at the stated load level", "a test feeder", "no service transformer", "assumed power factor", "distance not evaluated"]` |
 
 ## 7. Step 2, the LLM: `InterpretationSubmission` (its structured output)
 
@@ -244,12 +246,13 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `rules_applied` | list of `FiredRule` | yes | From `RuleEvaluation`, **filled in by code** | — |
 | `allowed_verdicts`, `allowed_confidence` | lists | yes | From `RuleEvaluation`, filled in by code | — |
 | `followup_request` | empty | yes | **Reserved for later; always empty** (D4) | empty |
-| `nearest_station` | empty | yes | **Reserved for later; always empty** (D4) | empty |
 | `failure` | `FailureReport`, or empty | when `failed` | For the Orchestrator's escalation | — |
 | `attempts` | whole number | yes | Counted by code | `1` |
 | `guidance_used` | text, or empty | yes | The guidance this call received, for tracing | empty |
 | `llm_model` | text | yes | The model actually used | `anthropic:claude-sonnet-5-5` |
 | `contract_version` | text | yes | | `0.1.0` |
+
+*(`nearest_station` was removed 2026-11-22; section 17.)*
 
 **`FailureReport`**
 
@@ -358,3 +361,34 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 - **The verdict rests on** voltage (0.9706 to 1.0436 pu), the charger-bus drops, unchanged taps and capacitors, and convergence. The thermal results appear only as context and caveat.
 - **All checks passed on the first attempt.** No calculated numbers were found in sentences, and there were no warnings.
 - **Cost:** Agent 4 $0.016, Agent 5 $0.040; total $0.056.
+
+**Live recheck, 3 MW** (run `20261109T113554Z_be7fe3`, Agents 4–5 on the frozen `ok_3000` grid result via `python -m agent1.recheck --grid-file`): **bad, limited confidence**, matching the worked example in section 10 exactly.
+- **Limiting factor:** `150r.2`, overvoltage, `1.0562380800731714` (exact).
+- **Fired:** V-A1 (9 new overvoltages) and C-1. Agent 4: all checks pass (C10 skipped, 6 tap changes), all plausible, `proceed`.
+- **All seven checks passed on the first attempt.** Thermal loadings were context only. No calculated numbers in sentences. Cost $0.070.
+- **One loose sentence:** the summary says the regulator taps "rose"; four rose and two (reg2a, reg3c) went down. Not checked by code; it's the kind of wording the Reviewer (Agent 6) is meant to catch.
+- **Tests:** 393 offline tests pass.
+
+## 16. Changes 2026-11-16 (approved by Taha)
+
+1. **`llm_note` and `source` on caveats** (with Agent 3 v0.3.0). One line in `INTERPRET_PROMPT.md`: a caveat has a `source` (`code` or `llm`) and may carry an `llm_note`. A code caveat is a fact; an `llm_note` is Agent 3's comment on it, not a fact.
+2. **Voltage levels** (with Agent 3 v0.3.2). Each voltage violation has a level from ANSI C84.1's system-voltage classes:
+   - **`service`** (≤ 1 kV; basis ANSI Range A at the service point);
+   - **`primary`** (> 1 kV and < 100 kV; basis the NY DPS criteria);
+   - nodes ≥ 100 kV are in `voltage_not_assessed`, context only.
+
+   A short prompt paragraph tells the LLM to **name the level** when describing voltage violations and the limiting factor. The counts by level are in `comparison.violation_counts_by_level`. No rules or code changed: V-A1 and V-A2 already act on the comparison, which now leaves out not-assessed nodes.
+3. **R-LIM names the load level** (with the Orchestrator's optional load levels).
+   - **The template now reads** "one loading condition: the model's own load level", or "…the model's loads scaled by <m>". It's taken from `grid_result.request.load_level`, and a missing value means as modelled.
+   - **`must_cover`:** "one snapshot at the stated load level" replaces "one snapshot, not peak load", which was wrong on the 8500, whose default load *is* its peak case.
+4. **C04 (Agent 4) is now a plausibility check (0.8–1.2 pu),** so a real but severe service voltage no longer raises a warning, and **C-2 no longer lowers confidence** for it. Severity is weighed under F-A7. No Agent 5 change.
+5. **Observed (stand-in, 8500):** with real ratings and no warnings, nothing rules out **high** confidence, even when the verdict rests largely on service-level violations, whose model is weaker (full-kVA windings, balanced loads, no service transformer for the charger). *Tentative:* a rule capping confidence in that case. Not decided. *(Live, 2026-11-22: the as-modelled 8500 case gave high; an earlier live run of the same case gave limited. Overview §7.6.)*
+6. **Tests:** updated for the R-LIM wording and the new fields. The full suite passes (555).
+
+## 17. Change 2026-11-22: `nearest_station` removed (with Agent 2's removal)
+
+- **The reserved `nearest_station` field is removed** from `InterpretationResult`, with anything that set, checked or described it (schema, prompt text, tests). It was to be fed by Agent 2's coordinates, and Agent 2 was removed (Orchestrator contract §2.2; `claude/Agent2_Removal_Plan.md`).
+- **`followup_request` is unchanged.** D4 now covers it alone.
+- **R-LIM keeps** "distance to existing stations was not evaluated": still true.
+- **The last version with the field** is at git tag `agent2-stub-v0.1`.
+- **Tests:** Agent 5's tests updated; the full suite passes (544 after the whole Agent 2 removal).

@@ -18,7 +18,8 @@ from pydantic import ValidationError
 from agent3.settings import load_settings
 from agent3.models import PROCEDURE_VERSION, ChargerSpec, GridFacts, GridRequest, GridResult, Limits, Snapshot
 from agent3.compare import build_comparison
-from agent3.runner import AgentRun, ToolCallRecord, preflight_model, run_grid_agent, run_loop, submit_tool_spec
+from agent3.runner import (AgentRun, ToolCallRecord, bus_preflight, preflight_model, run_grid_agent, run_loop,
+                           submit_tool_spec)
 from agent3.testing import checklist as CL
 from agent3.testing.replay import ReplayServer, dump_folder
 from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn
@@ -69,7 +70,7 @@ def test_invalid_submissions_stop_at_the_attempt_limit():
 
 def test_invalid_then_valid_is_accepted_and_counted():
     run, log = loop(InvalidThenValid())
-    assert run.result.status == "bus_not_found" and run.result.submission_attempts == 2
+    assert run.result.status == "compile_failed" and run.result.submission_attempts == 2
     assert any(k == "submit_invalid" for k, _ in log)
 
 
@@ -122,6 +123,99 @@ def test_preflight_outside_roots(tmp_path):
 @needs_feeder
 def test_preflight_passes_on_123_bus():
     assert preflight_model(req(), S) is None
+
+
+# ---------------------------------------------------------------- the bus preflight (code, before any LLM call)
+
+PREFLIGHT_TOOLS = ["compile_opendss_file", "get_model_summary_records", "get_buses_records"]
+
+
+def _transcript_kinds(run) -> list[str]:
+    lines = (run.run_dir / "transcript.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line)["kind"] for line in lines if line.strip()]
+
+
+@needs_feeder
+@pytest.mark.parametrize("bus, status, reason", [
+    ("999", "bus_not_found", "bus '999' not found among 132 buses"),
+    ("26", "phase_mismatch", "bus '26' has nodes [1, 3]; a 3-phase charger needs 1, 2, 3"),
+])
+def test_bus_preflight_stops_before_any_llm_call(bus, status, reason):
+    llm = NeverSubmits()
+    run = asyncio.run(run_grid_agent(req(bus=bus), S, llm=llm))
+    r = run.result
+    assert (r.status, r.failed_stage, r.reason) == (status, "bus_check", reason)
+    assert llm.calls == 0 and r.submission_attempts == 0 and r.tool_calls_used == 0
+    # nothing solved or added: the only calls are the preflight's three
+    assert [c.name for c in run.tool_calls] == PREFLIGHT_TOOLS
+    assert all(c.n == 0 and c.note.startswith("preflight") for c in run.tool_calls)
+    kinds = _transcript_kinds(run)
+    assert "ai" not in kinds and kinds.count("preflight_tool") == 3 and kinds[-1] == "preflight"
+
+
+@needs_feeder
+def test_bus_preflight_passes_bus_60_and_the_llm_starts():
+    llm = NeverSubmits()
+    run = asyncio.run(run_grid_agent(req(bus="60"), S, llm=llm))
+    assert llm.calls == 2 and run.result.failed_stage == "agent_loop"  # the LLM ran (and never submitted)
+    assert [c.name for c in run.tool_calls] == PREFLIGHT_TOOLS
+    kinds = _transcript_kinds(run)
+    assert "preflight" not in kinds and kinds.count("preflight_tool") == 3 and "ai" in kinds
+
+
+class _FakeTool:
+    """Replies in order; the last reply repeats. An exception reply is raised."""
+    def __init__(self, name, replies):
+        self.name, self.replies, self.calls = name, list(replies), 0
+
+    async def ainvoke(self, call):
+        self.calls += 1
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+_OK = {"compile_opendss_file": '{"success": true, "payload": "compiled"}',
+       "get_model_summary_records": '{"success": true, "payload": {"buses": 1}}',
+       "get_buses_records": json.dumps({"success": True, "payload": {"name": ["60"], "nodes": [[1, 2, 3]],
+                                                                     "kv_base": [2.4]}})}
+_FAIL = '{"success": false, "error": "boom"}'
+
+
+def _bus_preflight(bus="60", **replies):
+    tools = {n: _FakeTool(n, replies.get(n, [ok])) for n, ok in _OK.items()}
+    stop, calls = asyncio.run(bus_preflight(req(bus=bus), tools, lambda k, d: None))
+    return stop, calls, tools
+
+
+def test_bus_preflight_retries_a_failed_call_once():
+    stop, calls, tools = _bus_preflight(get_buses_records=[_FAIL, _OK["get_buses_records"]])
+    assert stop is None and tools["get_buses_records"].calls == 2
+    assert [(c.name, c.ok) for c in calls][-2:] == [("get_buses_records", False), ("get_buses_records", True)]
+
+
+@pytest.mark.parametrize("tool, status, stage", [
+    ("compile_opendss_file", "compile_failed", "compile"),
+    ("get_model_summary_records", "compile_failed", "compile"),
+    ("get_buses_records", "unexpected_error", "bus_check"),
+])
+@pytest.mark.parametrize("failure", [_FAIL, RuntimeError("boom")])
+def test_bus_preflight_stops_when_a_call_fails_twice(tool, status, stage, failure):
+    stop, _, tools = _bus_preflight(**{tool: [failure]})
+    assert stop[:2] == (status, stage) and stop[2].startswith(f"{tool} failed 2 times: ") and "boom" in stop[2]
+    assert tools[tool].calls == 2
+
+
+def test_bus_preflight_zero_buses_is_model_not_found():
+    stop, _, tools = _bus_preflight(get_model_summary_records=['{"success": true, "payload": {"buses": 0}}'])
+    assert stop[:2] == ("model_not_found", "compile") and tools["get_buses_records"].calls == 0
+
+
+def test_bus_preflight_bus_name_is_case_insensitive():
+    buses = json.dumps({"success": True, "payload": {"name": ["Bus7"], "nodes": [[1, 2, 3]], "kv_base": [2.4]}})
+    stop, _, _ = _bus_preflight(bus="bus7", get_buses_records=[buses])
+    assert stop is None
 
 
 # ---------------------------------------------------------------- submit tool + provider format
@@ -215,10 +309,21 @@ def test_checklist_allows_fixing_the_charger(good_run):
     assert not _fails(CL.check_ok_case("ok_600", ok), "K10")
 
 
-def test_checklist_catches_wrong_status_and_solve_before_bus_check(good_run):
+def test_checklist_catches_wrong_status_and_a_run_past_the_preflight(good_run):
     bad = copy.deepcopy(good_run)
     rows = CL.check_fail_case("bad_bus", bad)  # an ok run checked as if it were the bad-bus case
-    assert _fails(rows, "F01") and _fails(rows, "F02") and _fails(rows, "F05")
+    assert _fails(rows, "F01") and _fails(rows, "F02")
+    f05 = _fails(rows, "F05")
+    assert f05 and "solve_snapshot" in f05[0][3] and "LLM turn(s)" in f05[0][3]
+
+
+def test_the_llm_cannot_submit_a_bus_check_failure():
+    """The bus check is code's: the LLM's schema has no bus_not_found / phase_mismatch / bus_check."""
+    from agent3.models import AgentSubmission
+    for status, stage in (("bus_not_found", "bus_check"), ("phase_mismatch", "bus_check"),
+                          ("compile_failed", "bus_check")):
+        with pytest.raises(ValidationError):
+            AgentSubmission.model_validate({"status": status, "failed_stage": stage, "reason": "x"})
 
 
 def test_checklist_reset_catches_different_baselines(good_run):
