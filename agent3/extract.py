@@ -26,11 +26,13 @@ from agent3.artifacts import (
     BASELINE_SOLVED, WITH_CHARGER_SOLVED, ArtifactStore, payload, row_count,
 )
 from agent3.models import (
-    AgentSubmission, ArtifactRef, Caveat, GridFacts, GridRequest, LargestDropInput, Limits, RunFacts,
+    DEFAULT_PRIMARY_MAX_KV_LL, DEFAULT_SERVICE_MAX_KV_LL,
+    AgentSubmission, ArtifactRef, Caveat, GridFacts, GridRequest, LargestDropInput, Level, Limits, RunFacts,
     SnapshotPointers,
 )
 
 SOLVE_DEFAULT_MAX_ITERATIONS = 15  # solve_snapshot's own default, used when no argument was passed
+SOLVE_DEFAULT_MAX_CONTROL_ITER = 10  # likewise; used only if the solve doesn't report max_control_iterations
 
 SNAPSHOT_TOOLS = {
     "solve": "solve_snapshot",
@@ -105,6 +107,46 @@ def voltage_violation_values(p: dict, lim: Limits) -> list[tuple[str, str, float
                 if (kind == "undervoltage" and v < lim.v_min_pu) or (kind == "overvoltage" and v > lim.v_max_pu):
                     out.append((f"{bus}.{col[4:]}", kind, v))
     return out
+
+
+LEVEL_REL_TOL = 1e-9  # kv_base x sqrt(3) is rounded: a bus exactly on a boundary kV must not flip level
+
+
+def bus_kv_base_map(p: Optional[dict]) -> dict[str, Optional[float]]:
+    """get_buses_records -> {bus name (lower case): kv_base (line-to-neutral), or None if missing/not a number}."""
+    out: dict[str, Optional[float]] = {}
+    if not p:
+        return out
+    for name, kv in zip(p.get("name", []) or [], p.get("kv_base", []) or []):
+        try:
+            out[str(name).lower()] = float(kv)
+        except (TypeError, ValueError):
+            out[str(name).lower()] = None
+    return out
+
+
+def classify_level(kv_base_ln: Optional[float], service_max_kv_ll: float = DEFAULT_SERVICE_MAX_KV_LL,
+                   primary_max_kv_ll: float = DEFAULT_PRIMARY_MAX_KV_LL) -> Level:
+    """Voltage level of a bus from its kv_base (line-to-neutral), by ANSI C84.1 system-voltage class.
+
+    line-to-line kV = kv_base x sqrt(3). <= service_max: 'service' (low voltage); above it and below
+    primary_max: 'primary' (medium voltage); >= primary_max: 'not_assessed' (high voltage and above).
+    kv_base missing, not finite or <= 0: 'unknown'."""
+    if kv_base_ln is None or not math.isfinite(kv_base_ln) or kv_base_ln <= 0:
+        return "unknown"
+    kv_ll = kv_base_ln * math.sqrt(3)
+    if kv_ll <= service_max_kv_ll * (1 + LEVEL_REL_TOL):
+        return "service"
+    if kv_ll >= primary_max_kv_ll * (1 - LEVEL_REL_TOL):
+        return "not_assessed"
+    return "primary"
+
+
+def node_level(node: str, kv_by_bus: dict[str, Optional[float]], service_max_kv_ll: float = DEFAULT_SERVICE_MAX_KV_LL,
+               primary_max_kv_ll: float = DEFAULT_PRIMARY_MAX_KV_LL) -> Level:
+    """Level of a '<bus>.<k>' node; a bus missing from the buses table is 'unknown'."""
+    bus = node.rsplit(".", 1)[0].lower()
+    return classify_level(kv_by_bus.get(bus), service_max_kv_ll, primary_max_kv_ll)
 
 
 def element_loadings(records: dict, terminal1_only: frozenset = frozenset()) -> dict[str, float]:
@@ -330,8 +372,10 @@ def limit_mismatches(a: dict, lim: Limits) -> list[str]:
     return out
 
 
-def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest) -> list[str]:
-    """Every problem with the pointers, as messages for the LLM. Empty list = all good."""
+def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, max_control_iter: int) -> list[str]:
+    """Every problem with the pointers, as messages for the LLM. Empty list = all good.
+    `max_control_iter` is the configured solver setting (AGENT3_MAX_CONTROL_ITER): every solve pointed to
+    must have been called with exactly that value."""
     errs: list[str] = []
 
     def art(where: str, art_id: str, tool: str, cls: Optional[str] = None) -> Optional[dict]:
@@ -374,6 +418,16 @@ def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest)
                         "regulator and capacitor names to read the snapshot)")
         want = SNAPSHOT_STATE[which]
         solve = art(f"{which}.solve", sp.solve, "solve_snapshot")
+        if solve is not None:
+            given = solve["args"].get("max_control_iter")
+            if given is None:
+                errs.append(f"{which}.solve: {solve['id']} was called without max_control_iter; every solve_snapshot "
+                            f"must pass max_control_iter={max_control_iter}. Solve again with it and point to that call")
+                solve = None
+            elif not _same_number(given, max_control_iter):
+                errs.append(f"{which}.solve: {solve['id']} used max_control_iter={given!r}, but the setting is "
+                            f"{max_control_iter}; solve again with max_control_iter={max_control_iter} and point to that call")
+                solve = None
         if solve is not None and solve["state"] != want:
             errs.append(f"{which}.solve: {sp.solve} gave the state '{store.labels.get(sp.solve, solve['state'])}', "
                         f"not '{want}'; point to the converged {which.replace('_', ' ')} solve")
@@ -485,6 +539,10 @@ def _charger_mismatches(a: dict, req: GridRequest, buses_art: Optional[dict]) ->
     raw = _first(p.get("conn"))
     if str(raw).lower() != "wye":
         out.append(f"{pre} conn {raw!r}, but it must be 'wye'; fix the charger with edit_element")
+    raw = _first(p.get("status"))   # read back as ['fixed'] (an existing load reads ['variable'])
+    if str(raw).lower() != "fixed":
+        out.append(f"{pre} status {raw!r}, but it must be 'fixed' (not scaled by the load multiplier); "
+                   "fix the charger with edit_element")
     return out
 
 
@@ -506,8 +564,12 @@ class Extraction:
 
 
 def _snapshot(sp: SnapshotPointers, store: ArtifactStore, req: GridRequest, regs: list[str],
-              caps: list[str], which: str) -> tuple[dict, list[str]]:
-    """One Snapshot (as a dict) from its pointers, plus the transformers whose secondary isn't trusted."""
+              caps: list[str], which: str, kv_by_bus: dict[str, Optional[float]],
+              service_max_kv_ll: float, primary_max_kv_ll: float) -> tuple[dict, list[str]]:
+    """One Snapshot (as a dict) from its pointers, plus the transformers whose secondary isn't trusted.
+
+    Each voltage-violation node gets the level of its bus (from kv_by_bus); nodes at 'not_assessed' buses go
+    to voltage_not_assessed, the rest to voltage_violations."""
     lim = req.limits
     summ = summary_values(payload(store.get(sp.summary)))
     loading = payload(store.get(sp.loading))["records"]
@@ -530,8 +592,11 @@ def _snapshot(sp: SnapshotPointers, store: ArtifactStore, req: GridRequest, regs
         a = store.get(cap_id)
         by_name[str(a["args"].get("element_name", "")).lower()] = a
     cap_states = {c: parse_states(_first(payload(by_name[c.lower()])["states"])) for c in caps}
+    leveled = [{"node": n, "kind": k, "value_pu": v,
+                "level": node_level(n, kv_by_bus, service_max_kv_ll, primary_max_kv_ll)} for n, k, v in volt]
     snap = dict(summ, charger_bus_v_pu=v_bus,
-                voltage_violations=[{"node": n, "kind": k, "value_pu": v} for n, k, v in volt],
+                voltage_violations=[x for x in leveled if x["level"] != "not_assessed"],
+                voltage_not_assessed=[x for x in leveled if x["level"] == "not_assessed"],
                 thermal_violations=[{"element": e, "loading_pct": v} for e, v in therm.items()],
                 regulator_taps=taps, capacitor_states=cap_states)
     return snap, untrusted
@@ -575,8 +640,13 @@ def _one_line(s: str, n: int = 600) -> str:
     return " ".join(str(s).split())[:n]
 
 
-def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, procedure_version: str) -> Extraction:
-    """Build GridFacts from the pointed artifacts (call after check_pointers found nothing)."""
+def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, procedure_version: str,
+            service_max_kv_ll: float = DEFAULT_SERVICE_MAX_KV_LL,
+            primary_max_kv_ll: float = DEFAULT_PRIMARY_MAX_KV_LL) -> Extraction:
+    """Build GridFacts from the pointed artifacts (call after check_pointers found nothing).
+
+    The two kV boundaries (line-to-line) classify each voltage-violation node's bus into a level
+    (AGENT3_SERVICE_MAX_KV_LL, AGENT3_PRIMARY_MAX_KV_LL; the runner passes the settings)."""
     out = Extraction(refs=_refs(sub, store))
     lim = req.limits
     problems: list[str] = []
@@ -585,6 +655,7 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
     # --- feeder look-ups and run facts ---
     regs: list[str] = []
     caps: list[str] = []
+    kv_by_bus: dict[str, Optional[float]] = {}
     rf: dict[str, Any] = dict(procedure_version=procedure_version, control_mode="Static",
                               recovery_actions=[r.model_dump() for r in sub.recovery_actions])
     code_cavs: list[Caveat] = []
@@ -599,6 +670,7 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
         if f is not None and f.pd_elements:
             caps = capacitor_names(payload(get(f.pd_elements)))
         if f is not None and f.buses:
+            kv_by_bus = bus_kv_base_map(payload(get(f.buses)))
             row = bus_row(payload(get(f.buses)), req.bus)
             if row is not None:
                 rf.update(bus_nodes=[int(n) for n in row["nodes"]], bus_kv_base_ln=float(row["kv_base"]),
@@ -622,12 +694,17 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
             sp_payload = payload(solve)
             rf[f"{prefix}_converged"] = bool(sp_payload["converged"])
             rf[f"{prefix}_max_iterations"] = int(solve["args"].get("max_iterations", SOLVE_DEFAULT_MAX_ITERATIONS))
+            mci = sp_payload.get("max_control_iterations")  # the limit the solve itself reports
+            if mci is None:
+                mci = solve["args"].get("max_control_iter", SOLVE_DEFAULT_MAX_CONTROL_ITER)
+            rf[f"{prefix}_max_control_iter"] = int(mci)
             word = "baseline" if which == "baseline" else "with-charger run"
             c = controls_caveat(solve, word)
             if c:
                 code_cavs.append(c)
             code_cavs += tap_limit_caveats(get(sp.transformers), regs, word)
-            snaps[which], untrusted[which] = _snapshot(sp, store, req, regs, caps, which)
+            snaps[which], untrusted[which] = _snapshot(sp, store, req, regs, caps, which, kv_by_bus,
+                                                       service_max_kv_ll, primary_max_kv_ll)
         except Exception as e:
             problems.append(f"{which}: {type(e).__name__}: {e}")
 
@@ -654,6 +731,14 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
     for e, whiches in names.items():
         code_cavs.append(_cv("other", f"Secondary loading not trusted: no winding kV (kvs) for {e} in the "
                                       f"{' and '.join(whiches)} transformers table, so only its Terminal1 loading is used."))
+
+    # --- voltage violations at buses whose level is unknown (kv_base missing or 0) ---
+    unknown = {w: sum(1 for v in s["voltage_violations"] if v["level"] == "unknown") for w, s in snaps.items()}
+    if any(unknown.values()):
+        parts = ", ".join(f"{n} in the {w.replace('_', ' ')} snapshot" for w, n in unknown.items() if n)
+        code_cavs.append(_cv("other", f"{sum(unknown.values())} voltage violation node value(s) are at buses whose "
+                                      f"voltage level is unknown (kv_base missing or 0): {parts}. They are assessed "
+                                      "against the study's limits, but their level could not be determined."))
 
     # --- largest voltage drop ---
     drop = None

@@ -16,7 +16,8 @@ Run from the project root:
 committed, e.g. the test fixtures). Without it the text is saved exactly as the runner receives it.
 --feeder (default AGENT3_TEST_FEEDER) and --bus (default 60) pick another feeder and charger bus.
 A solve that doesn't converge is retried with max_iterations 50, then 100 (SKILL.md's rule); a feeder
-whose first solve converges (the 123-bus) gives exactly the same calls as before.
+whose first solve converges (the 123-bus) gives exactly the same calls as before. Every solve passes
+max_control_iter=AGENT3_MAX_CONTROL_ITER (default 100), as SKILL.md v0.3.3 does.
 """
 
 from __future__ import annotations
@@ -118,15 +119,17 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
         print(f"bus {bus}: kv_base(LN)={kv_ln} -> charger kV={kv_ll}; capacitors={caps}", flush=True)
 
         async def solve() -> None:
-            """solve_snapshot, then SKILL.md's retries (50, 100) only if it didn't converge."""
-            text = await call("solve_snapshot")
+            """solve_snapshot, then SKILL.md's retries (50, 100) only if it didn't converge; every call with
+            max_control_iter=AGENT3_MAX_CONTROL_ITER, as SKILL.md (v0.3.3) says."""
+            mci = settings.max_control_iter
+            text = await call("solve_snapshot", max_control_iter=mci)
             for max_it in (50, 100):
                 try:
                     if json.loads(text)["payload"].get("converged"):
                         return
                 except (ValueError, KeyError, TypeError, AttributeError):
                     return  # not a normal solve result: keep it as is, no retry
-                text = await call("solve_snapshot", max_iterations=max_it)
+                text = await call("solve_snapshot", max_iterations=max_it, max_control_iter=mci)
 
         # b. readings BEFORE any solve
         await call("get_results_summary_records")
@@ -140,7 +143,7 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
         await call("is_element_in_model", element_class="load", element_name=charger)
         await call("add_element", element_class="load", element_name=charger,
                    properties={"bus1": f"{bus}.1.2.3", "phases": 3, "kV": kv_ll, "kW": kw,
-                               "pf": 1.0, "model": 1, "conn": "wye"})
+                               "pf": 1.0, "model": 1, "conn": "wye", "status": "fixed"})
 
         # e. readings AFTER add_element, BEFORE solving (stale-state behaviour)
         await call("get_results_summary_records")

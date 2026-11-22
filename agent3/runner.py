@@ -217,12 +217,16 @@ def _failure(request, status, stage, reason, settings, n_calls=0, n_submits=0, l
     )
 
 
-def _first_message(request: GridRequest, max_tool_calls: int) -> str:
+def _first_message(request: GridRequest, max_tool_calls: int, max_control_iter: Optional[int] = None) -> str:
+    solver = ("" if max_control_iter is None else
+              f"Solver setting for this run: max_control_iter={max_control_iter} on every solve_snapshot call.\n\n")
     return (
         "Run the EV charger grid study for this GridRequest, following your procedure exactly. "
         "Finish by calling submit_result.\n\n"
         f"Tool-call budget for this run: {max_tool_calls} calls in total, including submit_result.\n\n"
-        "GridRequest:\n" + request.model_dump_json(indent=2)
+        + solver +
+        # load_level is for tracing only: Agent 3 doesn't act on it, so its LLM doesn't see it
+        "GridRequest:\n" + request.model_dump_json(indent=2, exclude={"load_level"})
     )
 
 
@@ -249,7 +253,7 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
     version = skill_version(skill_text)
     model = llm.bind_tools(list(tools) + [read_tool_spec(settings.read_default_rows, settings.read_max_rows),
                                           submit_tool_spec()])
-    messages = [SystemMessage(content=skill_text), HumanMessage(content=_first_message(request, settings.max_tool_calls))]
+    messages = [SystemMessage(content=skill_text), HumanMessage(content=_first_message(request, settings.max_tool_calls, settings.max_control_iter))]
     store = ArtifactStore(run_dir=run_dir, ref_base=ref_base)
     run = AgentRun(result=None, store=store)  # type: ignore[arg-type]
     n_calls = n_submits = failed_submits = 0
@@ -301,11 +305,12 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                     errors = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())
                     kind = "schema"
                 if sub is not None:
-                    pointer_errors = check_pointers(sub, store, request)
+                    pointer_errors = check_pointers(sub, store, request, settings.max_control_iter)
                     if pointer_errors:
                         errors, kind = "; ".join(pointer_errors), "pointers"
                     else:
-                        ext = extract(sub, store, request, version)
+                        ext = extract(sub, store, request, version, settings.service_max_kv_ll,
+                                      settings.primary_max_kv_ll)
                         if ext.note_errors and ext.problem is None:
                             errors, kind = "; ".join(ext.note_errors), "caveat_notes"
                 if errors is not None:
@@ -374,7 +379,10 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
             art = store.record(n_calls, tc["name"], args, text, force_failed=failed_call)
             ctx = ViewContext(bus=request.bus, limits=request.limits, worst_n=settings.view_worst_n,
                               threshold_chars=settings.view_threshold_chars,
-                              regcontrols=store.latest("get_regcontrols_records"))
+                              regcontrols=store.latest("get_regcontrols_records"),
+                              buses=store.latest("get_buses_records"),
+                              service_max_kv_ll=settings.service_max_kv_ll,
+                              primary_max_kv_ll=settings.primary_max_kv_ll)
             sent = views.message(art, store.labels[art["id"]], call_caveats(art, store), ctx)
             reply(tc, tc["name"], sent)
             run.tool_calls.append(ToolCallRecord(n_calls, tc["name"], args, art["ok"], len(text),

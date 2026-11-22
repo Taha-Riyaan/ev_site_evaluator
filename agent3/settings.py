@@ -9,10 +9,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
 import config
+from agent3.models import DEFAULT_PRIMARY_MAX_KV_LL, DEFAULT_SERVICE_MAX_KV_LL
 from config import FlowSettings
 
 
@@ -30,6 +31,11 @@ class Agent3Settings(FlowSettings):
     max_attempts: int = Field(  # shared counter: failed submissions count here too
         default=3, validation_alias="AGENT3_MAX_ATTEMPTS"
     )
+    max_control_iter: int = Field(  # passed to every solve_snapshot; stated to the LLM in the first message
+        default=100, ge=1, validation_alias="AGENT3_MAX_CONTROL_ITER",
+        description="max_control_iter for every solve_snapshot (OpenDSS's own default is 10). Placeholder; "
+        "precedent: the IEEE 9500-node master (ieee9500_base.dss) sets 'maxiter=1000 maxcontroliter=100'.",
+    )
     # --- The wrapper (v0.3.0). Placeholder values, chosen by convention ---
     view_threshold_chars: int = Field(  # other tools: full text up to this size, else the generic view
         default=8000, validation_alias="AGENT3_VIEW_THRESHOLD_CHARS"
@@ -38,12 +44,32 @@ class Agent3Settings(FlowSettings):
     read_default_rows: int = Field(default=20, validation_alias="AGENT3_READ_DEFAULT_ROWS")
     read_max_rows: int = Field(default=100, validation_alias="AGENT3_READ_MAX_ROWS")
 
+    # --- Voltage levels (ANSI C84.1 system-voltage classes), by line-to-line kV = kv_base x sqrt(3) ---
+    service_max_kv_ll: float = Field(
+        default=DEFAULT_SERVICE_MAX_KV_LL, validation_alias="AGENT3_SERVICE_MAX_KV_LL",
+        description="Buses at or below this line-to-line kV are 'service' level (ANSI C84.1 low voltage, up to 1 kV; "
+        "limits: Range A at the service point).",
+    )
+    primary_max_kv_ll: float = Field(
+        default=DEFAULT_PRIMARY_MAX_KV_LL, validation_alias="AGENT3_PRIMARY_MAX_KV_LL",
+        description="Buses above the service boundary and strictly below this line-to-line kV are 'primary' level "
+        "(ANSI C84.1 medium voltage, 1 to 100 kV; NY DPS criteria). At or above it: high voltage and above, "
+        "'not_assessed' (outside a distribution study).",
+    )
+
     skill_path: Path = Field(
         default=Path(__file__).resolve().parent / "SKILL.md", validation_alias="AGENT3_SKILL_PATH"
     )
 
     # --- Testing: the IEEE 123-bus master file used by testing/checklist.py ---
     test_feeder: Optional[Path] = Field(default=None, validation_alias="AGENT3_TEST_FEEDER")
+
+    @model_validator(mode="after")
+    def _level_boundaries_in_order(self) -> "Agent3Settings":
+        if not 0 < self.service_max_kv_ll < self.primary_max_kv_ll:
+            raise ValueError(f"need 0 < AGENT3_SERVICE_MAX_KV_LL ({self.service_max_kv_ll}) "
+                             f"< AGENT3_PRIMARY_MAX_KV_LL ({self.primary_max_kv_ll})")
+        return self
 
     @field_validator("skill_path", "test_feeder")
     @classmethod

@@ -46,6 +46,11 @@ class EvaluationRequest(_Strict):
         default=None, description="developer mode only: the feeder's master .dss file. Default: FLOW_DEFAULT_MODEL_FILE.")
     demo_location: Optional[str] = Field(default=None, description="demo mode: a name from the demo table.")
     station_profile: StationProfile
+    load_levels: Literal["as_modelled", "standard"] = Field(
+        default="as_modelled",
+        description="Either mode. 'as_modelled': one study at the model's own load level. 'standard': three "
+                    "independent studies, as modelled and with the model's loads scaled by 0.7 and 0.4 "
+                    "(agent1/load_levels.py: LEVEL_SETS).")
 
     @model_validator(mode="after")
     def _fields_match_mode(self) -> "EvaluationRequest":

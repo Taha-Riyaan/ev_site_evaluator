@@ -3,7 +3,7 @@
   "failed_stage": null,
   "reason": null,
   "run_facts": {
-    "procedure_version": "0.3.1",
+    "procedure_version": "0.3.3",
     "bus_nodes": [
       1,
       2,
@@ -15,6 +15,8 @@
     "control_mode": "Static",
     "baseline_max_iterations": 15,
     "charger_max_iterations": 15,
+    "baseline_max_control_iter": 100,
+    "charger_max_control_iter": 100,
     "baseline_converged": true,
     "charger_converged": true,
     "charger_confirmed_in_model": true,
@@ -33,6 +35,7 @@
       "3": 0.9988839974218265
     },
     "voltage_violations": [],
+    "voltage_not_assessed": [],
     "thermal_violations": [
       {
         "element": "line.l115",
@@ -95,49 +98,59 @@
       {
         "node": "150r.1",
         "kind": "overvoltage",
-        "value_pu": 1.0562301269121597
+        "value_pu": 1.0562301269121597,
+        "level": "primary"
       },
       {
         "node": "150r.2",
         "kind": "overvoltage",
-        "value_pu": 1.0562380800731714
+        "value_pu": 1.0562380800731714,
+        "level": "primary"
       },
       {
         "node": "150r.3",
         "kind": "overvoltage",
-        "value_pu": 1.056236106095082
+        "value_pu": 1.056236106095082,
+        "level": "primary"
       },
       {
         "node": "149.1",
         "kind": "overvoltage",
-        "value_pu": 1.0562297034139843
+        "value_pu": 1.0562297034139843,
+        "level": "primary"
       },
       {
         "node": "149.2",
         "kind": "overvoltage",
-        "value_pu": 1.0562377492627042
+        "value_pu": 1.0562377492627042,
+        "level": "primary"
       },
       {
         "node": "149.3",
         "kind": "overvoltage",
-        "value_pu": 1.0562357337336965
+        "value_pu": 1.0562357337336965,
+        "level": "primary"
       },
       {
         "node": "1.2",
         "kind": "overvoltage",
-        "value_pu": 1.05028137035982
+        "value_pu": 1.05028137035982,
+        "level": "primary"
       },
       {
         "node": "2.2",
         "kind": "overvoltage",
-        "value_pu": 1.0500618292156896
+        "value_pu": 1.0500618292156896,
+        "level": "primary"
       },
       {
         "node": "83.2",
         "kind": "overvoltage",
-        "value_pu": 1.0510303316798486
+        "value_pu": 1.0510303316798486,
+        "level": "primary"
       }
     ],
+    "voltage_not_assessed": [],
     "thermal_violations": [
       {
         "element": "transformer.reg1a",
@@ -440,153 +453,181 @@
         "thermal": 5
       }
     },
+    "violation_counts_by_level": {
+      "primary": {
+        "new": {
+          "overvoltage": 9
+        }
+      }
+    },
     "violation_table": [
       {
         "element": "150r.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562380800731714,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "149.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562377492627042,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "150r.3",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.056236106095082,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "149.3",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562357337336965,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "150r.1",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562301269121597,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "149.1",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562297034139843,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "83.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0510303316798486,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "1.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.05028137035982,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "2.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0500618292156896,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "line.l116",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 193.64130362918598,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.sw2",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 193.64121117200648,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l52",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 189.17951359537028,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l53",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 184.71576719168223,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l58",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 182.5849983013801,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l55",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 182.5849906857122,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "transformer.reg1a",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 147.35008995096578,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l115",
         "kind": "thermal",
         "baseline_value": 157.8598929480138,
         "with_charger_value": 266.2150796390475,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.sw1",
         "kind": "thermal",
         "baseline_value": 157.85973158597375,
         "with_charger_value": 266.214939494593,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l3",
         "kind": "thermal",
         "baseline_value": 153.3409969072237,
         "with_charger_value": 261.7987566455802,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l7",
         "kind": "thermal",
         "baseline_value": 151.0633522017086,
         "with_charger_value": 259.5660464666224,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l10",
         "kind": "thermal",
         "baseline_value": 139.51541056363135,
         "with_charger_value": 248.2727734128562,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       }
     ]
   },
@@ -606,7 +647,8 @@
       "v_max_pu": 1.05,
       "thermal_limit_pct": 100.0,
       "current_limit_type": "norm_amps"
-    }
+    },
+    "load_level": null
   },
   "tool_calls_used": 30,
   "submission_attempts": 1,

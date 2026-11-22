@@ -2,7 +2,7 @@
 name: ev-charger-grid-study
 description: Run a baseline-versus-charger power-flow study for one EV charger at one bus of an OpenDSS feeder using the PowerMCP OpenDSS tools, and report it through submit_result by pointing to the saved tool results. Use for Agent 3 (Grid Agent) of the EV charging siting system.
 metadata:
-  version: "0.3.1"
+  version: "0.3.3"
   owner: Taha Riyaan
   scope: prototype (3-phase charger, constant power, pf 1.0, snapshot, built-in feeder load)
 ---
@@ -29,7 +29,7 @@ You **report facts**. You do not judge whether the site is good or whether the r
 3. **Use the small tools.** Use only the tools named in the steps below, plus `read_artifact`. Do not call the angle tables, element voltage/current tables, per-element power or loss tables, LL or smart voltage tables, or the plot tools. **`read_artifact(id, filter)` is for targeted look-ups only** (e.g. one bus, or the rows over a limit), when a view doesn't show what you need. It counts as a tool call.
 4. **Pass the limits explicitly** from the request every time: `v_min_pu` and `v_max_pu` on the voltage violation tool, `current_limit_type="norm_amps"` on the loading tool. Voltages are line-to-neutral (LN), in per unit.
 5. **Problems that already exist are information, not failure.** If the baseline already has violations, carry on.
-6. **At most 3 attempts per problem.** After the third failed attempt, stop and submit the matching failure status. Record every retry in `recovery_actions`.
+6. **At most 3 attempts per problem.** After the third failed attempt, stop and submit the matching failure status. Record every retry in `recovery_actions`, with the call as made (e.g. `solve_snapshot(max_iterations=50, max_control_iter=<M>)`).
 7. **Anything unexpected** that these steps don't cover: stop and submit `status="unexpected_error"` with the stage and a one-line reason. Do not improvise.
 8. **Budget: the tool-call budget given in the request** (it includes `submit_result`, and `read_artifact` counts too). A normal run uses about 22 calls plus 2 per capacitor, plus 1 per solve retry; check the capacitor count in step 2 against the budget. Don't repeat calls whose results you already have.
 9. **Copy the headline numbers exactly as the results summary gives them.** Never round, truncate or reformat them: code compares every digit.
@@ -53,8 +53,8 @@ You **report facts**. You do not judge whether the site is good or whether the r
 - Call `get_pd_elements_records` (`feeder.pd_elements`). Its view lists the capacitor names.
 
 ### 3. Solve the baseline
-- Call `solve_snapshot()` with defaults (Static control, `max_iterations` 15, `max_control_iter` 10).
-- If `converged` is false or the call fails: retry with `solve_snapshot(max_iterations=50)`, then `solve_snapshot(max_iterations=100)`. If still not converged: submit `base_not_converged` (stage `baseline`).
+- Call `solve_snapshot(max_control_iter=<M>)`, where `<M>` is the `max_control_iter` given in the request message (the solver setting). Leave the other arguments at their defaults (Static control, `max_iterations` 15). **Pass `max_control_iter=<M>` on every `solve_snapshot` call, retries included.**
+- If `converged` is false or the call fails: retry with `solve_snapshot(max_iterations=50, max_control_iter=<M>)`, then `solve_snapshot(max_iterations=100, max_control_iter=<M>)`. If still not converged: submit `base_not_converged` (stage `baseline`).
 - The converged solve is `baseline.solve`. If it hit the control-iteration limit, code raises `controls_not_settled`.
 - If a reading returns "No snapshot solution; call solve_opendss_snapshot", the tool to call is `solve_snapshot`.
 
@@ -70,16 +70,16 @@ After the converged solve, make these calls and note each ID (they must all be i
 ### 5. Add the charger
 - Name: `request.charger.name`, or if it's missing, `ev_charger_<bus>`.
 - Call `is_element_in_model(element_class="load", element_name=<name>)`. If it already exists, add `_2` (then `_3`, …) until it's free. Add a `charger_name_changed` caveat.
-- Call `add_element(element_class="load", element_name=<name>, properties={"bus1": "<bus>.1.2.3", "phases": 3, "kV": <kv_base × √3>, "kW": <charger.kw>, "pf": <charger.power_factor>, "model": 1, "conn": "wye"})`.
+- Call `add_element(element_class="load", element_name=<name>, properties={"bus1": "<bus>.1.2.3", "phases": 3, "kV": <kv_base × √3>, "kW": <charger.kw>, "pf": <charger.power_factor>, "model": 1, "conn": "wye", "status": "fixed"})`. `status="fixed"` means the circuit's load multiplier does not scale the charger.
 - On error: correct the properties and try again (up to 3 attempts), then `charger_add_failed` (stage `charger_add`). Include the baseline.
 
 ### 6. Confirm the charger is in the model
-- Call `is_element_in_model` (must be true), then `get_element_data(element_class="load", element_name=<name>)`. Check `bus1`, `kv`, `kw`, `pf`, `model` and `conn` match what you set.
+- Call `is_element_in_model` (must be true), then `get_element_data(element_class="load", element_name=<name>)`. Check `bus1`, `kv`, `kw`, `pf`, `model`, `conn` and `status` (must read `fixed`) match what you set.
 - If something doesn't match, fix **only the charger** with `edit_element` (this counts as an attempt), then read it again with `get_element_data`.
 - The last `get_element_data` on the charger, after the last add or edit, is `charger.check`. Code reads the charger back from it and checks it against the request.
 
 ### 7. Solve with the charger
-- Same settings and the same retry rule as step 3. If still not converged: submit `charger_not_converged` (stage `charger_run`) **with the baseline pointers included**.
+- Same settings and the same retry rule as step 3: `solve_snapshot(max_control_iter=<M>)`, then `max_iterations` 50 and 100, always with `max_control_iter=<M>`. If still not converged: submit `charger_not_converged` (stage `charger_run`) **with the baseline pointers included**.
 - The converged solve is `with_charger.solve`.
 - If a reading returns "No snapshot solution; call solve_opendss_snapshot", the tool to call is `solve_snapshot`.
 
@@ -98,10 +98,10 @@ Call `submit_result` once:
 - `caveat_notes`: optional `{code, llm_note}` notes on code caveats shown in the headers. A note is kept as your comment, not as a fact.
 
 `submit_result` sends back **errors** to fix (fix exactly those and call it again; each resubmission counts against the 3 attempts):
-- **Pointer errors:** an ID that doesn't exist, comes from the wrong tool, or failed; a capacitor without exactly one pointer; a voltage-violation or loading reading called without the study's limits (rule 4).
+- **Pointer errors:** an ID that doesn't exist, comes from the wrong tool, or failed; a capacitor without exactly one pointer; a voltage-violation or loading reading called without the study's limits (rule 4); a `baseline.solve` or `with_charger.solve` whose call did not pass `max_control_iter=<M>`.
 - **State errors:** a reading not taken in the right state, or from a different solve than the snapshot's `solve` (e.g. a baseline reading in `with_charger`, or a reading after a failed solve); a `charger.check` taken before the last add or edit.
 - **Headline errors:** e.g. `baseline.headline.feeder_kw is X but A008 says Y`. Copy the number exactly.
-- **Charger errors:** what `charger.check` reads back doesn't match the request (`bus1`, `kv`, `kw`, `pf`, `model`, `conn`). Fix the charger with `edit_element`, read it again, and point to the new reading.
+- **Charger errors:** what `charger.check` reads back doesn't match the request (`bus1`, `kv`, `kw`, `pf`, `model`, `conn`, `status`). Fix the charger with `edit_element`, read it again, and point to the new reading.
 
 Code then builds the facts and checks them (rules V1–V8: signs, the charger bus within the feeder's own min and max, feeder power rising, losses rising unless controls changed, the required run facts, no duplicates, every violation really outside its limit). Those checks run on code's output, so they don't come back to you.
 

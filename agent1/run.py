@@ -12,12 +12,20 @@
     # resume an interrupted run from its checkpoint
     python -m agent1.run --resume 20261109T090000Z_1a2b3c
 
+    # load levels (either mode): 'standard' runs the whole pipeline three times, as modelled and with the
+    # model's loads scaled by 0.7 and 0.4 (needs FLOW_DERIVED_MODELS_DIR); default 'as_modelled' (one run)
+    python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 --load-levels standard
+    # each level is its own run (<run_id>_L100, _L070, _L040) and is resumed by that ID
+
     --standin   free: Agent 3's scripted stand-in through the real PowerMCP server, Agent 4's scripted
                 reviewer, and a code-built Agent 5 answer. No LLM call, no API key. Tests the plumbing only.
 
-Without --standin, the run calls real LLMs and costs money (about $3 for Agent 3, cents for Agents 4 and 5).
-Prints the final output in readable form, the step history with token use and cost, and the run folder.
-Exit code: 0 completed, 2 stopped, 1 failed.
+Without --standin, the run calls real LLMs and costs money (about $3 for Agent 3, cents for Agents 4 and 5),
+once per load level.
+Prints the final output in readable form, the step history with token use and cost, and the run folder; with
+several load levels, one such block per level, then the summary line and the total cost.
+Exit code: 0 completed, 2 stopped, 1 failed. With several levels: 0 if every level completed, 1 if any failed,
+else 2.
 """
 
 from __future__ import annotations
@@ -31,8 +39,9 @@ from pathlib import Path
 from typing import Optional
 
 from agent1.agents import Agents
-from agent1.graph import resume_evaluation, run_evaluation
+from agent1.graph import LevelsOutcome, resume_evaluation, run_evaluation, run_evaluation_levels, wants_levels
 from agent1.history import run_cost, step_cost
+from agent1.load_levels import level_name
 from agent1.models import FinalOutput, HistoryEntry
 from agent1.settings import Agent1Settings, load_settings
 
@@ -40,6 +49,13 @@ EXIT_CODES = {"completed": 0, "stopped": 2, "failed": 1}
 
 
 def form_from_args(a: argparse.Namespace) -> dict:
+    form = _form_without_levels(a)
+    if a.load_levels is not None:
+        form["load_levels"] = a.load_levels
+    return form
+
+
+def _form_without_levels(a: argparse.Namespace) -> dict:
     if a.form:
         return json.loads(Path(a.form).read_text(encoding="utf-8"))
     profile = {"station_type": a.station_type, "ports": a.ports, "kw_per_port": a.kw_per_port}
@@ -112,6 +128,35 @@ def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Sett
     return "\n".join(out)
 
 
+def render_levels(outcome: LevelsOutcome, settings: Agent1Settings) -> str:
+    """Each level's normal block, then the summary line and the total cost (or the stop before any level ran)."""
+    levels_file = Path(settings.runs_dir) / outcome.run_id / "levels.json"
+    if outcome.stopped is not None:
+        final, history = outcome.stopped
+        return render(final, history, settings) + f"\nLevels file: {levels_file}"
+    out = []
+    for lr in outcome.levels:
+        out.append(f"{'=' * 20} Load level: {level_name(lr.multiplier)} (run {lr.run_id}) {'=' * 20}")
+        if lr.state is not None:
+            out.append(render(lr.state.final_output, lr.state.history, settings))
+        else:
+            out.append(f"Run {lr.run_id}: FAILED\n" + _wrap(f"The run ended with an error: {lr.error}. It can be "
+                                                            f"resumed with --resume {lr.run_id}."))
+        out.append("")
+    rec = outcome.record
+    out.append(f"Load levels ({outcome.level_set}): {rec['summary']}")
+    out.append(f"Total cost, all levels: {_usd(rec['total_cost_usd'])}")
+    out.append(f"Levels file: {levels_file}")
+    return "\n".join(out)
+
+
+def levels_exit_code(outcome: LevelsOutcome) -> int:
+    if outcome.stopped is not None:
+        return EXIT_CODES[outcome.stopped[0].run_status]
+    statuses = {row["run_status"] for row in outcome.record["levels"]}
+    return 0 if statuses == {"completed"} else (1 if "failed" in statuses else 2)
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="python -m agent1.run", description="Evaluate one EV charging site.")
     where = ap.add_mutually_exclusive_group(required=True)
@@ -124,6 +169,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--ports", type=int)
     ap.add_argument("--kw-per-port", type=float)
     ap.add_argument("--simultaneity", type=float, help="0 < x <= 1 (default 1.0, the worst case)")
+    ap.add_argument("--load-levels", choices=["as_modelled", "standard"],
+                    help="as_modelled (default): one study at the model's own load level; standard: also with the "
+                         "model's loads scaled by 0.7 and 0.4 (three complete runs)")
     ap.add_argument("--run-id", help="use this run ID (default: a new one)")
     ap.add_argument("--standin", action="store_true", help="free: scripted stand-ins, no LLM call")
     return ap.parse_args(argv)
@@ -139,7 +187,12 @@ def main(argv: Optional[list[str]] = None, *, agents: Optional[Agents] = None,
     if a.resume:
         state = asyncio.run(resume_evaluation(a.resume, settings=settings, agents=agents))
     else:
-        state = asyncio.run(run_evaluation(form_from_args(a), settings=settings, agents=agents, run_id=a.run_id))
+        form = form_from_args(a)
+        if wants_levels(form):
+            outcome = asyncio.run(run_evaluation_levels(form, settings=settings, agents=agents, run_id=a.run_id))
+            print(render_levels(outcome, settings))
+            return levels_exit_code(outcome)
+        state = asyncio.run(run_evaluation(form, settings=settings, agents=agents, run_id=a.run_id))
     print(render(state.final_output, state.history, settings))
     return EXIT_CODES[state.final_output.run_status]
 
