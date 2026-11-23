@@ -470,6 +470,27 @@ def utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+PROMPT_CACHE = {"type": "ephemeral"}  # Anthropic's automatic caching, default 5-minute TTL
+
+
+def with_prompt_cache(llm, settings: Agent3Settings):
+    """Turn on Anthropic's automatic prompt caching for a model the runner created.
+
+    Each turn resends the same tools and system prompt plus a growing history, so a top-level `cache_control`
+    in the request lets Anthropic move the cache breakpoint forward every turn. Only for `ChatAnthropic` on the
+    direct API (`_llm_type == "anthropic-chat"`): other routes don't accept the top-level field, and other
+    providers cache automatically. Any other model, or AGENT3_PROMPT_CACHE=false, returns `llm` unchanged."""
+    if not settings.prompt_cache:
+        return llm
+    try:
+        from langchain_anthropic import ChatAnthropic
+    except ImportError:  # no Anthropic package installed: the model can't be Anthropic's
+        return llm
+    if not isinstance(llm, ChatAnthropic) or getattr(llm, "_llm_type", None) != "anthropic-chat":
+        return llm
+    return llm.model_copy(update={"model_kwargs": {**llm.model_kwargs, "cache_control": dict(PROMPT_CACHE)}})
+
+
 async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings] = None, llm=None,
                          run_id: Optional[str] = None, runs_root: Optional[Path] = None,
                          run_dir: Optional[Path] = None) -> AgentRun:
@@ -526,7 +547,8 @@ async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings
                                 run_dir=run_dir)
             if llm is None:
                 from langchain.chat_models import init_chat_model
-                llm = init_chat_model(settings.llm_model, max_tokens=settings.llm_max_tokens)
+                llm = with_prompt_cache(init_chat_model(settings.llm_model, max_tokens=settings.llm_max_tokens),
+                                        settings)
             ref_base = next((p for p in run_dir.parents if p.name == run_id), run_dir)  # runs/<run_id>/
             run = await run_loop(request, llm, tools, settings, log, run_dir=run_dir, ref_base=ref_base)
             run.tool_calls = preflight_calls + run.tool_calls

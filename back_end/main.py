@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent1.agents import Agents
 from agent1.graph import LevelsOutcome, new_run_id, run_evaluation, run_evaluation_levels, wants_levels
-from agent1.history import run_cost, step_cost
+from agent1.history import run_cost_detail, step_cost_detail
 from agent1.load_levels import level_name
 from agent1.models import EvaluationRequest, FinalOutput, HistoryEntry
 from agent1.settings import Agent1Settings, load_settings
@@ -55,6 +55,7 @@ class Step(_Strict):
     output_tokens: Optional[int] = None
     llm_model: Optional[str] = None
     cost_usd: Optional[float] = None
+    cost_notes: list[str] = Field(default_factory=list, description="Why cost_usd is empty: a missing price.")
     note: Optional[str] = None
 
 
@@ -69,6 +70,7 @@ class RunResult(_Strict):
     error: Optional[str] = Field(default=None, description="The error that ended this level's run, if any.")
     steps: list[Step] = Field(default_factory=list)
     cost_usd: Optional[float] = Field(default=None, description="Empty if any LLM step can't be priced.")
+    cost_notes: list[str] = Field(default_factory=list, description="The steps' cost notes, each once.")
     run_folder: str = Field(description="Where the run's files are on the server.")
 
 
@@ -78,20 +80,25 @@ class EvaluationResponse(_Strict):
     runs: list[RunResult] = Field(description="One run, or one per load level.")
     levels_summary: Optional[str] = Field(default=None, description="The code-built summary line, for load levels.")
     total_cost_usd: Optional[float] = Field(default=None, description="Empty if any LLM step can't be priced.")
+    total_cost_notes: list[str] = Field(default_factory=list, description="Why total_cost_usd is empty.")
 
 
 def _steps(history: list[HistoryEntry], prices: dict[str, ModelPrice]) -> list[Step]:
-    return [Step(step=e.step, agent=e.agent, attempt=e.attempt, outcome=e.outcome, route=e.route,
-                 input_tokens=e.input_tokens, output_tokens=e.output_tokens, llm_model=e.llm_model,
-                 cost_usd=step_cost(e, prices), note=e.note) for e in history]
+    steps = []
+    for e in history:
+        cost, notes = step_cost_detail(e, prices)
+        steps.append(Step(step=e.step, agent=e.agent, attempt=e.attempt, outcome=e.outcome, route=e.route,
+                          input_tokens=e.input_tokens, output_tokens=e.output_tokens, llm_model=e.llm_model,
+                          cost_usd=cost, cost_notes=notes, note=e.note))
+    return steps
 
 
 def _run_result(run_id: str, final: Optional[FinalOutput], history: list[HistoryEntry], settings: Agent1Settings,
                 level: Optional[str] = None, error: Optional[str] = None) -> RunResult:
     prices = settings.llm_prices
+    cost, notes = run_cost_detail(history, prices) if history else (None, [])
     return RunResult(run_id=run_id, level=level, final_output=final, error=error, steps=_steps(history, prices),
-                     cost_usd=run_cost(history, prices) if history else None,
-                     run_folder=str(Path(settings.runs_dir) / run_id))
+                     cost_usd=cost, cost_notes=notes, run_folder=str(Path(settings.runs_dir) / run_id))
 
 
 def _levels_response(outcome: LevelsOutcome, settings: Agent1Settings, test_mode: bool) -> EvaluationResponse:
@@ -99,12 +106,14 @@ def _levels_response(outcome: LevelsOutcome, settings: Agent1Settings, test_mode
         final, history = outcome.stopped
         run = _run_result(outcome.run_id, final, history, settings)
         return EvaluationResponse(run_id=outcome.run_id, test_mode=test_mode, runs=[run],
-                                  levels_summary=outcome.record.get("summary"), total_cost_usd=run.cost_usd)
+                                  levels_summary=outcome.record.get("summary"), total_cost_usd=run.cost_usd,
+                                  total_cost_notes=run.cost_notes)
     runs = [_run_result(lr.run_id, lr.state.final_output if lr.state else None, lr.state.history if lr.state else [],
                         settings, level=level_name(lr.multiplier), error=lr.error) for lr in outcome.levels]
     return EvaluationResponse(run_id=outcome.run_id, test_mode=test_mode, runs=runs,
                               levels_summary=outcome.record["summary"],
-                              total_cost_usd=outcome.record["total_cost_usd"])
+                              total_cost_usd=outcome.record["total_cost_usd"],
+                              total_cost_notes=outcome.record.get("total_cost_notes", []))
 
 
 # --------------------------------------------------------------------------
@@ -122,7 +131,8 @@ def _evaluate(request: EvaluationRequest, run_id: str, settings: Agent1Settings,
     if state.final_output is None:
         raise RuntimeError("the evaluation finished without a final output")
     run = _run_result(run_id, state.final_output, state.history, settings)
-    return EvaluationResponse(run_id=run_id, test_mode=test_mode, runs=[run], total_cost_usd=run.cost_usd)
+    return EvaluationResponse(run_id=run_id, test_mode=test_mode, runs=[run], total_cost_usd=run.cost_usd,
+                              total_cost_notes=run.cost_notes)
 
 
 @app.post("/api/evaluations", response_model=EvaluationResponse)

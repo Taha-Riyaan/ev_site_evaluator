@@ -75,6 +75,21 @@ def test_a_run_returns_its_final_output_unchanged_with_steps_and_cost(settings, 
     assert run["cost_usd"] == body["total_cost_usd"] == 3.0 and body["levels_summary"] is None
     assert run["run_folder"] == str(settings.runs_dir / seen["run_id"])
     assert seen["agents"] is None and seen["form"].bus == "60" and seen["form"].station_profile.total_kw == 600
+    assert run["cost_notes"] == body["total_cost_notes"] == [] and run["steps"][1]["cost_notes"] == []
+
+
+def test_a_missing_price_gives_empty_costs_with_notes(settings, monkeypatch):
+    settings.llm_prices.clear()
+
+    async def fake_run_evaluation(form, *, settings, agents, run_id):
+        return SimpleNamespace(final_output=stopped(run_id), history=history())
+
+    monkeypatch.setattr(api, "run_evaluation", fake_run_evaluation)
+    body = post().json()
+    run, note = body["runs"][0], "No entry in FLOW_LLM_PRICES for m."
+    assert run["steps"][0]["cost_notes"] == [] and run["steps"][1] == {**run["steps"][1], "cost_usd": None,
+                                                                       "cost_notes": [note]}
+    assert (run["cost_usd"], run["cost_notes"]) == (body["total_cost_usd"], body["total_cost_notes"]) == (None, [note])
 
 
 @pytest.mark.parametrize("form", [

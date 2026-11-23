@@ -261,6 +261,110 @@ def test_run_cost():
     assert run_cost([priced, entry(step=3, input_tokens=5, output_tokens=5, llm_model="x")], PRICES) is None
 
 
+# ---------------------------------------------------------------- prompt caching: tokens and cache-aware cost
+
+# Sonnet 5.5, US dollars per million tokens (Anthropic's Sonnet 5.5 page, confirmed 2026-11-22)
+SONNET_55 = ModelPrice(input_usd_per_mtok=2.0, output_usd_per_mtok=10.0, cache_read_usd_per_mtok=0.10,
+                       cache_write_usd_per_mtok=2.50)
+
+
+def cached_entry(model="claude-sonnet-5-5", step=1, **tokens) -> HistoryEntry:
+    from agent1.models import ModelTokens
+    t = ModelTokens(**tokens)
+    return entry(step=step, input_tokens=t.input_tokens, output_tokens=t.output_tokens, llm_model=model,
+                 tokens_by_model={model: t})
+
+
+def test_cost_with_uncached_input_only():
+    from agent1.history import step_cost_detail
+    e = cached_entry(input_tokens=1_000_000, output_tokens=100_000)
+    assert step_cost_detail(e, {"claude-sonnet-5-5": SONNET_55}) == ((1_000_000 * 2.0 + 100_000 * 10.0) / 1e6, [])
+
+
+def test_cost_with_cache_reads_and_writes_prices_each_part():
+    from agent1.history import step_cost_detail
+    e = cached_entry(input_tokens=187_705, output_tokens=6_000, cache_read_tokens=150_000, cache_write_tokens=20_000)
+    cost, notes = step_cost_detail(e, {"claude-sonnet-5-5": SONNET_55})
+    # 17,705 uncached x $2 + 150,000 reads x $0.10 + 20,000 writes x $2.50 + 6,000 out x $10, per million
+    assert notes == [] and cost == pytest.approx(0.03541 + 0.015 + 0.05 + 0.06, abs=1e-12)
+    assert cost == pytest.approx(0.16041, abs=1e-12)
+
+
+def test_missing_cache_read_price_with_reads_gives_empty_cost_and_a_note():
+    from agent1.history import run_cost_detail, step_cost_detail
+    prices = {"claude-sonnet-5-5": SONNET_55.model_copy(update={"cache_read_usd_per_mtok": None})}
+    e = cached_entry(input_tokens=1000, output_tokens=10, cache_read_tokens=500)
+    note = "No cache_read_usd_per_mtok in FLOW_LLM_PRICES for claude-sonnet-5-5."
+    assert step_cost_detail(e, prices) == (None, [note])
+    assert run_cost_detail([e], prices) == (None, [note])
+
+
+def test_missing_price_for_tokens_not_used_is_priced_normally():
+    from agent1.history import step_cost_detail
+    no_cache = {"claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=2.0, output_usd_per_mtok=10.0)}
+    e = cached_entry(input_tokens=1_000_000, output_tokens=0)            # no cache reads or writes
+    assert step_cost_detail(e, no_cache) == (2.0, [])
+    e = cached_entry(input_tokens=1_000_000, output_tokens=0, cache_write_tokens=1_000_000)
+    assert step_cost_detail(e, {"claude-sonnet-5-5": ModelPrice(cache_write_usd_per_mtok=2.5)}) == (2.5, [])
+
+
+def test_missing_model_entry_gives_empty_cost_and_a_note():
+    from agent1.history import step_cost_detail
+    e = cached_entry(model="claude-opus-5-5", input_tokens=10, output_tokens=10)
+    assert step_cost_detail(e, {"claude-sonnet-5-5": SONNET_55}) == (
+        None, ["No entry in FLOW_LLM_PRICES for claude-opus-5-5."])
+
+
+def test_run_total_is_empty_when_any_step_is_empty_with_the_notes_once():
+    from agent1.history import run_cost_detail
+    prices = {"claude-sonnet-5-5": SONNET_55}
+    priced = cached_entry(input_tokens=1_000_000, output_tokens=0)
+    unpriced = cached_entry(model="x", step=2, input_tokens=5, output_tokens=5)
+    again = cached_entry(model="x", step=3, input_tokens=5, output_tokens=5)
+    assert run_cost_detail([priced], prices) == (2.0, [])
+    assert run_cost_detail([priced, unpriced, again], prices) == (None, ["No entry in FLOW_LLM_PRICES for x."])
+    assert run_cost([priced, unpriced], prices) is None
+
+
+def test_old_run_log_without_cache_fields_loads_and_prices_as_before():
+    """A history.json entry written before the cache fields existed."""
+    from agent1.history import step_cost_detail
+    old = {"step": 2, "agent": "agent3", "attempt": 1, "started_at": "2026-11-20T10:00:00Z",
+           "ended_at": "2026-11-20T10:05:00Z", "outcome": "ok", "route": "-> agent4 (R-A3-OK)",
+           "input_tokens": 187705, "output_tokens": 5000, "llm_model": "claude-sonnet-5-5",
+           "tokens_by_model": {"claude-sonnet-5-5": {"input_tokens": 187705, "output_tokens": 5000}}, "note": None}
+    e = HistoryEntry.model_validate(old)
+    t = e.tokens_by_model["claude-sonnet-5-5"]
+    assert (t.cache_read_tokens, t.cache_write_tokens) == (0, 0)
+    old_prices = {"claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=2.0, output_usd_per_mtok=10.0)}
+    assert step_cost_detail(e, old_prices) == ((187705 * 2.0 + 5000 * 10.0) / 1_000_000, [])
+    legacy = HistoryEntry.model_validate({k: v for k, v in old.items() if k != "tokens_by_model"})  # totals only
+    assert step_cost(legacy, old_prices) == step_cost(e, old_prices)
+
+
+@pytest.mark.parametrize("details,reads,writes", [
+    ({"cache_read": 600, "cache_creation": 0, "ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 0},
+     600, 300),                                                       # the 5-minute figure when reported
+    ({"cache_read": 600, "cache_creation": 300}, 600, 300),           # otherwise cache_creation
+    (None, 0, 0),                                                     # no details at all
+])
+def test_token_usage_keeps_the_cache_breakdown(details, reads, writes):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from agent1.models import ModelTokens
+    from agent1.nodes import token_usage
+    usage = {"input_tokens": 1000, "output_tokens": 10, "total_tokens": 1010}
+    if details is not None:
+        usage["input_token_details"] = details
+    model = GenericFakeChatModel(messages=iter([AIMessage(content="ok", usage_metadata=usage,
+                                                          response_metadata={"model_name": "claude-sonnet-5-5"})]))
+    with token_usage() as u:
+        asyncio.run(model.ainvoke("x"))
+    assert u.tokens["tokens_by_model"] == {"claude-sonnet-5-5": ModelTokens(
+        input_tokens=1000, output_tokens=10, cache_read_tokens=reads, cache_write_tokens=writes)}
+    assert (u.tokens["input_tokens"], u.tokens["output_tokens"]) == (1000, 10)  # input stays LangChain's total
+
+
 def test_price_table_shape_in_settings(monkeypatch):
     monkeypatch.setenv("FLOW_LLM_PRICES", '{"claude-sonnet-5-5": {"input_usd_per_mtok": 3, "output_usd_per_mtok": 15}}')
     assert load_settings().llm_prices == {"claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=3, output_usd_per_mtok=15)}

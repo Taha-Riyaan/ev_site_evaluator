@@ -65,8 +65,12 @@ class Counters(_Strict):
 
 
 class ModelTokens(_Strict):
-    input_tokens: int = 0
+    input_tokens: int = Field(default=0, description="All input tokens, cache reads and writes included (as "
+                                                     "LangChain reports them).")
     output_tokens: int = 0
+    cache_read_tokens: int = Field(default=0, description="The part of input_tokens read from the prompt cache.")
+    cache_write_tokens: int = Field(default=0, description="The part of input_tokens written to the prompt cache "
+                                                           "(5-minute writes).")
 
 
 class HistoryEntry(_Strict):

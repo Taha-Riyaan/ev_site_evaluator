@@ -18,8 +18,8 @@ from pydantic import ValidationError
 from agent3.settings import load_settings
 from agent3.models import PROCEDURE_VERSION, ChargerSpec, GridFacts, GridRequest, GridResult, Limits, Snapshot
 from agent3.compare import build_comparison
-from agent3.runner import (AgentRun, ToolCallRecord, bus_preflight, preflight_model, run_grid_agent, run_loop,
-                           submit_tool_spec)
+from agent3.runner import (PROMPT_CACHE, AgentRun, ToolCallRecord, bus_preflight, preflight_model, run_grid_agent,
+                           run_loop, submit_tool_spec, with_prompt_cache)
 from agent3.testing import checklist as CL
 from agent3.testing.replay import ReplayServer, dump_folder
 from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn
@@ -225,6 +225,55 @@ def test_submit_schema_has_no_refs():
     assert "$ref" not in json.dumps(submit_tool_spec())
 
 
+# ---------------------------------------------------------------- prompt caching (Anthropic direct API only)
+
+
+def _anthropic(monkeypatch, cls=None):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-not-used")
+    from langchain_anthropic import ChatAnthropic
+    return (cls or ChatAnthropic)(model="claude-sonnet-5-5", max_tokens=1024)
+
+
+def test_prompt_cache_marker_added_for_an_anthropic_model(monkeypatch):
+    from langchain_core.messages import HumanMessage
+    model = _anthropic(monkeypatch)
+    cached = with_prompt_cache(model, S.model_copy(update={"prompt_cache": True}))
+    assert cached.model_kwargs["cache_control"] == PROMPT_CACHE == {"type": "ephemeral"}
+    assert "cache_control" not in model.model_kwargs                          # the original is untouched
+    assert cached._get_request_payload([HumanMessage(content="hi")])["cache_control"] == {"type": "ephemeral"}
+    assert cached.model == model.model and cached.max_tokens == model.max_tokens
+
+
+def test_prompt_cache_not_added_for_a_non_anthropic_model():
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    fake = GenericFakeChatModel(messages=iter([AIMessage(content="ok")]))
+    assert with_prompt_cache(fake, S.model_copy(update={"prompt_cache": True})) is fake
+
+
+def test_prompt_cache_not_added_for_anthropic_on_another_route(monkeypatch):
+    """A ChatAnthropic subclass on another transport (as Bedrock's is) doesn't accept the top-level field."""
+    from langchain_anthropic import ChatAnthropic
+
+    class OtherRoute(ChatAnthropic):
+        @property
+        def _llm_type(self) -> str:
+            return "anthropic-other-route"
+
+    model = _anthropic(monkeypatch, OtherRoute)
+    assert with_prompt_cache(model, S.model_copy(update={"prompt_cache": True})) is model
+
+
+def test_prompt_cache_setting_turns_it_off(monkeypatch):
+    monkeypatch.setenv("AGENT3_PROMPT_CACHE", "false")
+    off = load_settings()
+    assert off.prompt_cache is False
+    model = _anthropic(monkeypatch)
+    assert with_prompt_cache(model, off) is model and "cache_control" not in model.model_kwargs
+    monkeypatch.delenv("AGENT3_PROMPT_CACHE")
+    assert type(S).model_fields["prompt_cache"].default is True
+
+
 def test_anthropic_request_payload_builds(monkeypatch):
     """Format a real conversation (stand-in run through PowerMCP) exactly as LangChain would send it to Anthropic."""
     if not FEEDER:
@@ -246,6 +295,12 @@ def test_anthropic_request_payload_builds(monkeypatch):
     model = ChatAnthropic(model="claude-sonnet-5-5", max_tokens=S.llm_max_tokens)
     tools = [convert_to_anthropic_tool(t) for t in captured["tools"]]
     body = model._get_request_payload(captured["messages"], tools=tools)
+    # with prompt caching: one top-level cache_control, the rest of the request unchanged (no block-level markers)
+    cached_model = with_prompt_cache(model, S.model_copy(update={"prompt_cache": True}))
+    cached = cached_model._get_request_payload(captured["messages"], tools=tools)
+    assert "cache_control" not in json.dumps(body)
+    assert cached["cache_control"] == {"type": "ephemeral"}
+    assert {k: v for k, v in cached.items() if k != "cache_control"} == body
     assert body["system"] and len(body["messages"]) > 10
     names = {t["name"] for t in body["tools"]}
     assert "submit_result" in names and "solve_snapshot" in names

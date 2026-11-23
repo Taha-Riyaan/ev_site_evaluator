@@ -25,10 +25,16 @@ FILTER_SCRIPT = ROOT / "mcp_stdio_filter.py"
 
 
 class ModelPrice(BaseModel):
-    """Price of one model, in US dollars per million tokens. Empty = unknown (the cost is then empty, not zero)."""
+    """Price of one model, in US dollars per million tokens. Empty = unknown (the cost is then empty, not zero).
 
-    input_usd_per_mtok: Optional[float] = None
+    A field is only needed when a step used those tokens (agent1/history.py): a model without prompt caching
+    needs no cache prices."""
+
+    input_usd_per_mtok: Optional[float] = Field(default=None, description="Uncached input tokens.")
     output_usd_per_mtok: Optional[float] = None
+    cache_read_usd_per_mtok: Optional[float] = Field(default=None, description="Input tokens read from the cache.")
+    cache_write_usd_per_mtok: Optional[float] = Field(
+        default=None, description="Input tokens written to the cache, at the 5-minute rate (the only one requested).")
 
 
 class FlowSettings(BaseSettings):
@@ -71,7 +77,8 @@ class FlowSettings(BaseSettings):
         default=None, description="Must exist and be under FLOW_ALLOWED_ROOTS (checked at use); never a model's own "
                                   "folder. Only needed for load_levels 'standard'.")
 
-    # --- Prices for cost reporting: {"<model name>": {"input_usd_per_mtok": ..., "output_usd_per_mtok": ...}} ---
+    # --- Prices for cost reporting: {"<model name>": {"input_usd_per_mtok": ..., "output_usd_per_mtok": ...,
+    #     "cache_read_usd_per_mtok": ..., "cache_write_usd_per_mtok": ...}} ---
     llm_prices: dict[str, ModelPrice] = Field(
         default_factory=dict,
         description="JSON. Keyed by the model name the provider reports in its usage data. Left for the user to fill in.",

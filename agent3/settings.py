@@ -26,6 +26,11 @@ class Agent3Settings(FlowSettings):
         validation_alias=AliasChoices("AGENT3_LLM_MODEL", "FLOW_LLM_MODEL"),
     )
 
+    # --- Prompt caching: Anthropic's automatic caching (top-level cache_control, 5-minute TTL), direct API only ---
+    prompt_cache: bool = Field(
+        default=True, validation_alias="AGENT3_PROMPT_CACHE",
+        description="Other providers (OpenAI, Gemini, DeepSeek) cache automatically; nothing is added for them.")
+
     # --- Agent rules ---
     max_tool_calls: int = Field(default=70, validation_alias="AGENT3_MAX_TOOL_CALLS")
     max_attempts: int = Field(  # shared counter: failed submissions count here too
