@@ -34,7 +34,7 @@ from agent5.models import (
     CONTRACT_VERSION, FailureReport, InterpretationResult, InterpretationSubmission, InterpretRequest, submission_model,
 )
 from agent5.settings import Agent5Settings, load_settings
-from rubric import RuleEvaluation, evaluate_rules, ruled_out_by
+from rubric import RelativeFacts, RuleEvaluation, build_relative_facts, evaluate_rules, ruled_out_by
 
 PROMPT_PATH = Path(__file__).resolve().parent / "INTERPRET_PROMPT.md"
 
@@ -80,19 +80,20 @@ def statements_text(evaluation: RuleEvaluation) -> str:
     return "\n".join(lines) + "\n"
 
 
-def input_data(request: InterpretRequest) -> dict:
+def input_data(request: InterpretRequest, relative_facts: RelativeFacts) -> dict:
     return {"station_profile": request.station_profile.model_dump(mode="json"),
             "grid_result": request.grid_result.model_dump(mode="json"),
-            "check_result": request.check_result.model_dump(mode="json")}
+            "check_result": request.check_result.model_dump(mode="json"),
+            "relative_facts": relative_facts.model_dump(mode="json")}
 
 
-def first_message(request: InterpretRequest, evaluation: RuleEvaluation) -> str:
+def first_message(request: InterpretRequest, evaluation: RuleEvaluation, relative_facts: RelativeFacts) -> str:
     parts = [choices_text(evaluation), statements_text(evaluation)]
     if request.guidance:
         parts.append("## Guidance for this attempt (from the orchestrator)\n"
                      "It points to problems with an earlier answer. It can't change the allowed choices.\n\n"
                      + request.guidance + "\n")
-    parts.append("## The data\n\n" + json.dumps(input_data(request), indent=1))
+    parts.append("## The data\n\n" + json.dumps(input_data(request, relative_facts), indent=1))
     return "\n".join(parts)
 
 
@@ -156,13 +157,15 @@ async def run_interpreter(request: InterpretRequest, *, runs_root: Optional[Path
                         "llm_model": model_label, "inputs": "read from the Agent 3 and Agent 4 slots"})
         evaluation = evaluate_rules(gr, cr, request.station_profile)
         log("rule_evaluation", evaluation.model_dump(mode="json"))
+        relative_facts = build_relative_facts(gr)
+        log("relative_facts", relative_facts.model_dump(mode="json"))
 
         common = dict(rules_applied=evaluation.fired_rules, allowed_verdicts=evaluation.allowed_verdicts,
                       allowed_confidence=evaluation.allowed_confidence, guidance_used=request.guidance,
                       llm_model=model_label, contract_version=CONTRACT_VERSION)
         schema = submission_model(evaluation.allowed_verdicts, evaluation.allowed_confidence)
         base = [SystemMessage(content=PROMPT_PATH.read_text(encoding="utf-8")),
-                HumanMessage(content=first_message(request, evaluation))]
+                HumanMessage(content=first_message(request, evaluation, relative_facts))]
         messages = base
         errors: list[str] = []
         kinds: list[str] = []
@@ -197,13 +200,13 @@ async def run_interpreter(request: InterpretRequest, *, runs_root: Optional[Path
                 except ValidationError as e:
                     problems = _validation_problems(e)
                 else:
-                    problems = check_submission(sub, evaluation, request)
+                    problems = check_submission(sub, evaluation, request, relative_facts)
             log("checks", {"attempt": n, "problems": problems})
 
             if not problems:
                 result = InterpretationResult(
                     status="ok", verdict=sub.verdict, confidence=sub.confidence, summary=sub.summary,
-                    points=sub.points, limiting_factor=sub.limiting_factor,
+                    relative_summary=sub.relative_summary, points=sub.points, limiting_factor=sub.limiting_factor,
                     required_statements=sub.required_statements, attempts=n, **common)
                 log("result", result.model_dump(mode="json"))
                 return result

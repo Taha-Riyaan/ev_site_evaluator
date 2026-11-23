@@ -51,7 +51,10 @@ function verdictBlock(fo) {
     const ir = fo.interpretation;
     return el("div", "verdict",
       el("p", "verdict-line", `Verdict: ${ir.verdict.toUpperCase()}`, el("span", "muted", `   Confidence: ${ir.confidence}`)),
-      el("p", null, ir.summary));
+      el("p", "muted", "OVERALL"),
+      el("p", null, ir.summary),
+      ir.relative_summary ? el("p", "muted", "RELATIVE") : null,
+      ir.relative_summary ? el("p", null, ir.relative_summary) : null);
   }
   if (fo.verdict_source === "rule_assigned") {
     return el("div", "verdict",

@@ -111,9 +111,10 @@ def auto_answer(request) -> dict:
     """A valid Agent 5 answer for any case, built by code from the rules and the data (for free end-to-end
     runs). It is a plumbing stand-in, not an interpretation: the verdict is 'good' if allowed, else 'bad' when a
     violation rule fired, else 'marginal'; the confidence is the highest allowed."""
-    from rubric import VIOLATION_RULE_IDS
+    from rubric import VIOLATION_RULE_IDS, build_relative_facts
     gr = request.grid_result
     ev = evaluate_rules(gr, request.check_result, request.station_profile)
+    relative = build_relative_facts(gr)
     fired = {f.rule_id for f in ev.fired_rules}
     verdict = "good" if "good" in ev.allowed_verdicts else ("bad" if fired & set(VIOLATION_RULE_IDS) else "marginal")
     limiting = None
@@ -129,10 +130,15 @@ def auto_answer(request) -> dict:
                         "description": "The charger bus (stand-in)."}
     return {
         "verdict": verdict, "confidence": ev.allowed_confidence[0],
-        "summary": "Stand-in interpretation: picked by code from the allowed options, for testing the plumbing only.",
-        "points": [{"kind": "reason", "text": "With the charger, voltage stays between these values.",
+        "summary": "OVERALL stand-in: the feeder is described with the charger connected.",
+        "relative_summary": "RELATIVE stand-in: the verdict follows the changes from baseline shown in the relative facts.",
+        "points": [{"kind": "reason", "section": "overall", "text": "With the charger, voltage stays between these values.",
                     "values": [{"name": "v_min_pu", "value": gr.with_charger.v_min_pu}, {"name": "v_max_pu", "value": gr.with_charger.v_max_pu}],
-                    "in_summary": False}],
+                    "in_summary": False},
+                   {"kind": "context", "section": "relative", "text": "The feeder and losses changed from baseline.",
+                    "values": [{"name": "delta_feeder_kw", "value": relative.delta_feeder_kw},
+                               {"name": "delta_losses_kw", "value": relative.delta_losses_kw}],
+                    "in_summary": True}],
         "limiting_factor": limiting,
         "required_statements": [{"statement_id": s.statement_id, "text": s.template} for s in ev.required_statements],
     }

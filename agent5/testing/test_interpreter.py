@@ -15,7 +15,10 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from agent3.models import Caveat, ChargerSpec, GridRequest, GridResult, RunFacts, ViolationRow
+from agent3.compare import build_comparison
+from agent3.models import (
+    Caveat, ChargerSpec, GridRequest, GridResult, RunFacts, ThermalViolation, ViolationRow, VoltageViolation,
+)
 from agent4.models import CheckRequest, CheckResult, CheckWarning
 from agent4.runner import run_result_checker
 from agent4.settings import load_settings as load_agent4_settings
@@ -26,7 +29,7 @@ from agent5.runner import run_interpreter
 from agent5.settings import load_settings
 from agent5.testing.standin import ScriptedInterpreter
 from fixtures import load_grid_result
-from rubric import RuleEvaluation, evaluate_rules
+from rubric import RuleEvaluation, build_relative_facts, evaluate_rules
 from station import StationProfile
 
 S = load_settings()
@@ -63,6 +66,17 @@ def with_violations(gr: GridResult, rows: list[ViolationRow]) -> GridResult:
         update={"violation_counts": counts, "violation_table": rows})})
 
 
+def with_preexisting_thermal_violation(gr: GridResult, *, resolved: bool = False) -> GridResult:
+    baseline, with_charger = gr.baseline, gr.with_charger
+    assert baseline is not None and with_charger is not None and gr.comparison is not None
+    row = ThermalViolation(element="line.l999", loading_pct=110.0)
+    baseline = baseline.model_copy(update={"thermal_violations": [*baseline.thermal_violations, row]})
+    if not resolved:
+        with_charger = with_charger.model_copy(update={"thermal_violations": [*with_charger.thermal_violations, row]})
+    comparison = build_comparison(baseline, with_charger, gr.largest_voltage_drop, gr.request.limits)
+    return gr.model_copy(update={"baseline": baseline, "with_charger": with_charger, "comparison": comparison})
+
+
 def ids(ev: RuleEvaluation) -> list[str]:
     return [f.rule_id for f in ev.fired_rules]
 
@@ -96,6 +110,52 @@ def test_worked_example_3000(check_results):
     assert va1.values == {"new_overvoltage_count": 9, "v_max_pu": 1.05, "worst_overvoltage_value": w.with_charger_value}
     assert w.with_charger_value == gr.with_charger.v_max_pu == 1.0562380800731714  # exact
     assert f"9 new overvoltage(s); worst at {w.element}: 1.0562380800731714 pu > 1.05 pu" in va1.reason
+
+
+def test_relative_facts_reuse_comparison_and_compute_missing_losses_kvar():
+    gr600 = gr_of("ok_600")
+    facts600 = build_relative_facts(gr600)
+    assert facts600.delta_losses_kw == gr600.comparison.delta_losses_kw == 35.04184493142151
+    assert facts600.delta_losses_kvar == gr600.with_charger.losses_kvar - gr600.baseline.losses_kvar == 72.52620761935097
+    assert facts600.baseline_violation_counts["thermal"] == 5
+    assert facts600.violation_counts["new"]["thermal"] == 3
+    assert facts600.charger_bus_delta_v_pu == gr600.comparison.charger_bus_delta_v_pu
+    assert facts600.largest_voltage_drop == gr600.comparison.largest_voltage_drop
+    assert facts600.tap_changes == gr600.comparison.tap_changes
+    assert facts600.capacitor_changes == gr600.comparison.capacitor_changes
+
+    gr3000 = gr_of("ok_3000")
+    facts3000 = build_relative_facts(gr3000)
+    assert facts3000.violation_counts["new"]["overvoltage"] == 9
+    assert facts3000.violation_counts_by_level["primary"]["new"]["overvoltage"] == 9
+    assert facts3000.worst_new_rows["overvoltage"].element == "150r.2"
+    assert facts3000.worst_new_rows["overvoltage"].baseline_value is None
+    assert facts3000.worst_new_rows["overvoltage"].with_charger_value == 1.0562380800731714
+    worst_worse_thermal = facts3000.worst_made_worse_rows["thermal"]
+    assert worst_worse_thermal.element == "line.l115"
+    assert worst_worse_thermal.baseline_value == 157.8598929480138
+    assert worst_worse_thermal.with_charger_value == 266.2150796390475
+    assert facts3000.tap_changes == gr3000.comparison.tap_changes
+    assert facts3000.delta_feeder_kw == gr3000.comparison.delta_feeder_kw
+    assert facts3000.delta_feeder_kvar == gr3000.comparison.delta_feeder_kvar
+
+
+def test_relative_facts_keep_heavy_baseline_violations_as_unchanged():
+    gr = gr_of("ok_600")
+    baseline, with_charger = gr.baseline, gr.with_charger
+    assert baseline is not None and with_charger is not None
+    with_charger = with_charger.model_copy(update={
+        "thermal_violations": [v.model_copy(update={"loading_pct": v.loading_pct + 0.25})
+                              for v in baseline.thermal_violations],
+        "voltage_violations": list(baseline.voltage_violations),
+    })
+    comparison = build_comparison(baseline, with_charger, gr.largest_voltage_drop, gr.request.limits)
+    heavy_baseline = gr.model_copy(update={"with_charger": with_charger, "comparison": comparison})
+    facts = build_relative_facts(heavy_baseline)
+    assert facts.baseline_violation_counts["thermal"] == 5
+    assert facts.violation_counts["unchanged"]["thermal"] == 5
+    assert "thermal" not in facts.violation_counts.get("new", {})
+    assert "thermal" not in facts.violation_counts.get("made_worse", {})
 
 
 # ---------------------------------------------------------------- one firing and one non-firing case per rule
@@ -186,6 +246,19 @@ def test_statements_partial_simultaneity(check_results):
     assert "simultaneity of 0.5" in ev.required_statements[0].template
 
 
+def test_statement_for_preexisting_assessed_voltage_violations(check_results):
+    gr = gr_of("ok_600")
+    baseline = gr.baseline.model_copy(update={
+        "voltage_violations": [VoltageViolation(node="83.1", kind="overvoltage", value_pu=1.06, level="primary")]
+    })
+    gr = gr.model_copy(update={"baseline": baseline})
+    ev = evaluate_rules(gr, check_results["ok_600"], PROFILES["ok_600"])
+    r_b5 = next(s for s in ev.required_statements if s.statement_id == "R-B5")
+    assert "primary: 1 overvoltage violation(s)" in r_b5.template
+    assert "This site did not cause them." in r_b5.template
+    assert r_b5.must_cover == ["violations existed before the charger", "the counts", "this site did not cause them"]
+
+
 def test_statements_with_warnings_review_and_missing_values(check_results):
     cr = check_results["ok_600"].model_copy(update={
         "needs_review": True, "outcome": "proceed_with_warnings",
@@ -235,13 +308,14 @@ def valid_600(ev: RuleEvaluation) -> dict:
         "verdict": "good", "confidence": "limited",
         "summary": "Voltage stays within limits with the charger; the thermal results can't be trusted because "
                    "the line ratings are placeholders.",
+        "relative_summary": "No new voltage violations appear; the charger increases feeder load and losses.",
         "points": [
-            {"kind": "reason", "text": "Voltage stays between 0.9706 and 1.0436 pu with the charger.",
+            {"kind": "reason", "section": "overall", "text": "Voltage stays between 0.9706 and 1.0436 pu with the charger.",
              "values": [{"name": "v_min_pu", "value": gr.with_charger.v_min_pu}, {"name": "v_max_pu", "value": gr.with_charger.v_max_pu}],
              "in_summary": True, "factor_id": "F-A8"},
-            {"kind": "caveat", "text": "Thermal overloads appear on placeholder ratings.", "in_summary": True,
+            {"kind": "caveat", "section": "overall", "text": "Thermal overloads appear on placeholder ratings.", "in_summary": True,
              "factor_id": "C-1"},
-            {"kind": "context", "text": "Losses rose.", "values": [{"name": "delta_losses_kw", "value": gr.comparison.delta_losses_kw}],
+            {"kind": "context", "section": "relative", "text": "Losses rose.", "values": [{"name": "delta_losses_kw", "value": gr.comparison.delta_losses_kw}],
              "in_summary": False, "factor_id": "F-A11"},
         ],
         "limiting_factor": None,
@@ -254,8 +328,9 @@ def valid_3000(ev: RuleEvaluation) -> dict:
     w = worst_new_overvoltage(gr)
     return {
         "verdict": "bad", "confidence": "limited",
-        "summary": "The station causes 9 new overvoltages after the regulators tap up.",
-        "points": [{"kind": "reason", "text": "9 new overvoltages.", "in_summary": True, "factor_id": "V-A1",
+        "summary": "With the charger, the feeder has 9 primary overvoltages.",
+        "relative_summary": "The charger creates 9 new primary overvoltages, which drives the bad verdict.",
+        "points": [{"kind": "reason", "section": "relative", "text": "9 new primary overvoltages.", "in_summary": True, "factor_id": "V-A1",
                     "values": [{"name": "new overvoltages", "value": 9}, {"name": "worst", "value": w.with_charger_value}]}],
         "limiting_factor": {"element": w.element, "kind": "overvoltage", "value": w.with_charger_value,
                             "description": "Highest new overvoltage."},
@@ -288,7 +363,11 @@ def _problems(sub: dict, ctx) -> list[str]:
 
 
 def test_valid_submission_passes_every_check(ctx):
-    assert _problems(valid_3000(ctx[1]), ctx) == []
+    req, ev = ctx
+    submission = valid_3000(ev)
+    assert submission["limiting_factor"]["element"] == "150r.2"
+    assert submission["limiting_factor"]["value"] == 1.0562380800731714
+    assert _problems(submission, ctx) == []
 
 
 @pytest.mark.parametrize("check,breaks", [
@@ -302,10 +381,12 @@ def test_valid_submission_passes_every_check(ctx):
     ("5", lambda s: {**s, "required_statements": [{**x, "text": " "} for x in s["required_statements"]]}),
     ("6", lambda s: {**s, "points": []}),
     ("6", lambda s: {**s, "summary": ""}),
+    ("8", lambda s: {**s, "relative_summary": ""}),
+    ("9", lambda s: {**s, "points": [{**p, "section": "overall"} for p in s["points"]]}),
 ])
 def test_check_rejects(check, breaks, ctx):
     problems = _problems(breaks(valid_3000(ctx[1])), ctx)
-    assert problems and all(p.startswith(check + " ") for p in problems), problems
+    assert any(p.startswith(check + " ") for p in problems), problems
 
 
 def test_check_1_names_the_rule(ctx):
@@ -313,15 +394,43 @@ def test_check_1_names_the_rule(ctx):
     assert "V-A1" in p and "Choose one of marginal, bad" in p
 
 
-def test_check_3_accepts_every_kind_of_element(ctx):
+def test_check_3_accepts_known_elements_and_check_10_limits_bad_factors(ctx):
     req, ev = ctx
     gr = req.grid_result
     known = input_elements(gr)
     assert {"60.1", "60.2", "60.3", "reg1a", "c83", gr.comparison.largest_voltage_drop.node, "line.l116"} <= known
-    for element in ("60.1", "reg1a", "c83"):
+    for element in ("reg1a", "c83"):
         sub = {**valid_3000(ev), "limiting_factor": {"element": element, "kind": "other",
                                                      "value": gr.with_charger.v_max_pu, "description": "x"}}
         assert _problems(sub, ctx) == []
+    charger_bus = {**valid_3000(ev), "limiting_factor": {"element": "60.1", "kind": "other",
+                                                          "value": gr.with_charger.v_max_pu, "description": "x"}}
+    assert not any(p.startswith("3 ") for p in _problems(charger_bus, ctx))
+    assert any(p.startswith("10 ") for p in _problems(charger_bus, ctx))
+
+
+@pytest.mark.parametrize("resolved,label", [(False, "unchanged"), (True, "resolved")])
+def test_check_10_rejects_preexisting_violation_rows(check_results, resolved, label):
+    req = request_for("ok_3000", check_results)
+    gr = with_preexisting_thermal_violation(req.grid_result, resolved=resolved)
+    req = req.model_copy(update={"grid_result": gr})
+    ev = evaluate_rules(gr, req.check_result, req.station_profile)
+    sub = {
+        **valid_3000(ev),
+        "limiting_factor": {"element": "line.l999", "kind": "thermal", "value": 110.0,
+                            "description": "Unchanged pre-existing overload."},
+    }
+    problems = check_submission(InterpretationSubmission.model_validate(sub), ev, req)
+    [problem] = [p for p in problems if p.startswith("10 ")]
+    assert "line.l999" in problem and label in problem
+
+
+def test_check_10_accepts_new_limiting_factor_from_three_mw_example(ctx):
+    req, ev = ctx
+    sub = InterpretationSubmission.model_validate(valid_3000(ev))
+    assert sub.limiting_factor.element == "150r.2"
+    assert sub.limiting_factor.value == 1.0562380800731714
+    assert check_submission(sub, ev, req) == []
 
 
 def test_check_4_finds_numbers_anywhere_in_the_input(ctx):
@@ -330,7 +439,7 @@ def test_check_4_finds_numbers_anywhere_in_the_input(ctx):
     assert 3000.0 in known                                   # station profile total_kw
     assert 0.8 in known                                      # check_result settings_used (C04 sanity range)
     assert 400.0 in known                                    # inside the placeholder caveat's text
-    sub = {**valid_3000(ev), "points": [{"kind": "context", "text": "x", "in_summary": False,
+    sub = {**valid_3000(ev), "points": [{"kind": "context", "section": "relative", "text": "x", "in_summary": False,
                                          "values": [{"name": "total", "value": 3000}, {"name": "sanity", "value": 0.8}]}]}
     assert _problems(sub, ctx) == []
 
@@ -351,6 +460,19 @@ def test_check_4_text_numbers_are_standalone_only(text, found):
     assert got == found
 
 
+def test_check_4_accepts_code_built_relative_facts(ctx):
+    req, ev = ctx
+    facts = build_relative_facts(req.grid_result)
+    sub = {
+        **valid_3000(ev),
+        "points": [{"kind": "context", "section": "relative", "text": "Code supplied the losses-kvar change.",
+                    "in_summary": False,
+                    "values": [{"name": "delta_losses_kvar", "value": facts.delta_losses_kvar}]}],
+    }
+    assert facts.delta_losses_kvar in input_numbers(req, facts)
+    assert check_submission(InterpretationSubmission.model_validate(sub), ev, req, facts) == []
+
+
 def test_check_4_rejects_an_invented_150(check_results):
     """150 appears only inside the node name '150r.2' (this profile is 12 x 250 kW), so it's invented."""
     sp = StationProfile(station_type="dc_fast", ports=12, kw_per_port=250.0)
@@ -359,7 +481,8 @@ def test_check_4_rejects_an_invented_150(check_results):
     ev = evaluate_rules(req.grid_result, req.check_result, sp)
     assert worst_new_overvoltage(req.grid_result).element.startswith("150")
     assert 150.0 not in input_numbers(req)
-    sub = {**valid_3000(ev), "points": [{"kind": "reason", "text": "x", "in_summary": True, "values": [{"name": "bus", "value": 150}]}]}
+    sub = {**valid_3000(ev), "points": [{"kind": "reason", "section": "relative", "text": "x", "in_summary": True,
+                                         "values": [{"name": "bus", "value": 150}]}]}
     [p] = check_submission(InterpretationSubmission.model_validate(sub), ev, req)
     assert p.startswith("4 points[0].values['bus'] = 150")
 
@@ -401,10 +524,11 @@ def test_valid_pick_is_accepted_first_time(check_results, tmp_path):
     r = interpret(req, llm, tmp_path)
     assert r.status == "ok" and r.verdict == "good" and r.confidence == "limited" and r.attempts == 1
     assert [f.rule_id for f in r.rules_applied] == ["C-1"] and r.allowed_confidence == ["limited", "low"]
-    assert r.followup_request is None and r.contract_version == "0.1.0"
+    assert r.followup_request is None and r.contract_version == "0.2.0"
     assert r.llm_model == "scripted-interpreter" and r.failure is None
     first = llm.prompts[0][1].content
     assert "'high' is ruled out: C-1" in first and "R-LIM" in first and "## The data" in first
+    assert '"relative_facts"' in first and '"delta_losses_kvar"' in first
 
 
 def test_forbidden_pick_then_valid(check_results, tmp_path):
@@ -416,6 +540,32 @@ def test_forbidden_pick_then_valid(check_results, tmp_path):
     assert llm.schemas[0].model_json_schema()["properties"]["verdict"]["enum"] == ["marginal", "bad"]
     retry = llm.prompts[1][-1].content
     assert "1 verdict 'good' isn't allowed" in retry and "V-A1" in retry and "attempt 1 of 3" in retry
+
+
+def test_missing_relative_summary_is_fed_back_then_fixed(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    good = valid_600(_ev(req))
+    llm = ScriptedInterpreter([{**good, "relative_summary": ""}, good])
+    result = interpret(req, llm, tmp_path)
+    assert result.status == "ok" and result.attempts == 2
+    assert "8 relative_summary is empty" in llm.prompts[1][-1].content
+
+
+def test_unchanged_limiting_factor_is_fed_back_then_fixed(check_results, tmp_path):
+    req = request_for("ok_3000", check_results)
+    gr = with_preexisting_thermal_violation(req.grid_result)
+    req = req.model_copy(update={"grid_result": gr})
+    good = valid_3000(_ev(req))
+    unchanged = {
+        **good,
+        "limiting_factor": {"element": "line.l999", "kind": "thermal", "value": 110.0,
+                            "description": "Unchanged pre-existing overload."},
+    }
+    llm = ScriptedInterpreter([unchanged, good])
+    result = interpret(req, llm, tmp_path)
+    assert result.status == "ok" and result.attempts == 2
+    retry = llm.prompts[1][-1].content
+    assert "10 limiting_factor.element 'line.l999' is labelled unchanged" in retry
 
 
 @pytest.mark.parametrize("problem,breaks", [
@@ -543,6 +693,33 @@ def test_interpretation_result_json_round_trip(check_results, tmp_path):
         assert InterpretationResult.model_validate_json(r.model_dump_json()) == r
 
 
+def test_legacy_interpretation_result_defaults_to_overall_section(check_results, tmp_path):
+    req = request_for("ok_600", check_results)
+    result = interpret(req, ScriptedInterpreter([valid_600(_ev(req))]), tmp_path)
+    legacy = result.model_dump(mode="json")
+    legacy.pop("relative_summary")
+    for point in legacy["points"]:
+        point.pop("section")
+    legacy["contract_version"] = "0.1.0"
+    loaded = InterpretationResult.model_validate(legacy)
+    assert loaded.relative_summary == ""
+    assert all(point.section == "overall" for point in loaded.points)
+    assert loaded.contract_version == "0.1.0"
+
+
+def test_new_interpretation_submissions_require_relative_summary_and_point_section(check_results):
+    ev = evaluate_rules(gr_of("ok_600"), check_results["ok_600"], PROFILES["ok_600"])
+    missing_relative = valid_600(ev)
+    missing_relative.pop("relative_summary")
+    with pytest.raises(ValidationError, match="relative_summary"):
+        InterpretationSubmission.model_validate(missing_relative)
+
+    missing_section = valid_600(ev)
+    missing_section["points"][0].pop("section")
+    with pytest.raises(ValidationError, match="section"):
+        InterpretationSubmission.model_validate(missing_section)
+
+
 def test_result_status_consistency():
     with pytest.raises(ValidationError, match="needs a failure report"):
         InterpretationResult(status="failed", rules_applied=[], allowed_verdicts=["bad"], allowed_confidence=["low"],
@@ -564,8 +741,8 @@ def test_transcript_and_attempt_folder(check_results, tmp_path):
     interpret(req, ScriptedInterpreter([good]), tmp_path, attempt=2)
     base = tmp_path / RUN_ID / "agent5"
     kinds = [json.loads(x)["kind"] for x in (base / "transcript.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert kinds == ["request", "rule_evaluation", "llm_prompt", "llm_reply", "checks", "llm_prompt", "llm_reply",
-                     "checks", "result"]
+    assert kinds == ["request", "rule_evaluation", "relative_facts", "llm_prompt", "llm_reply", "checks",
+                     "llm_prompt", "llm_reply", "checks", "result"]
     assert (base / "attempt_2" / "transcript.jsonl").is_file()
 
 
@@ -604,7 +781,8 @@ def test_prompt_states_the_placeholder_and_number_rules():
     text = PROMPT_PATH.read_text(encoding="utf-8")
     assert "The thermal results must not drive the verdict" in text
     assert "Choose the limiting factor (if one is needed) from the voltage results" in text
-    assert "Never state a difference, sum, ratio, percentage change or any other number you calculated" in text
+    assert "Never calculate a difference, sum, ratio or percentage change yourself" in text
+    assert "code has already supplied that exact number in `relative_facts`" in text
 
 
 # ---------------------------------------------------------------- json_schema: Point.values as a list
@@ -627,7 +805,9 @@ def test_schema_survives_the_anthropic_transform(allowed):
     assert set(t["properties"]) == set(InterpretationSubmission.model_fields)
     assert t["properties"]["verdict"]["enum"] == allowed[0] and t["properties"]["confidence"]["enum"] == allowed[1]
     point = t["$defs"]["Point"]["properties"]
-    assert set(point) == {"kind", "text", "values", "in_summary", "factor_id"}
+    assert set(point) == {"kind", "section", "text", "values", "in_summary", "factor_id"}
+    assert point["section"]["enum"] == ["overall", "relative"]
+    assert "section" in t["$defs"]["Point"]["required"]
     assert point["values"]["anyOf"][0] == {"type": "array", "items": {"$ref": "#/$defs/NamedValue"}}
     assert set(t["$defs"]["NamedValue"]["properties"]) == {"name", "value"}
     assert set(t["$defs"]["LimitingFactor"]["properties"]) == {"element", "kind", "value", "description"}
@@ -637,7 +817,7 @@ def test_schema_survives_the_anthropic_transform(allowed):
 
 def test_check_4_reads_the_list_form(ctx):
     req, ev = ctx
-    sub = {**valid_3000(ev), "points": [{"kind": "reason", "text": "x", "in_summary": True,
+    sub = {**valid_3000(ev), "points": [{"kind": "reason", "section": "relative", "text": "x", "in_summary": True,
                                          "values": [{"name": "a", "value": 3000}, {"name": "b", "value": 1.07}]}]}
     [p] = _problems(sub, ctx)
     assert p.startswith("4 points[0].values['b'] = 1.07")

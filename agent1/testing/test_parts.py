@@ -391,18 +391,18 @@ def test_guidance_for_a_forbidden_confidence(runs):
     assert guidance_for(failed, req).startswith("Your confidence 'high' isn't allowed: rule C-1 fired (")
 
 
-@pytest.mark.parametrize("breaks,code,phrase", [
-    (lambda s: {**s, "limiting_factor": None}, "2", "A bad verdict needs a limiting factor"),
-    (lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "element": "150r"}}, "3", "isn't in the data"),
-    (lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "x", "value": 1.0562}]}]}, "4", "every digit"),
-    (lambda s: {**s, "required_statements": []}, "5", "R-B2, R-B4, R-LIM"),
-    (lambda s: {**s, "points": []}, "6", "at least one point"),
-    (lambda s: {"verdict": "bad"}, "schema", "required format"),
+@pytest.mark.parametrize("breaks,codes,phrase", [
+    (lambda s: {**s, "limiting_factor": None}, ["2"], "A bad verdict needs a limiting factor"),
+    (lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "element": "150r"}}, ["3"], "isn't in the data"),
+    (lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "x", "value": 1.0562}]}]}, ["4"], "every digit"),
+    (lambda s: {**s, "required_statements": []}, ["5"], "R-B2, R-B4, R-LIM"),
+    (lambda s: {**s, "points": []}, ["6", "9"], "at least one point"),
+    (lambda s: {"verdict": "bad"}, ["schema"], "required format"),
 ])
-def test_guidance_templates(breaks, code, phrase, runs):
+def test_guidance_templates(breaks, codes, phrase, runs):
     req = runs["ok_3000"]
     failed = interpret(runs, "ok_3000", [breaks(valid_3000(ev(req)))] * 3)
-    assert failed_check_codes(failed, req) == [code]
+    assert failed_check_codes(failed, req) == codes
     assert phrase in guidance_for(failed, req)
 
 
@@ -454,7 +454,7 @@ def test_guardrail_2_finds_numbers_not_in_the_run(runs):
 def test_guidance_template_for_check_7(runs):
     req = runs["ok_600"]
     good = valid_600(ev(req))
-    bad = {**good, "points": [{**good["points"][0], "factor_id": "V-A1"}]}
+    bad = {**good, "points": [{**good["points"][0], "factor_id": "V-A1"}, *good["points"][1:]]}
     failed = interpret(runs, "ok_600", [bad] * 3)
     assert failed_check_codes(failed, req) == ["7"]
     assert guidance_for(failed, req) == ("A point's factor_id names a rule that didn't fire. Only these rules fired: "

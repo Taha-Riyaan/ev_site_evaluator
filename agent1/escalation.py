@@ -72,7 +72,7 @@ def guidance_for(result: InterpretationResult, request: InterpretRequest) -> Opt
             ids = [s.statement_id for s in evaluation.required_statements]
             notes.append(f"Include every required statement, each with its statement_id: {', '.join(ids)}.")
         elif code == "6":
-            notes.append("Write a summary paragraph and list at least one point.")
+            notes.append("Write an OVERALL summary, a RELATIVE summary, and list at least one point.")
         elif code == "7":
             fired = [f.rule_id for f in evaluation.fired_rules]
             notes.append("A point's factor_id names a rule that didn't fire. Only these rules fired: "

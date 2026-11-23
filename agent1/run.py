@@ -81,7 +81,11 @@ def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Sett
     ir = final.interpretation
     if final.verdict_source == "agent5":
         out.append(f"\nVerdict: {ir.verdict.upper()}   Confidence: {ir.confidence}")
+        out.append("\nOVERALL")
         out.append(_wrap(ir.summary))
+        if ir.relative_summary:
+            out.append("\nRELATIVE")
+            out.append(_wrap(ir.relative_summary))
         if ir.limiting_factor:
             lf = ir.limiting_factor
             out.append(f"\nLimiting factor: {lf.element} ({lf.kind}, {lf.value}): {lf.description}")
@@ -89,7 +93,7 @@ def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Sett
         for p in ir.points:
             mark = "*" if p.in_summary else "-"
             tag = f" [{p.factor_id}]" if p.factor_id else ""
-            out.append(f"  {mark} ({p.kind}){tag} {p.text}")
+            out.append(f"  {mark} ({p.section}, {p.kind}){tag} {p.text}")
         out.append("\nStatements:")
         for s in ir.required_statements:
             out.append(f"  {s.statement_id}:")

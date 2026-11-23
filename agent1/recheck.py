@@ -36,6 +36,7 @@ from agent3.runner import utc_stamp
 from agent4.models import CheckRequest, CheckResult
 from agent5.checks import _walk_numbers, input_numbers
 from agent5.models import InterpretationResult, InterpretRequest
+from rubric import build_relative_facts
 from station import StationProfile
 
 
@@ -69,8 +70,9 @@ def saved_station_profile(run_folder: Path) -> Optional[StationProfile]:
 def prose_numbers_not_in_data(result: InterpretationResult, request: InterpretRequest) -> list[tuple[str, float]]:
     """Numbers in Agent 5's sentences that are not a value from the input, even rounded to the digits shown.
     Informational (a calculated number, e.g. a difference, shows up here); not one of Agent 5's checks."""
-    known = input_numbers(request)
+    known = input_numbers(request, build_relative_facts(request.grid_result))
     texts = [("summary", result.summary or "")]
+    texts.append(("relative_summary", result.relative_summary))
     texts += [(f"points[{i}].text", p.text) for i, p in enumerate(result.points)]
     if result.limiting_factor:
         texts.append(("limiting_factor.description", result.limiting_factor.description))
@@ -188,10 +190,12 @@ def render(out: dict, settings: Agent1Settings) -> str:
             lines.append(f"  Verdict: {r.verdict}   Confidence: {r.confidence}")
             lf = r.limiting_factor
             lines.append("  Limiting factor: " + (f"{lf.element} ({lf.kind}, {lf.value}): {lf.description}" if lf else "none"))
-            lines.append(f"  Summary: {r.summary}")
+            lines.append(f"  OVERALL: {r.summary}")
+            if r.relative_summary:
+                lines.append(f"  RELATIVE: {r.relative_summary}")
             for p in r.points:
                 vals = ", ".join(f"{v.name}={v.value}" for v in p.values or [])
-                lines.append(f"  - ({p.kind}{', ' + p.factor_id if p.factor_id else ''}) {p.text}"
+                lines.append(f"  - ({p.section}, {p.kind}{', ' + p.factor_id if p.factor_id else ''}) {p.text}"
                              + (f"  [{vals}]" if vals else ""))
             for s in r.required_statements:
                 lines.append(f"  {s.statement_id}: {s.text}")
