@@ -7,15 +7,17 @@ An agentic tool that evaluates **one EV charging site** a user enters. It checks
 
 | # | Agent | Role | Status |
 |---|---|---|---|
-| 1 | Orchestrator | Takes the user's input, routes, can send the run back to any agent | built and tested offline (graph, checkpointing; no CLI yet) |
- | 2 | Site Resolver | Removed (2026-11-22): the form gives the bus; Agent 3's code preflight checks it | removed (tag agent2-stub-v0.1) || 3 | Grid Agent | Baseline vs with-charger power flow through PowerMCP; reports facts | **prototype built and tested** |
+| 1 | Orchestrator | Takes the user's input, routes, can send the run back to any agent | built and tested (graph, checkpointing, CLI `python -m agent1.run`, web UI) |
+| 2 | Site Resolver | Removed (2026-11-22): the form gives the bus; Agent 3's code preflight checks it | removed (tag agent2-stub-v0.1) |
+| 3 | Grid Agent | Baseline vs with-charger power flow through PowerMCP; reports facts | **prototype built and tested** |
 | 4 | Result Checker | Plausibility checks (code rules plus LLM) | built and tested offline (v0.1.0) |
-| 5 | Interpreter | Verdict, reasoning, risks, caveats | not built |
+| 5 | Interpreter | Verdict, reasoning, risks, caveats | built and tested (v0.1.0) |
 | 6 | Reviewer | Checks the interpretation against the data | not built |
 
 ## Design records (read before changing architecture)
 - `docs/design_decisions.md`: system-wide decisions. **Authoritative**: where anything conflicts with it, it wins.
 - `docs/agent3_record.md`: everything decided and found for Agent 3.
+- `docs/ui_record.md`: the web UI and HTTP API.
 - `docs/grid_data_sources.md`: data sources (utilities don't publish usable distribution models, so synthetic and IEEE test feeders are used).
 - `docs/powermcp_tool_inventory.md`: PowerMCP tools (OpenDSS section in full).
 
@@ -38,6 +40,8 @@ ev_site_evaluator/
   rubric.py              the interpretation rules (verdict, confidence, required statements); shared with Agent 6
   agent5/                Interpreter: models.py, settings.py, checks.py, runner.py, INTERPRET_PROMPT.md, testing/
   agent1/                Orchestrator: models.py, settings.py, intake.py, routing.py, limits.py, history.py, final_output.py, escalation.py, testing/ (graph.py, nodes.py, run.py from phase 4)
+  back_end/              HTTP API (FastAPI): main.py (POST /api/evaluations, serves the form), test_main.py
+  front_end/             The web form: index.html, script.js, styles.css
 
 
 ```
@@ -70,6 +74,7 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 4. **Don't modify PowerMCP** or anything in its environment.
 5. Keep changes to what was asked. If something else looks wrong, mention it rather than fixing it.
 6. The user coordinates several agents. When a change is done, say what you changed and which files, so the next agent can pick up from there.
+7. **Docs follow every change.** Once everything is changed, prompt the user to update the docs in the claude.ai project, with a ready-to-paste message listing the exact changes. Once the user confirms the project docs are updated, update the `docs/` copies in Claude Code to match (the one exception to "never edit them").
 
 ## Free test commands (run only when asked)
 | Command | Checks |
@@ -77,10 +82,9 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 | `python -m pytest agent3/testing/test_runner.py -q` | Agent 3 offline tests |
 | `python -m agent3.testing.checklist --mode standin` | Agent 3 full checklist with the scripted stand-in (real PowerMCP, no LLM) |
 | `python -m agent3.run_case --bus 60 --kw 600 --standin` | One Agent 3 run with the stand-in |
-| `python -m pytest agent1/testing agent2/testing agent3/testing agent4/testing agent5/testing fixtures -q` | All offline tests |
+| `python -m pytest -q` | All offline tests, including the web API's |
 | `python -m fixtures.make_grid_results` | Regenerate the shared GridResult fixtures (stand-in, real PowerMCP, no LLM) |
-python -m agent1.run --demo demo_site_a --station-type dc_fast --ports 4 --kw-per-port 150
-
- python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 --standin
+| `python -m uvicorn back_end.main:app` then tick Test mode | The web form with the stand-ins (free) |
+| `python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 --standin` | One full pipeline run with the stand-ins |
 
 Live versions (cost money, need the user's OK): `python -m agent3.testing.checklist --mode live [--cases ...]`, `python -m agent3.run_case --bus 60 --kw 600`.
