@@ -69,8 +69,118 @@ main {
   font: inherit;
   font-size: 15px;
   line-height: 1.6;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.result-output p {
+  margin: 0 0 10px;
+}
+
+.result-output h3 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+.result-output h4 {
+  margin: 14px 0 6px;
+  font-size: 15px;
+}
+
+.run + .run {
+  margin-top: 22px;
+  padding-top: 22px;
+  border-top: 1px solid #d8e1d9;
+}
+
+.status {
+  font-weight: 650;
+}
+
+.verdict-line {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.muted {
+  color: #728078;
+  font-weight: 400;
+}
+
+.banner,
+.warning {
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-weight: 650;
+}
+
+.banner {
+  background: #e4ecf7;
+  color: #23406b;
+}
+
+.warning {
+  background: #fbefd9;
+  color: #6b4a12;
+}
+
+.notices {
+  margin: 0 0 10px;
+  padding-left: 20px;
+  color: #728078;
+}
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+th,
+td {
+  padding: 4px 8px;
+  border-bottom: 1px solid #e1e8e1;
+  text-align: left;
+  vertical-align: top;
+}
+
+.raw pre {
+  max-height: 360px;
+  overflow: auto;
+  padding: 12px;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+details summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.options {
+  margin-top: 18px;
+}
+
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.checkbox input {
+  width: 20px;
+  min-height: 20px;
+}
+
+.form-card p.note {
+  margin: 10px 0 0;
+  font-size: 14px;
 }
 
 .result-output:empty {
@@ -93,7 +203,8 @@ label {
   font-weight: 650;
 }
 
-input {
+input,
+select {
   width: 100%;
   min-height: 64px;
   padding: 0 18px;
@@ -111,7 +222,8 @@ input::placeholder {
   color: #a0aaa2;
 }
 
-input:focus-visible {
+input:focus-visible,
+select:focus-visible {
   border-color: #398454;
   box-shadow: 0 0 0 3px rgb(57 132 84 / 16%);
 }
@@ -135,9 +247,14 @@ button {
   transition: background 150ms ease, transform 150ms ease;
 }
 
-button:hover {
+button:hover:enabled {
   transform: translateY(-1px);
   background: #1e6037;
+}
+
+button:disabled {
+  background: #8fae9a;
+  cursor: wait;
 }
 
 button:focus-visible {

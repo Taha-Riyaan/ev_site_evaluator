@@ -13,21 +13,44 @@
       <main>
         <section class="form-card" aria-labelledby="form-title">
           <h2 id="form-title">Evaluate a new site</h2>
-          <p>Enter a grid, the desired bus and the metrics of the station to get started.</p>
-          <form action="" method="get">
-            <label for="bus">Feeder bus #</label>
-            <input id="bus" name="bus" type="number" placeholder="e.g. 60" required>
+          <p>Enter the bus to connect to and the station's details. The study runs on the default feeder unless you name another one.</p>
+          <form>
+            <label for="bus">Bus</label>
+            <input id="bus" name="bus" type="text" placeholder="e.g. 60" autocomplete="off" required>
             <label for="station_type">Type of station</label>
             <select name="station_type" id="station_type" required>
               <option value="" selected disabled hidden></option>
-              <option value="dc_fast">Fast charging station</option>
-              <option value="level2_commercial">Commercial charging station</option>
-              <option value="level2_home">Home charging station</option>
+              <option value="dc_fast">DC fast charging (three-phase)</option>
+              <option value="level2_commercial">Level 2 commercial (three-phase)</option>
+              <option value="level2_home">Level 2 home (single-phase: not evaluated yet)</option>
             </select>
-            <label for="port"># of ports</label>
-            <input id="port" name="port" type="number" placeholder="e.g. 3" required>
-            <label for="kw_per_port">kw per port</label>
-            <input id="kw_per_port" name="kw_per_port" type="number" placeholder="e.g. 150" required>
+            <label for="ports">Number of ports</label>
+            <input id="ports" name="ports" type="number" min="1" step="1" placeholder="e.g. 4" required>
+            <label for="kw_per_port">kW per port</label>
+            <input id="kw_per_port" name="kw_per_port" type="number" min="0" step="any" placeholder="e.g. 150" required>
+
+            <details class="options">
+              <summary>More options</summary>
+              <label for="simultaneity">Simultaneity (optional)</label>
+              <input id="simultaneity" name="simultaneity" type="number" min="0" max="1" step="any"
+                     placeholder="1.0: every port at full power (the worst case)">
+              <label for="model_file">Feeder file (optional)</label>
+              <input id="model_file" name="model_file" type="text" autocomplete="off"
+                     placeholder="The default feeder (FLOW_DEFAULT_MODEL_FILE)">
+              <label for="load_levels">Load levels</label>
+              <select name="load_levels" id="load_levels">
+                <option value="as_modelled" selected>As modelled (one study)</option>
+                <option value="standard">Standard: as modelled, 0.7 and 0.4 (three studies)</option>
+              </select>
+            </details>
+
+            <label class="checkbox" for="standin">
+              <input id="standin" name="standin" type="checkbox">
+              Test mode: free scripted stand-ins, not a real study
+            </label>
+            <p class="note">A real study calls AI models and costs money; the actual cost is shown after each run.
+              It takes a few minutes (three studies for standard load levels): keep this page open.</p>
+
             <button type="submit">
               Evaluate site
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -38,7 +61,7 @@
         </section>
         <section class="result-card" aria-labelledby="result-title">
           <h2 id="result-title">Results</h2>
-          <pre id="result" class="result-output" aria-live="polite"></pre>
+          <div id="result" class="result-output" aria-live="polite"></div>
         </section>
       </main>
     </div>

@@ -54,6 +54,9 @@ An agentic tool that evaluates one EV charging site: it checks whether the local
 | `agent1/graph.py` | The LangGraph graph, SQLite checkpointing (`runs/checkpoints.sqlite`), `run_evaluation`, `resume_evaluation` |
 | `agent1/run.py` | The command-line entry point: `python -m agent1.run ...` (see "Evaluating a site") |
 | `agent1/testing/` | Offline tests for the Orchestrator's parts, every route through the graph, and the entry point; `standins.py` holds the stand-in agents (incl. `--standin`) |
+| `back_end/main.py` | The HTTP API (FastAPI): `POST /api/evaluations`, and it serves the web form |
+| `front_end/` | The web form: `index.html`, `script.js`, `styles.css` |
+| `back_end/test_main.py` | The API's offline tests (fake and scripted agents, no cost) |
 
 ## Setup (Windows)
 
@@ -74,7 +77,7 @@ Run these **from the repo root** with the project's `.venv` active.
 | Command | What it does | Cost |
 |---|---|---|
 | `python -m pytest agent3/testing/test_runner.py -q` | Agent 3 runner and preflight offline tests (72) | free |
-| `python -m pytest agent1/testing agent3/testing agent4/testing agent5/testing fixtures -q` | All offline tests (544: Orchestrator 185, Agent 3 194, Agent 4 81, Agent 5 80, fixtures 4) | free |
+| `python -m pytest -q` | All offline tests (553: Orchestrator 185, Agent 3 194, Agent 4 81, Agent 5 80, fixtures 4, web API 9) | free |
 | `python -m agent3.testing.checklist --mode standin` | Full checklist with the scripted stand-in; tests the plumbing on your machine | free |
 | `python -m agent3.run_case --bus 60 --kw 600 --standin` | One run with the stand-in | free |
 | `python -m agent3.testing.checklist --mode live --cases ok_600` | One real run with Claude | ~$1.2–1.4 |
@@ -104,17 +107,18 @@ Each run writes `<run_id>/agent3/transcript.jsonl` (every model turn and tool ca
 
 Exit code: 0 completed, 2 stopped (no verdict, on purpose), 1 failed. Only three-phase stations (`dc_fast`, `level2_commercial`) are evaluated for now. Each run writes `runs/<run_id>/` with a subfolder per agent (`agentN/`, then `agentN/attempt_N/` on reruns) and `orchestrator/final_output.json` and `history.json`. Checkpoints go to `runs/checkpoints.sqlite`. Costs need prices in `FLOW_LLM_PRICES`; without them the cost shows as `-`.
 
-## HTTP API
-From the repository root with the project's `.venv` active, start the app:
+## The web form and HTTP API
+From the repository root with the project's `.venv` active, start the app, then open `http://127.0.0.1:8000/`:
 ```
-python -m uvicorn back_end.main:app --reload
+python -m uvicorn back_end.main:app
 ```
 
-Open `http://127.0.0.1:8000/` to use the web form. The form submits the bus as a developer-mode request.
+The form takes the bus (any name, e.g. `60` or `150r`), the station type, ports and kW per port, and under **More options** the simultaneity, a feeder file (default: `FLOW_DEFAULT_MODEL_FILE`) and the load levels (`standard` runs three studies). **Test mode** uses the free scripted stand-ins (like `--standin`); its results are labelled "Test mode: scripted results, not a real study". A real study calls the LLMs and costs money; the page shows the actual cost after each run (from `FLOW_LLM_PRICES`).
 
-After filling out the web form clicking the evaluate site button will commence the evaluation of the new load on the default grid.
-
-The endpoint runs the evaluation before responding with the `FinalOutput` JSON. Invalid request bodies return HTTP 422; evaluations that stop normally return their stop result in the response.
+`POST /api/evaluations` (add `?standin=true` for test mode) takes the form (`EvaluationRequest`) and answers when the run has finished. The answer holds each run's `FinalOutput` unchanged, its steps with token use and cost, and its run folder: one run, or one per load level with the summary line and the total cost.
+- Invalid forms answer 422 before anything runs. A run that stops normally (e.g. `phase_mismatch`) answers 200 with its stop reason. An error during the run answers 500 with its message, run ID and run folder.
+- A real study takes minutes (standard load levels: three studies in a row, in one request). Neither the server nor the page sets a time limit. If the connection drops anyway, the run carries on on the server: the console shows each run ID when it starts, and the results are saved under `runs/`.
+- Each evaluation runs on its own thread with its own event loop, so it also works under `--reload` on Windows (where uvicorn's loop can't start the PowerMCP subprocess).
 
 ## Regenerating the answer key
 If the settings or the feeder change, run this from the repo root with the **PowerMCP** Python:
