@@ -18,16 +18,14 @@ from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent1.models import Counters, EvaluationRequest, FinalOutput, HistoryEntry, RuleAssignment, StopReason
-from agent2.models import SiteResult
 from agent3.models import GridResult
 from agent4.models import CheckResult
 from agent5.models import InterpretationResult
 from station import StationProfile
 
 # The agents in path order, and the slot each one writes.
-AGENT_ORDER: tuple[str, ...] = ("agent2", "agent3", "agent4", "agent5")
-SLOTS: dict[str, str] = {"agent2": "site_result", "agent3": "grid_result", "agent4": "check_result",
-                         "agent5": "interpretation"}
+AGENT_ORDER: tuple[str, ...] = ("agent3", "agent4", "agent5")
+SLOTS: dict[str, str] = {"agent3": "grid_result", "agent4": "check_result", "agent5": "interpretation"}
 
 
 class StopInfo(BaseModel):
@@ -59,7 +57,6 @@ class RunState(BaseModel):
     station_profile: Optional[StationProfile] = Field(default=None, description="With total_kw and phases filled in.")
 
     # --- slots: one per agent ---
-    site_result: Optional[SiteResult] = None
     grid_result: Optional[GridResult] = None
     check_result: Optional[CheckResult] = None
     interpretation: Optional[InterpretationResult] = None
@@ -83,7 +80,7 @@ class RunState(BaseModel):
     load_level: Optional[str] = Field(default=None, description="'as_modelled' or the multiplier, e.g. '0.7'. "
                                                                 "Empty = as modelled.")
     level_model_file: Optional[str] = Field(
-        default=None, description="The generated master Agent 3 studies instead of the resolved model file "
+        default=None, description="The generated master Agent 3 studies instead of the form's model file "
                                   "(a level other than as modelled).")
 
 

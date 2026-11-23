@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from agent1.agents import Agents
-from agent2.resolver import resolve_site
-from agent2.settings import load_settings as load_agent2_settings
 from agent3.models import GridRequest, GridResult, RunFacts
 from agent4.models import CheckRequest, CheckResult
 from agent4.runner import run_result_checker
@@ -33,11 +31,7 @@ PROFILES = {"ok_600": {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150
 
 
 def dev_form(case: str = "ok_600", bus: str = "60", **extra) -> dict:
-    return {"mode": "developer", "bus": bus, "station_profile": PROFILES[case], **extra}
-
-
-def demo_form(name: str = "demo_site_a", case: str = "ok_600") -> dict:
-    return {"mode": "demo", "demo_location": name, "station_profile": PROFILES[case]}
+    return {"bus": bus, "station_profile": PROFILES[case], **extra}
 
 
 def gr_ok(case: str = "ok_600") -> GridResult:
@@ -100,7 +94,6 @@ def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = No
                 interpreter: Optional[ScriptedInterpreter] = None, router: Optional[ScriptedRouter] = None,
                 agent4: Any = None) -> Agents:
     reviewer = reviewer or ScriptedReviewer()
-    a2 = load_agent2_settings(ieee123_model_file=FEEDER)
 
     async def run4(request: CheckRequest, *, runs_root: Path, attempt: int) -> CheckResult:
         return await run_result_checker(request, runs_root=runs_root, settings=load_agent4_settings(), llm=reviewer,
@@ -110,7 +103,7 @@ def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = No
         return await run_interpreter(request, runs_root=runs_root, settings=load_agent5_settings(), llm=interpreter,
                                      attempt=attempt)
 
-    return Agents(agent2=lambda req: resolve_site(req, a2), agent3=grid, agent4=agent4 or run4, agent5=run5,
+    return Agents(agent3=grid, agent4=agent4 or run4, agent5=run5,
                   router=router or ScriptedRouter(), sleep=Sleeps())
 
 

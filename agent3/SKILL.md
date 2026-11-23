@@ -2,7 +2,7 @@
 name: ev-charger-grid-study
 description: Run a baseline-versus-charger power-flow study for one EV charger at one bus of an OpenDSS feeder using the PowerMCP OpenDSS tools, and report it through submit_result by pointing to the saved tool results. Use for Agent 3 (Grid Agent) of the EV charging siting system.
 metadata:
-  version: "0.3.3"
+  version: "0.3.4"
   owner: Taha Riyaan
   scope: prototype (3-phase charger, constant power, pf 1.0, snapshot, built-in feeder load)
 ---
@@ -44,10 +44,9 @@ You **report facts**. You do not judge whether the site is good or whether the r
   - Any other compile error: recompile (up to 3 attempts), then `compile_failed`.
 - If the line ratings look like defaults (`line min norm amps` = `line max norm amps`), code raises a `placeholder_line_ratings` caveat. You don't add it.
 
-### 2. Check the bus (before any solve)
-- Call `get_buses_records`. Its view shows the bus count and the row for `request.bus` (`name`, `nodes`, `kv_base`), or `bus <x> not found among N buses`. Note its ID (`feeder.buses`).
-  - Not found: submit `bus_not_found` (stage `bus_check`).
-  - Its `nodes` must include 1, 2 and 3. If not: submit `phase_mismatch` (stage `bus_check`), saying which nodes were found.
+### 2. Read the bus and the feeder's controls (before any solve)
+- Code has already checked, before you started, that `request.bus` is in the model and has all three phases.
+- Call `get_buses_records`. Its view shows the bus count and the row for `request.bus` (`name`, `nodes`, `kv_base`). Note its ID (`feeder.buses`).
 - **`kv_base` is line-to-neutral.** The 3-phase charger needs line-to-line kV: `kV = kv_base × √3` (e.g. 2.4017771198288433 → about 4.16). Use the full, unrounded product in `add_element`.
 - Call `get_regcontrols_records` (`feeder.regcontrols`): the regulator transformers are its `transformer` list. Code reads them from there.
 - Call `get_pd_elements_records` (`feeder.pd_elements`). Its view lists the capacitor names.
@@ -106,4 +105,4 @@ Call `submit_result` once:
 Code then builds the facts and checks them (rules V1–V8: signs, the charger bus within the feeder's own min and max, feeder power rising, losses rising unless controls changed, the required run facts, no duplicates, every violation really outside its limit). Those checks run on code's output, so they don't come back to you.
 
 ## Failure submissions
-Any status other than `ok` needs `failed_stage` and a one-line `reason`. Give the pointers that exist: `feeder` IDs already taken, and the **`baseline` pointers whenever the baseline solved**. Statuses: `model_not_found`, `compile_failed`, `bus_not_found`, `phase_mismatch`, `charger_add_failed`, `base_not_converged`, `charger_not_converged`, `unexpected_error`. (`step_limit_reached` is set by the runner, not by you.)
+Any status other than `ok` needs `failed_stage` and a one-line `reason`. Give the pointers that exist: `feeder` IDs already taken, and the **`baseline` pointers whenever the baseline solved**. Statuses: `model_not_found`, `compile_failed`, `charger_add_failed`, `base_not_converged`, `charger_not_converged`, `unexpected_error`. (`step_limit_reached` is set by the runner, not by you.)

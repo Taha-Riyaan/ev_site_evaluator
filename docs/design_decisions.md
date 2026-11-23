@@ -1,8 +1,6 @@
-> **Copy for Claude Code.** Source of truth: the claude.ai project doc `claude/EV_Siting_Design_Decisions.md` (copied 2026-11-16). Do not edit this copy; ask the user to update the original, then refresh this file.
-
 # EV Charging Siting Agent: System Design Decisions
 
-2026-11-01 · Taha Riyaan (with John Lopes) · last edited 2026-11-16 with Taha's permission
+2026-11-01 · Taha Riyaan (with John Lopes) · last edited 2026-11-22 with Taha's permission
 
 > **🔒 PROTECTED DOCUMENT: READ THIS BEFORE DOING ANYTHING WITH IT**
 >
@@ -90,11 +88,19 @@ The general direction is adopted. The exact shape may change.
 ### 3.8 Routing: hybrid (decided)
 - **A coded routing table** (22 rules) for every known outcome, with **a bounded LLM** consulted only when no rule matches; it picks from a fixed list (rerun, go back, stop). Details: Orchestrator contract §2.4–2.7. *(Updated 2026-11-15 with Taha's permission.)*
 
+### 3.9 Study setup for large feeders (decided 2026-11-16)
+- **Voltage levels,** from ANSI C84.1's system-voltage classes: **service** (≤ 1 kV line-to-line) is checked against ANSI Range A at the service point; **primary** (> 1 kV and < 100 kV) against the NY DPS interconnection criteria; **≥ 100 kV is not assessed**. Violations carry their level, and counts are reported per level.
+- **The charger is added with `status=fixed`,** so load scaling doesn't scale it.
+- **Optional load levels** (`--load-levels standard`): the case is run as modelled, at 0.7 and at 0.4, each as its own child run; the results are combined. Agent 5's limitation statement names the load level.
+- **Control-iteration limit 100** (a placeholder; precedent: the IEEE 9500 master's `maxcontroliter=100`).
+- **Thermal:** from the loading table, every phase on every terminal, strictly over 100% of the normal rating. The neutral is not assessed.
+- Details: Agent 3 record §14. *(Added 2026-11-16 with Taha's permission.)*
+
 ## 4. Data sources (summary of research)
 
 *(Shortened 2026-11-15 with Taha's permission; the full detail moved to the reference doc below.)*
 - **The original brief started from New York City.** Research on 2026-11-01 found that utilities, including Con Edison, publish capacity and GIS data but **no distribution model that can be solved in OpenDSS** (topology, impedances, ratings). Transmission models are restricted as CEII.
-- **So the power-flow check uses test or synthetic feeders.** The IEEE 123-bus is the working feeder.
+- **So the power-flow check uses test or synthetic feeders.** The IEEE 123-bus is the working feeder. The IEEE 8500-node is the final case (chosen 2026-11-22); NREL SMART-DS is benched. *(Added 2026-11-22 with Taha's permission.)*
 - **Full research record** (Con Ed services and fields, other capacity sources, candidate synthetic and test feeders, and how the Con Ed data could still serve as a screening layer): `claude/REFERENCE — Grid data sources research (NYC, synthetic).md`.
 
 ## 5. Open questions (parked)
@@ -110,9 +116,9 @@ The general direction is adopted. The exact shape may change.
 | Shared rules and units | **Resolved:** the rules module is `rubric.py`, used by Agent 5 and to be shared with the Reviewer (Agent 5 contract §3). Units: kW, per-unit voltage, % loading |
 | Logging and tracing | **Resolved:** SQLite checkpointing, a per-step history log, and a transcript per agent (Orchestrator contract §2.9, §4.5) |
 | Human checkpoints | **Resolved:** one checkpoint (confirm parsed input) once a free-text front end exists; a setting, off by default (Orchestrator contract §2.10) |
-| Evaluation | **Partly resolved:** offline tests, Agent 3's checklist against an independently generated answer key (37/37 live, 2026-11-15), and live 600 kW / 3 MW cases matching the expected verdicts in the contracts. Case studies on other test systems are still to do |
+| Evaluation | **Partly resolved:** offline tests, Agent 3's checklist against an independently generated answer key (37/37 live, 2026-11-15), and live 600 kW / 3 MW cases matching the expected verdicts in the contracts. On the IEEE 8500-node (2026-11-16), independent reference code matched every number the wrapper extracted, and live Agent 3 and full-pipeline runs completed. Case studies on other test systems are still to do. *(Added 2026-11-16 with Taha's permission.)* |
 | Objective function | Open. The supervisor's objective was for ranking; it may not be needed for evaluating one site (not confirmed) |
-| Data source | Open. A test feeder **with real line ratings** is needed (supervisor, 2026-11-09). Research: §4 and the reference doc |
+| Data source | **Resolved 2026-11-22: the IEEE 8500-node is the final case and the thermal case.** It has real line ratings (156–580 A) and runs end to end (2026-11-16). Research: §4 and the reference doc. *(Updated 2026-11-22 with Taha's permission.)* |
 
 ## 6. Other relevant points
 
@@ -125,11 +131,14 @@ The general direction is adopted. The exact shape may change.
   - File access is limited by `POWERIO_MCP_ALLOWED_ROOTS`, which matters for portability (§3.6).
   - A server instance holds **one circuit in memory at a time**.
   - The current-violation tool returns % loading and checks only Terminal1 on transformers, so a secondary-only overload is missed. Agent 3 takes thermal violations from the loading table, which rates each winding separately (py-dss-toolkit 0.20.0). *(Added 2026-11-16 with Taha's permission.)*
+  - When controls don't settle within the iteration limit, OpenDSS error 485 opens a modal pop-up in PowerMCP's engine that stalls the run. Agent 3 sets the limit explicitly (§3.9). *(Added 2026-11-16 with Taha's permission.)*
 - The PowerSkills `opendss` skill lists **tool names that no longer exist** (`compile_and_solve`, `set_load_multiplier`, ...). Use the real names from the PowerMCP source.
 
 ### Test feeders
 - **IEEE 13-bus:** no real line ratings (every line defaults to 400 A), so its thermal results are meaningless.
 - **IEEE 123-bus:** the working feeder for the pipeline. Its line ratings are also OpenDSS defaults (400 A), so its thermal results are placeholders too. *(Updated 2026-11-15 with Taha's permission.)*
+- **IEEE 8500-node:** real line ratings and 120 V secondaries; tested end to end 2026-11-16. Its base case is a heavy peak (193 voltage and 61 thermal violations before any charger). Final case and thermal case (2026-11-22). *(Added 2026-11-16 with Taha's permission; updated 2026-11-22 with Taha's permission.)*
+- **IEEE 9500-node:** parked; its storage elements make the solve diverge in PowerMCP's OpenDSS. *(Added 2026-11-16 with Taha's permission.)*
 
 ### Precedent
 - **PowerWF "Grid Impact Evaluation":** a working LangGraph app for a large new load at a candidate bus (baseline → add load → re-solve → contingency → LLM summary). Useful as a template for the graph's shape and tool calling, not to reuse directly.

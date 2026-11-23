@@ -119,18 +119,11 @@ class ProcedureStandIn(_GeneratorStandIn):
             yield fail("model_not_found", "compile", "model summary shows 0 buses")
             return
 
-        # 2. Check the bus (from the buses view)
+        # 2. Read the bus (from the buses view; code's preflight already checked it)
         buses = yield _call("get_buses_records")
         feeder["buses"] = buses["id"]
-        if "not found among" in buses["body"]:
-            yield fail("bus_not_found", "bus_check", f"bus '{req.bus}' not in get_buses_records")
-            return
-        m = re.search(r"nodes=\[([^\]]*)\], kv_base=(\S+)$", buses["body"])
-        nodes = [int(x) for x in m.group(1).split(",") if x.strip()]
-        if not {1, 2, 3} <= set(nodes):
-            yield fail("phase_mismatch", "bus_check", f"bus '{req.bus}' has nodes {nodes}; a 3-phase charger needs 1, 2, 3")
-            return
-        kv = float(m.group(2)) * math.sqrt(3)  # unrounded
+        m = re.search(r"kv_base=(\S+)$", buses["body"])
+        kv = float(m.group(1)) * math.sqrt(3)  # unrounded
         feeder["regcontrols"] = (yield _call("get_regcontrols_records"))["id"]
         pd = yield _call("get_pd_elements_records")
         feeder["pd_elements"] = pd["id"]
@@ -227,9 +220,9 @@ class InvalidThenValid:
     async def ainvoke(self, messages):
         self.calls += 1
         if self.calls == 1:
-            return AIMessage(content="", tool_calls=[_call("submit_result", status="bus_not_found")])
-        return AIMessage(content="", tool_calls=[_call("submit_result", status="bus_not_found", failed_stage="bus_check",
-                                                       reason="bus 'x' not found")])
+            return AIMessage(content="", tool_calls=[_call("submit_result", status="compile_failed")])
+        return AIMessage(content="", tool_calls=[_call("submit_result", status="compile_failed", failed_stage="compile",
+                                                       reason="the model didn't compile")])
 
 
 class Looper:

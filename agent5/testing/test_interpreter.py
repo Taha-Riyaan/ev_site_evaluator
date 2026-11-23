@@ -401,7 +401,7 @@ def test_valid_pick_is_accepted_first_time(check_results, tmp_path):
     r = interpret(req, llm, tmp_path)
     assert r.status == "ok" and r.verdict == "good" and r.confidence == "limited" and r.attempts == 1
     assert [f.rule_id for f in r.rules_applied] == ["C-1"] and r.allowed_confidence == ["limited", "low"]
-    assert r.followup_request is None and r.nearest_station is None and r.contract_version == "0.1.0"
+    assert r.followup_request is None and r.contract_version == "0.1.0"
     assert r.llm_model == "scripted-interpreter" and r.failure is None
     first = llm.prompts[0][1].content
     assert "'high' is ruled out: C-1" in first and "R-LIM" in first and "## The data" in first
@@ -552,10 +552,9 @@ def test_result_status_consistency():
                              attempts=1, llm_model="x")
 
 
-def test_reserved_fields_say_so():
+def test_reserved_field_says_so():
     props = InterpretationResult.model_json_schema()["properties"]
-    for name in ("followup_request", "nearest_station"):
-        assert "Reserved for later; always empty" in props[name]["description"]
+    assert "Reserved for later; always empty" in props["followup_request"]["description"]
 
 
 def test_transcript_and_attempt_folder(check_results, tmp_path):

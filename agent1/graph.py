@@ -1,6 +1,6 @@
 """The Orchestrator's LangGraph graph (contract §2.3-§2.10), with SQLite checkpointing.
 
-    intake -> agent2 -> agent3 -> agent4 -> agent5 -> finish     (the normal path)
+    intake -> agent3 -> agent4 -> agent5 -> finish     (the normal path)
     plus: escalate (Agent 5's ladder), route_llm (the bounded LLM), reruns and back_to moves
 
 Every node sets `next_node`; one conditional edge per node follows it. The run ID (Agent 3's format,
@@ -26,13 +26,12 @@ from langgraph.graph import END, START, StateGraph
 from agent1 import models as m1
 from agent1.agents import Agents, default_agents
 from agent1.final_output import build_final_output
-from agent1.intake import intake, site_request
+from agent1.intake import intake
 from agent1.load_levels import (
     LEVEL_SETS, LevelRun, LoadLevelError, derived_master, level_label, levels_record, run_id_suffix,
 )
 from agent1.nodes import Nodes
 from agent1.settings import Agent1Settings, load_settings
-from agent2 import models as m2
 from agent3 import models as m3
 from agent3.runner import utc_stamp
 from agent4 import models as m4
@@ -41,13 +40,13 @@ import rubric
 import state as st
 import station
 
-NODES = ("intake", "agent2", "agent3", "agent4", "agent5", "escalate", "route_llm", "finish")
+NODES = ("intake", "agent3", "agent4", "agent5", "escalate", "route_llm", "finish")
 RECURSION_LIMIT = 100  # LangGraph's own step cap; the run's real limits are the counters (§2.6)
 
 # Our model classes, allowed when a checkpoint is loaded (everything else is refused, not just warned about).
 _CHECKPOINT_CLASSES = [
     m1.EvaluationRequest, m1.Counters, m1.HistoryEntry, m1.ModelTokens, m1.RuleAssignment, m1.FinalOutput,
-    m2.SiteResult, m3.GridResult, m4.CheckResult, m5.InterpretationResult,
+    m3.GridResult, m4.CheckResult, m5.InterpretationResult,
     st.RunState, st.StopInfo, st.PendingChoice, station.StationProfile, rubric.FiredRule,
 ]
 CHECKPOINT_SERDE = JsonPlusSerializer(
@@ -146,13 +145,13 @@ def wants_levels(form: Any) -> bool:
     return len(LEVEL_SETS.get(choice, [None])) > 1
 
 
-def _stop_before_levels(run_id: str, level_set: str, mode: str, stop_reason: str, settings: Agent1Settings,
+def _stop_before_levels(run_id: str, level_set: str, stop_reason: str, settings: Agent1Settings,
                         started: datetime, route: str, **context) -> LevelsOutcome:
     """The parent run stops before any level ran: one orchestrator step, the usual final output and history
     files under runs/<run_id>/orchestrator/, and levels.json with no levels."""
     entry = m1.HistoryEntry(step=1, agent="orchestrator", attempt=1, started_at=started,
                             ended_at=datetime.now(timezone.utc), outcome=stop_reason, route=route)
-    out = build_final_output(run_id=run_id, mode=mode, steps=1, stop_reason=stop_reason, **context)
+    out = build_final_output(run_id=run_id, steps=1, stop_reason=stop_reason, **context)
     folder = Path(settings.runs_dir) / run_id / "orchestrator"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "final_output.json").write_text(out.model_dump_json(indent=2), encoding="utf-8")
@@ -168,10 +167,9 @@ async def run_evaluation_levels(form: Any, *, settings: Optional[Agent1Settings]
                                 checkpointer=None) -> LevelsOutcome:
     """Evaluate the site at every load level of the form's level set (LEVEL_SETS), one level after another.
 
-    Each level is a complete, normal run (Agents 2-5) with its own run ID (<run_id>_L100 = as modelled, _L070,
+    Each level is a complete, normal run (Agents 3-5) with its own run ID (<run_id>_L100 = as modelled, _L070,
     _L040), run folder and checkpoint, so each can be resumed on its own. For a level other than as modelled,
-    Agent 3 studies the level's generated master (agent1/load_levels.py); in demo mode the site is resolved
-    first, to find the model file. A stop or failure at one level doesn't stop the others. Writes
+    Agent 3 studies the level's generated master (agent1/load_levels.py), made from the form's model file. A stop or failure at one level doesn't stop the others. Writes
     runs/<run_id>/levels.json with one row per level and a code-built summary line. No extra LLM call."""
     settings = settings or load_settings()
     agents = agents or default_agents(settings)
@@ -180,31 +178,22 @@ async def run_evaluation_levels(form: Any, *, settings: Optional[Agent1Settings]
 
     # The same checks the graph's intake does, before anything is generated. A stop here ends the whole run.
     checked = intake(form, settings)
-    raw_mode = form.get("mode") if isinstance(form, dict) else None
-    mode = checked.request.mode if checked.ok else (raw_mode if raw_mode in ("developer", "demo") else "developer")
     if not checked.ok:
         ctx = {"detail": checked.detail}
         if checked.profile is not None:
             ctx.update(station_type=checked.profile.station_type, phases=checked.profile.phases)
-        return _stop_before_levels(run_id, str(form.get("load_levels") if isinstance(form, dict) else "?"), mode,
+        return _stop_before_levels(run_id, str(form.get("load_levels") if isinstance(form, dict) else "?"),
                                    checked.stop_reason, settings, started,
                                    f"stop: {checked.stop_reason} (load levels: intake)", **ctx)
     request = checked.request
     multipliers = LEVEL_SETS[request.load_levels]
 
     model_file = request.model_file
-    if request.mode == "demo" and any(m is not None for m in multipliers):
-        site = agents.agent2(site_request(request, run_id))
-        if site.status != "ok":
-            return _stop_before_levels(run_id, request.load_levels, mode, "site_not_resolved", settings, started,
-                                       "stop: site_not_resolved (load levels: resolving the model file)",
-                                       detail=site.reason)
-        model_file = site.model_file
     try:
         masters = {m: None if m is None else derived_master(model_file, m, settings=settings).as_posix()
                    for m in multipliers}
     except LoadLevelError as e:
-        return _stop_before_levels(run_id, request.load_levels, mode, "invalid_input", settings, started,
+        return _stop_before_levels(run_id, request.load_levels, "invalid_input", settings, started,
                                    "stop: invalid_input (load levels: generated master files)", detail=str(e))
 
     levels: list[LevelRun] = []

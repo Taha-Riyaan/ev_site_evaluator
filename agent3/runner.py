@@ -20,7 +20,11 @@ How it works:
 - Hard cap of `max_tool_calls` (default 70) tool calls (submit_result included), stated to the LLM in the first message → `step_limit_reached`.
 - Preflight before any LLM call: the model file and the files it redirects to
   exist and sit under the allowed roots; the server command exists; the expected
-  tools loaded.
+  tools loaded; then the bus check (`bus_preflight`), in code, in the run's
+  session: compile, model summary (0 buses -> model_not_found), buses table
+  (bus missing -> bus_not_found, not three-phase -> phase_mismatch). Each of
+  those calls is retried once on failure; a call that still fails stops the run.
+  The LLM's procedure then reloads the model itself (its step 1).
 
 Not in this version: enforcing the don't-change-the-grid rule in code. Tool calls are
 logged, so tests (the checklist's K10) can check them.
@@ -46,13 +50,13 @@ from agent3.settings import Agent3Settings, load_settings
 from agent3.models import PROCEDURE_VERSION, AgentSubmission, GridRequest, GridResult, RunFacts
 from agent3.compare import build_comparison
 from agent3 import views
-from agent3.artifacts import READ_TOOL, ArtifactError, ArtifactStore, read_artifact, read_tool_spec
-from agent3.extract import call_caveats, check_pointers, extract
+from agent3.artifacts import READ_TOOL, ArtifactError, ArtifactStore, parse_result, read_artifact, read_tool_spec
+from agent3.extract import bus_row, call_caveats, check_pointers, extract
 from agent3.views import ViewContext
 
 SUBMIT_TOOL = "submit_result"
 
-# Tools SKILL.md relies on. Preflight fails if any are missing from the server.
+# Tools SKILL.md and the bus preflight rely on. Preflight fails if any are missing from the server.
 REQUIRED_TOOLS = {
     "compile_opendss_file", "get_model_summary_records", "get_buses_records",
     "get_regcontrols_records", "get_pd_elements_records", "solve_snapshot",
@@ -215,6 +219,71 @@ def _failure(request, status, stage, reason, settings, n_calls=0, n_submits=0, l
         request=request, tool_calls_used=n_calls, submission_attempts=n_submits,
         llm_model=settings.llm_model, llm_call_failed=llm_call_failed, artifacts=list(artifacts),
     )
+
+
+# --------------------------------------------------------------------------
+# The bus check: code, in the run's session, before any LLM call
+# --------------------------------------------------------------------------
+
+THREE_PHASE_NODES = {1, 2, 3}  # a 3-phase charger connects at <bus>.1.2.3, so the bus needs nodes 1, 2 and 3
+PREFLIGHT_TRIES = 2            # each bus-preflight call: the call, plus one retry if it fails
+PREFLIGHT_CALL = 0             # ToolCallRecord.n of a preflight call: code's, outside the LLM's tool-call budget
+
+
+async def bus_preflight(request: GridRequest, tools_by_name: dict, log) -> tuple[Optional[tuple[str, str, str]],
+                                                                                 list[ToolCallRecord]]:
+    """Load the model and check the bus in code. Returns ((status, failed_stage, reason) or None if the bus
+    is usable, the calls made). Same bus rule as the extraction (`bus_row`: case-insensitive name)."""
+    records: list[ToolCallRecord] = []
+
+    async def call(name: str, **args) -> tuple[bool, Any, str]:
+        """(ok, the result's payload, the last result text); retried once if it fails."""
+        for attempt in range(1, PREFLIGHT_TRIES + 1):
+            try:
+                out = await tools_by_name[name].ainvoke(
+                    {"args": args, "name": name, "id": f"preflight_{name}_{attempt}", "type": "tool_call"})
+                text = _content_text(getattr(out, "content", out))
+                ok, obj = parse_result(text)
+                data = obj.get("payload") if isinstance(obj, dict) and "payload" in obj else obj
+                if name != "compile_opendss_file" and not isinstance(data, dict):
+                    ok = False  # the summary and the buses table must be JSON objects
+            except Exception as e:  # tool transport errors etc.
+                text, ok, data = f"Tool error: {type(e).__name__}: {e}", False, None
+            records.append(ToolCallRecord(PREFLIGHT_CALL, name, args, ok, len(text), note=f"preflight, try {attempt}"))
+            log("preflight_tool", {"name": name, "args": args, "try": attempt, "ok": ok, "result_chars": len(text),
+                                   **({} if ok else {"error": text[:300]})})
+            if ok:
+                return True, data, text
+        return False, None, text
+
+    def failed(name: str, text: str) -> str:
+        return f"{name} failed {PREFLIGHT_TRIES} times: " + " ".join(text.split())[:300]
+
+    ok, _, text = await call("compile_opendss_file", dss_file=request.model_file, force_recompile=True)
+    if not ok:
+        return ("compile_failed", "compile", failed("compile_opendss_file", text)), records
+    ok, summary, text = await call("get_model_summary_records")
+    if not ok:
+        return ("compile_failed", "compile", failed("get_model_summary_records", text)), records
+    if not summary.get("buses"):
+        return ("model_not_found", "compile", "model summary shows 0 buses: the model file was not found or is "
+                                              "empty"), records
+    ok, buses, text = await call("get_buses_records")
+    if not ok:
+        return ("unexpected_error", "bus_check", failed("get_buses_records", text)), records
+    try:
+        row = bus_row(buses, request.bus)
+        nodes = None if row is None else [int(n) for n in row["nodes"]]
+    except (KeyError, TypeError, ValueError) as e:
+        return ("unexpected_error", "bus_check", f"get_buses_records couldn't be read: {type(e).__name__}: {e}"), \
+            records
+    if row is None:
+        return ("bus_not_found", "bus_check",
+                f"bus '{request.bus}' not found among {len(buses['name'])} buses"), records
+    if not THREE_PHASE_NODES <= set(nodes):
+        return ("phase_mismatch", "bus_check",
+                f"bus '{request.bus}' has nodes {nodes}; a 3-phase charger needs 1, 2, 3"), records
+    return None, records
 
 
 def _first_message(request: GridRequest, max_tool_calls: int, max_control_iter: Optional[int] = None) -> str:
@@ -449,11 +518,18 @@ async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings
                 reason = f"PowerMCP server is missing tools: {sorted(missing)}"
                 log("preflight", reason)
                 return AgentRun(_failure(request, "unexpected_error", "agent_loop", reason, settings), run_dir=run_dir)
+            stop, preflight_calls = await bus_preflight(request, {t.name: t for t in tools}, log)
+            if stop is not None:
+                status, stage, reason = stop
+                log("preflight", reason)
+                return AgentRun(_failure(request, status, stage, reason, settings), tool_calls=preflight_calls,
+                                run_dir=run_dir)
             if llm is None:
                 from langchain.chat_models import init_chat_model
                 llm = init_chat_model(settings.llm_model, max_tokens=settings.llm_max_tokens)
             ref_base = next((p for p in run_dir.parents if p.name == run_id), run_dir)  # runs/<run_id>/
             run = await run_loop(request, llm, tools, settings, log, run_dir=run_dir, ref_base=ref_base)
+            run.tool_calls = preflight_calls + run.tool_calls
             run.run_dir = run_dir
             return run
     finally:

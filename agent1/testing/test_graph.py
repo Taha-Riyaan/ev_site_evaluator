@@ -20,7 +20,7 @@ from agent5.testing.test_interpreter import valid_3000, valid_600
 from state import RunState
 
 from agent1.testing.standins import (
-    FEEDER, ScriptedGrid, ScriptedRouter, demo_form, dev_form, gr_broken, gr_fail, gr_ok, make_agents, rules_for,
+    FEEDER, ScriptedGrid, ScriptedRouter, dev_form, gr_broken, gr_fail, gr_ok, make_agents, rules_for,
 )
 
 
@@ -51,20 +51,13 @@ def test_normal_path_completes(settings):
     s = run(dev_form(), settings, make_agents(grid, interpreter=good_interpreter()))
     fo = s.final_output
     assert fo.run_status == "completed" and fo.verdict_source == "agent5" and fo.interpretation == s.interpretation
-    assert fo.interpretation.verdict == "good" and fo.notices == ["not_reviewed"] and fo.steps == 5
-    assert steps(s) == [("orchestrator", 1, "ok"), ("agent2", 1, "ok"), ("agent3", 1, "ok"), ("agent4", 1, "proceed"),
-                        ("agent5", 1, "ok")]
+    assert fo.interpretation.verdict == "good" and fo.notices == ["not_reviewed"] and fo.steps == 4
+    assert steps(s) == [("orchestrator", 1, "ok"), ("agent3", 1, "ok"), ("agent4", 1, "proceed"), ("agent5", 1, "ok")]
+    assert s.history[0].route == "-> agent3 (R-INTAKE-OK)"
     assert [e.route for e in s.history][-1] == "-> end (R-A5-OK)"
     assert s.counters.model_dump() == {"agent3_reruns": 0, "agent5_reruns": 0, "reroutes": 0}
     assert s.review is None and s.followups == []
     assert grid.calls[0]["request"].charger.kw == 600.0 and grid.calls[0]["request"].model_file == FEEDER
-
-
-def test_demo_mode_carries_the_illustrative_notice(settings):
-    s = run(demo_form("demo_site_a"), settings, make_agents(ScriptedGrid(gr_ok()), interpreter=good_interpreter()))
-    assert s.final_output.run_status == "completed"
-    assert s.final_output.notices == ["not_reviewed", "illustrative_mapping"]
-    assert s.site_result.match_confidence == "illustrative"
 
 
 def test_needs_review_reaches_the_final_output(settings):
@@ -81,26 +74,21 @@ def test_needs_review_reaches_the_final_output(settings):
     assert s.check_result.needs_review and fo.needs_review and fo.notices == ["not_reviewed", "needs_review"]
 
 
-# ---------------------------------------------------------------- every stop route in §2.4
+# ---------------------------------------------------------------- every stop route in Â§2.4
 
 
 @pytest.mark.parametrize("form,stop_reason,status", [
     (dev_form(station_profile=None), "invalid_input", "stopped"),
-    ({"mode": "developer", "bus": "60", "station_profile": {"station_type": "level2_home", "ports": 1,
-                                                           "kw_per_port": 7.2}}, "not_three_phase", "stopped"),
+    ({"station_profile": dev_form()["station_profile"]}, "invalid_input", "stopped"),   # no bus
+    (dev_form(bus="   "), "invalid_input", "stopped"),
+    ({"bus": "60", "station_profile": {"station_type": "level2_home", "ports": 1, "kw_per_port": 7.2}},
+     "not_three_phase", "stopped"),
 ])
 def test_intake_stops_before_any_agent(form, stop_reason, status, settings):
     grid = ScriptedGrid()
     s = run(form, settings, make_agents(grid))
     assert (s.final_output.run_status, s.final_output.stop_reason) == (status, stop_reason)
     assert steps(s) == [("orchestrator", 1, stop_reason)] and grid.calls == []
-
-
-@pytest.mark.parametrize("name", ["demo_site_z", "   "])
-def test_agent2_stops(name, settings):
-    s = run(demo_form(name), settings, make_agents(ScriptedGrid()))
-    assert s.final_output.stop_reason == "site_not_resolved" and s.final_output.notices == ["not_reviewed",
-                                                                                          "illustrative_mapping"]
 
 
 AGENT3_STOPS = [
@@ -126,12 +114,6 @@ def test_agent3_stops(gr, stop_reason, status, settings):
     assert s.counters.reroutes == 0
 
 
-def test_bus_not_found_stops_in_demo_mode_too(settings):
-    grid = ScriptedGrid(gr_fail("bus_not_found", "bus_check", "no bus"))
-    s = run(demo_form("demo_site_a"), settings, make_agents(grid))
-    assert s.final_output.stop_reason == "bus_not_found" and len(grid.calls) == 1
-
-
 def test_charger_not_converged_states_no_cause(settings):
     s = run(dev_form(), settings, make_agents(ScriptedGrid(gr_fail("charger_not_converged", "charger_run", "x"))))
     assert s.final_output.user_message.startswith("The feeder could not be solved with this charger")
@@ -152,14 +134,14 @@ def test_agent3_llm_call_failure_waits_and_retries(settings):
                                               llm_call_failed=True), gr_ok()), interpreter=good_interpreter())
     s = run(dev_form(), settings, agents)
     assert s.final_output.run_status == "completed" and agents.sleep.waits == [0.5]
-    assert s.history[2].route == "wait, then retry agent3 (R-A3-UNEXPECTED-LLM-CALL)"
+    assert s.history[1].route == "wait, then retry agent3 (R-A3-UNEXPECTED-LLM-CALL)"
 
 
 def test_agent4_blocked_reruns_agent3_once(settings):
     grid = ScriptedGrid(gr_broken(), gr_ok())
     s = run(dev_form(), settings, make_agents(grid, interpreter=good_interpreter()))
     assert s.final_output.run_status == "completed" and len(grid.calls) == 2
-    assert steps(s)[3:6] == [("agent4", 1, "blocked"), ("agent3", 2, "ok"), ("agent4", 2, "proceed")]
+    assert steps(s)[2:5] == [("agent4", 1, "blocked"), ("agent3", 2, "ok"), ("agent4", 2, "proceed")]
     assert s.counters.agent3_reruns == 1 and s.counters.reroutes == 1
 
 
@@ -203,7 +185,7 @@ def test_total_reroutes_stop_at_3(settings):
     assert s.final_output.verdict_source == "rule_assigned"         # V-A1 fired, so the last resort applies
 
 
-# ---------------------------------------------------------------- clearing (§2.8), from the checkpoint history
+# ---------------------------------------------------------------- clearing (Â§2.8), from the checkpoint history
 
 
 def _history(settings, agents, form):
@@ -234,7 +216,7 @@ def test_an_agent5_rerun_leaves_agent3_and_agent4_alone(settings):
     assert final.final_output.run_status == "completed" and final.counters.agent5_reruns == 1
 
 
-# ---------------------------------------------------------------- the Agent 5 escalation (§2.5)
+# ---------------------------------------------------------------- the Agent 5 escalation (Â§2.5)
 
 
 def test_service_failure_then_success(settings):
@@ -282,7 +264,7 @@ def test_all_failing_without_a_violation_rule_is_interpretation_failed(settings)
     assert s.counters.agent5_reruns == 2
 
 
-# ---------------------------------------------------------------- the bounded LLM (§2.7)
+# ---------------------------------------------------------------- the bounded LLM (Â§2.7)
 
 
 @pytest.fixture
@@ -300,16 +282,20 @@ def test_bounded_llm_picks_a_rerun(settings, no_match_for_agent3):
     s = run(dev_form(), settings, make_agents(grid, router=router, interpreter=good_interpreter()))
     assert s.final_output.run_status == "completed" and len(grid.calls) == 2 and s.counters.agent3_reruns == 1
     q = router.questions[0]
-    assert q.allowed_actions == ["rerun_agent3", "back_to_agent2", "stop"] and q.outcome == "charger_add_failed"
+    assert q.allowed_actions == ["rerun_agent3", "stop"] and q.outcome == "charger_add_failed"
     llm_step = next(e for e in s.history if e.outcome.startswith("llm_choice"))
     assert llm_step.route == "rerun agent3 (llm_choice)" and llm_step.note == "a one-off add failure"
 
 
-def test_bounded_llm_picks_back_to_an_earlier_agent(settings, no_match_for_agent3):
-    router = ScriptedRouter({"action": "back_to_agent2", "reason": "re-resolve"})
-    grid = ScriptedGrid(gr_fail("charger_add_failed", "charger_add", "x"), gr_ok())
-    s = run(dev_form(), settings, make_agents(grid, router=router, interpreter=good_interpreter()))
-    assert [a for a, _, _ in steps(s)].count("agent2") == 2 and s.final_output.run_status == "completed"
+def test_bounded_llm_picks_back_to_an_earlier_agent(settings, monkeypatch):
+    monkeypatch.setattr(nodes_module, "guidance_for", lambda result, request: None)
+    good = valid_600(rules_for("ok_600"))
+    router = ScriptedRouter({"action": "back_to_agent3", "reason": "study again"})
+    grid = ScriptedGrid(gr_ok(), gr_ok())
+    interpreter = ScriptedInterpreter([{**good, "points": []}] * 3 + [good])
+    s = run(dev_form(), settings, make_agents(grid, router=router, interpreter=interpreter))
+    assert len(grid.calls) == 2 and [a for a, _, _ in steps(s)].count("agent3") == 2
+    assert s.final_output.run_status == "completed" and s.counters.agent3_reruns == 1
 
 
 def test_bounded_llm_picks_stop(settings, no_match_for_agent3):
@@ -320,7 +306,7 @@ def test_bounded_llm_picks_stop(settings, no_match_for_agent3):
 
 
 @pytest.mark.parametrize("reply", [{"action": "rerun_agent9", "reason": "x"}, {"action": "back_to_agent4", "reason": "x"},
-                                   RuntimeError("router down")])
+                                   {"action": "back_to_agent2", "reason": "x"}, RuntimeError("router down")])
 def test_bounded_llm_bad_pick_or_failed_call_stops(reply, settings, no_match_for_agent3):
     grid = ScriptedGrid(gr_fail("charger_add_failed", "charger_add", "x"))
     s = run(dev_form(), settings, make_agents(grid, router=ScriptedRouter(reply)))
@@ -342,8 +328,7 @@ def test_agent5_output_failure_without_a_template_goes_to_the_bounded_llm(settin
                              "note": "Include every required statement."})
     interpreter = ScriptedInterpreter([{**good, "points": []}] * 3 + [good])
     s = run(dev_form(), settings, make_agents(ScriptedGrid(gr_ok()), router=router, interpreter=interpreter))
-    assert router.questions[0].allowed_actions == ["rerun_agent5", "back_to_agent2", "back_to_agent3",
-                                                   "back_to_agent4", "stop"]
+    assert router.questions[0].allowed_actions == ["rerun_agent5", "back_to_agent3", "back_to_agent4", "stop"]
     assert s.final_output.run_status == "completed" and s.interpretation.guidance_used == "Include every required statement."
 
 
@@ -411,8 +396,9 @@ def test_token_use_is_logged_without_changing_any_agent(settings):
     s = run(dev_form(), settings, make_agents(TokenGrid(gr_ok()), interpreter=good_interpreter()))
     a3 = next(e for e in s.history if e.agent == "agent3")
     assert (a3.input_tokens, a3.output_tokens, a3.llm_model) == (1200, 34, "fake-model")
-    a2 = next(e for e in s.history if e.agent == "agent2")
-    assert (a2.input_tokens, a2.output_tokens, a2.llm_model) == (None, None, None)   # no LLM: empty
+    intake_step = s.history[0]
+    assert intake_step.agent == "orchestrator"
+    assert (intake_step.input_tokens, intake_step.output_tokens, intake_step.llm_model) == (None, None, None)  # no LLM
 
 
 def test_final_output_and_history_are_written_to_the_run_folder(settings):
@@ -420,7 +406,7 @@ def test_final_output_and_history_are_written_to_the_run_folder(settings):
     folder = settings.runs_dir / s.run_id
     written = json.loads((folder / "orchestrator" / "final_output.json").read_text(encoding="utf-8"))
     assert written["run_status"] == "completed" and written["run_folder"] == f"{s.run_id}/"
-    assert len(json.loads((folder / "orchestrator" / "history.json").read_text(encoding="utf-8"))) == 5
+    assert len(json.loads((folder / "orchestrator" / "history.json").read_text(encoding="utf-8"))) == 4
     assert (folder / "agent4" / "transcript.jsonl").is_file() and (folder / "agent5" / "transcript.jsonl").is_file()
 
 

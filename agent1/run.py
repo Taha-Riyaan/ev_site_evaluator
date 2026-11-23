@@ -1,9 +1,6 @@
-"""Evaluate one EV charging site from the command line: the whole pipeline (Agents 2-5) through the graph.
+"""Evaluate one EV charging site from the command line: the whole pipeline (Agents 3-5) through the graph.
 
-    # demo mode (a named demo location; needs AGENT2_IEEE123_MODEL_FILE)
-    python -m agent1.run --demo demo_site_a --station-type dc_fast --ports 4 --kw-per-port 150
-
-    # developer mode (a bus; the feeder is --model-file, else FLOW_DEFAULT_MODEL_FILE)
+    # a bus; the feeder is --model-file, else FLOW_DEFAULT_MODEL_FILE
     python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 [--simultaneity 0.8]
 
     # the form as a JSON file (the EvaluationRequest fields)
@@ -12,7 +9,7 @@
     # resume an interrupted run from its checkpoint
     python -m agent1.run --resume 20261109T090000Z_1a2b3c
 
-    # load levels (either mode): 'standard' runs the whole pipeline three times, as modelled and with the
+    # load levels: 'standard' runs the whole pipeline three times, as modelled and with the
     # model's loads scaled by 0.7 and 0.4 (needs FLOW_DERIVED_MODELS_DIR); default 'as_modelled' (one run)
     python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 --load-levels standard
     # each level is its own run (<run_id>_L100, _L070, _L040) and is resumed by that ID
@@ -62,9 +59,7 @@ def _form_without_levels(a: argparse.Namespace) -> dict:
     if a.simultaneity is not None:
         profile["simultaneity"] = a.simultaneity
     profile = {k: v for k, v in profile.items() if v is not None}  # missing fields: intake says what's wrong
-    if a.demo is not None:
-        return {"mode": "demo", "demo_location": a.demo, "station_profile": profile}
-    form = {"mode": "developer", "bus": a.bus, "station_profile": profile}
+    form = {"bus": a.bus, "station_profile": profile}
     if a.model_file:
         form["model_file"] = a.model_file
     return form
@@ -160,11 +155,10 @@ def levels_exit_code(outcome: LevelsOutcome) -> int:
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="python -m agent1.run", description="Evaluate one EV charging site.")
     where = ap.add_mutually_exclusive_group(required=True)
-    where.add_argument("--demo", metavar="NAME", help="demo mode: a demo location, e.g. demo_site_a")
-    where.add_argument("--bus", help="developer mode: the bus to test, e.g. 60")
+    where.add_argument("--bus", help="the bus to test, e.g. 60")
     where.add_argument("--form", metavar="FILE", help="the form as a JSON file")
     where.add_argument("--resume", metavar="RUN_ID", help="resume an interrupted run from its checkpoint")
-    ap.add_argument("--model-file", help="developer mode: the feeder's master .dss (default FLOW_DEFAULT_MODEL_FILE)")
+    ap.add_argument("--model-file", help="the feeder's master .dss (default FLOW_DEFAULT_MODEL_FILE)")
     ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial", "level2_home"])
     ap.add_argument("--ports", type=int)
     ap.add_argument("--kw-per-port", type=float)

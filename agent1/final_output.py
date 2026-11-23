@@ -4,8 +4,7 @@
   rule-assigned verdict (verdict_source 'rule_assigned', with Agent 5's failed result kept unchanged).
 - otherwise: a stop reason and a plain-language user_message from one fixed template per stop reason:
   what happened and what the user can do next. No cause is stated unless it is known.
-Notices: not_reviewed always (until Agent 6 exists); illustrative_mapping in demo mode; needs_review
-when Agent 4 set it; rule_assigned_verdict for a rule-assigned verdict.
+Notices: not_reviewed always (until Agent 6 exists); needs_review when Agent 4 set it; rule_assigned_verdict for a rule-assigned verdict.
 """
 
 from __future__ import annotations
@@ -24,8 +23,6 @@ USER_MESSAGES: dict[str, str] = {
         "This tool only checks three-phase stations for now, and a {station_type} station uses a {phases}-phase "
         "connection, so no grid study was run. You could check a three-phase station type (dc_fast or "
         "level2_commercial) instead.",
-    "site_not_resolved":
-        "The site couldn't be matched to a point on the grid: {detail}. Check the location and try again.",
     "setup_problem":
         "The grid model couldn't be loaded, so no study was run: {detail}. This is a setup problem: check the "
         "model file and the configuration, then try again.",
@@ -82,10 +79,8 @@ def user_message(stop_reason: str, **context) -> str:
     return USER_MESSAGES[stop_reason].format_map(_Blank({k: v for k, v in context.items() if v is not None}))
 
 
-def notices(mode: str, needs_review: bool, rule_assigned: bool) -> list[str]:
+def notices(needs_review: bool, rule_assigned: bool) -> list[str]:
     out = ["not_reviewed"]
-    if mode == "demo":
-        out.append("illustrative_mapping")
     if needs_review:
         out.append("needs_review")
     if rule_assigned:
@@ -93,7 +88,7 @@ def notices(mode: str, needs_review: bool, rule_assigned: bool) -> list[str]:
     return out
 
 
-def build_final_output(*, run_id: str, mode: str, steps: int,
+def build_final_output(*, run_id: str, steps: int,
                        interpretation: Optional[InterpretationResult] = None,
                        check_result: Optional[CheckResult] = None,
                        assignment: Optional[RuleAssignment] = None,
@@ -104,15 +99,15 @@ def build_final_output(*, run_id: str, mode: str, steps: int,
 
     if stop_reason is None and interpretation is not None and interpretation.status == "ok":
         return FinalOutput(run_status="completed", interpretation=interpretation, verdict_source="agent5",
-                           notices=notices(mode, needs_review, False), **common)
+                           notices=notices(needs_review, False), **common)
     if stop_reason is None and assignment is not None:
         return FinalOutput(run_status="completed", interpretation=interpretation, verdict_source="rule_assigned",
                            assigned_verdict=assignment.verdict, assigned_reason=assignment.reason,
                            assigned_confidence=assignment.confidence,
-                           notices=notices(mode, needs_review, True), **common)
+                           notices=notices(needs_review, True), **common)
     if stop_reason is None:
         raise ValueError("a run without an ok interpretation or a rule assignment needs a stop_reason")
     return FinalOutput(run_status="failed" if stop_reason in FAILED_STOP_REASONS else "stopped",
                        interpretation=interpretation, stop_reason=stop_reason,
                        user_message=user_message(stop_reason, **message_context),
-                       notices=notices(mode, needs_review, False), **common)
+                       notices=notices(needs_review, False), **common)
