@@ -51,6 +51,18 @@ class _Usage:
         self.tokens: dict[str, Any] = {}
 
 
+def _model_tokens(u: dict) -> ModelTokens:
+    """One model's usage. input_tokens stays LangChain's total (cache reads and writes included); the cache
+    part comes from input_token_details. Writes: the 5-minute figure when reported (LangChain then sets
+    cache_creation to 0), else cache_creation. 1-hour writes are never requested, so they are ignored."""
+    details = u.get("input_token_details") or {}
+    writes = details.get("ephemeral_5m_input_tokens")
+    if writes is None:
+        writes = details.get("cache_creation")
+    return ModelTokens(input_tokens=u.get("input_tokens", 0), output_tokens=u.get("output_tokens", 0),
+                       cache_read_tokens=details.get("cache_read") or 0, cache_write_tokens=writes or 0)
+
+
 @contextmanager
 def token_usage() -> Iterator[_Usage]:
     """Collects LLM token use inside the block. Empty if no LangChain chat model was called (e.g. stand-ins)."""
@@ -59,8 +71,7 @@ def token_usage() -> Iterator[_Usage]:
         yield out
     usage = cb.usage_metadata
     if usage:
-        by_model = {name: ModelTokens(input_tokens=u.get("input_tokens", 0), output_tokens=u.get("output_tokens", 0))
-                    for name, u in sorted(usage.items())}
+        by_model = {name: _model_tokens(u) for name, u in sorted(usage.items())}
         out.tokens = {"input_tokens": sum(t.input_tokens for t in by_model.values()),
                       "output_tokens": sum(t.output_tokens for t in by_model.values()),
                       "llm_model": "+".join(by_model), "tokens_by_model": by_model}

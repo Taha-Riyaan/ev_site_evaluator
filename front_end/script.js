@@ -94,6 +94,9 @@ function runBlock(run) {
     block.append(el("h4", null, "Steps"), stepsTable(run.steps));
   }
   block.append(el("p", "muted", `Cost: ${usd(run.cost_usd)}`, el("br"), `Run folder: ${run.run_folder}`));
+  if (run.cost_notes && run.cost_notes.length) {
+    block.append(el("ul", "muted", ...run.cost_notes.map((n) => el("li", null, n))));
+  }
   if (fo) {
     block.append(el("details", "raw", el("summary", null, "Full result (JSON)"),
       el("pre", null, JSON.stringify(fo, null, 2))));
@@ -112,6 +115,9 @@ function render(response) {
   resultBox.append(...response.runs.map(runBlock));
   if (response.runs.length > 1) {
     resultBox.append(el("p", "status", `Total cost, all levels: ${usd(response.total_cost_usd)}`));
+    if (response.total_cost_notes && response.total_cost_notes.length) {
+      resultBox.append(el("ul", "muted", ...response.total_cost_notes.map((n) => el("li", null, n))));
+    }
   }
 }
 

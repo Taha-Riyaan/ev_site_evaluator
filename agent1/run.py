@@ -37,7 +37,7 @@ from typing import Optional
 
 from agent1.agents import Agents
 from agent1.graph import LevelsOutcome, resume_evaluation, run_evaluation, run_evaluation_levels, wants_levels
-from agent1.history import run_cost, step_cost
+from agent1.history import run_cost_detail, step_cost
 from agent1.load_levels import level_name
 from agent1.models import FinalOutput, HistoryEntry
 from agent1.settings import Agent1Settings, load_settings
@@ -116,9 +116,9 @@ def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Sett
         tout = "-" if e.output_tokens is None else str(e.output_tokens)
         out.append(f"  {e.step:>2}  {e.agent:<12} {e.attempt:>3}  {e.outcome[:26]:<26} {tin:>9} {tout:>8} "
                    f"{_usd(step_cost(e, prices)):>9}  {e.route}")
-    total = run_cost(history, prices)
-    out.append(f"  Total cost: {_usd(total)}" + ("" if total is not None or not any(
-        e.input_tokens for e in history) else "  (a model is missing from FLOW_LLM_PRICES)"))
+    total, notes = run_cost_detail(history, prices)
+    out.append(f"  Total cost: {_usd(total)}")
+    out += [f"  Cost note: {n}" for n in notes]
     out.append(f"\nRun folder: {Path(settings.runs_dir) / final.run_folder}")
     return "\n".join(out)
 
@@ -141,6 +141,7 @@ def render_levels(outcome: LevelsOutcome, settings: Agent1Settings) -> str:
     rec = outcome.record
     out.append(f"Load levels ({outcome.level_set}): {rec['summary']}")
     out.append(f"Total cost, all levels: {_usd(rec['total_cost_usd'])}")
+    out += [f"  Cost note: {n}" for n in rec.get("total_cost_notes", [])]
     out.append(f"Levels file: {levels_file}")
     return "\n".join(out)
 

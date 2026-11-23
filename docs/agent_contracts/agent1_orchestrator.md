@@ -1,6 +1,6 @@
 # Agent 1 (Orchestrator): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12) · **Agent 2 and demo mode removed 2026-11-22 (§2.2)**; live load-level run added (§6)
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12) · **Agent 2 and demo mode removed 2026-11-22 (§2.2)**; live load-level run added (§6) · **2026-11-23: cache-aware cost logging (§4.5); live runs with Agent 3 prompt caching (§6, item 8)**
 
 This contract records what the Orchestrator takes in, how it routes the run and what it returns.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -52,7 +52,7 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | Agent 3 `charger_add_failed`, `step_limit_reached` | Rerun Agent 3 **once**, then stop |
 | Agent 3 `base_not_converged` | Stop: the feeder itself doesn't solve, and Agent 3 already retried |
 | Agent 3 `charger_not_converged` | **Report to the user that the feeder couldn't be solved with this charger, with no verdict and no stated cause.** The cause is unknown until it's investigated: it could be a real "load too large" result or purely numerical. A natural case for follow-up studies (D) later |
-| Agent 3 `unexpected_error` | It also covers non-service failures: three invalid submissions, no submission, a bad server command, missing tools, and (since 2026-11-22) the preflight's buses table failing twice. **Retry once, after a wait, only when the LLM call itself failed** (a service problem), which Agent 3 marks with **`GridResult.llm_call_failed`** (set by its runner, never by the LLM; added in phase 4, replacing a match on the reason text). Otherwise stop without a retry, with stop reason `grid_study_failed`, since a rerun costs about $1.2–1.4 (measured v0.2.0, §6; about $0.4–0.5 since v0.3) and can't help *(decided in phase 0; marker phase 4; cost updated 2026-11-15)* |
+| Agent 3 `unexpected_error` | It also covers non-service failures: three invalid submissions, no submission, a bad server command, missing tools, and (since 2026-11-22) the preflight's buses table failing twice. **Retry once, after a wait, only when the LLM call itself failed** (a service problem), which Agent 3 marks with **`GridResult.llm_call_failed`** (set by its runner, never by the LLM; added in phase 4, replacing a match on the reason text). Otherwise stop without a retry, with stop reason `grid_study_failed`, since a rerun costs about $1.2–1.4 (measured v0.2.0, §6; about $0.4–0.5 since v0.3; **about $0.12–0.16 with prompt caching since 2026-11-23**) and can't help *(decided in phase 0; marker phase 4; cost updated 2026-11-15)* |
 | Agent 4 `proceed` / `proceed_with_warnings` | On to Agent 5. `needs_review` must appear in the final output |
 | Agent 4 `blocked` | Rerun Agent 3 **once** (most likely a copying slip). **If the rerun is blocked again, stop with `blocked_by_checker`** (not `limit_reached`) *(phase 3)*. Agent 4's `suggested_next` is advice only |
 | Agent 5 failure | The escalation ladder (2.5) |
@@ -138,10 +138,10 @@ This contract records what the Orchestrator takes in, how it routes the run and 
   - it's never written next to the model's files, and it's rewritten only if its content differs;
   - Agent 3 adds the charger with `status=fixed`, so the multiplier doesn't scale it.
 - **Each level is a complete normal run** (Agents 3–5) with its own run ID (`<run_id>_L100`, `_L070`, `_L040`), folder and checkpoint, so each stays resumable. They run one after another.
-  - **Combined output:** `runs/<run_id>/levels.json` (per level: the child run ID, status, verdict, confidence, stop reason and cost) plus a summary line built by code, e.g. "as modelled: bad (high); 0.7: bad (low); 0.4: good (high)". There's no extra LLM call.
+  - **Combined output:** `runs/<run_id>/levels.json` (per level: the child run ID, status, verdict, confidence, stop reason, cost and, since 2026-11-23, `cost_notes`; plus `total_cost_notes` on the record) plus a summary line built by code, e.g. "as modelled: bad (high); 0.7: bad (low); 0.4: good (high)". There's no extra LLM call.
   - **A stop or failure at one level doesn't stop the others.**
 - **Agent 3's request carries `load_level`** (`as_modelled`, `0.7`, `0.4`), echoed in its result. Agent 5's R-LIM names it.
-- **Cost:** about 3× a single run. Estimated about $2.30 on the 8500; **measured $1.96** (§6, item 6).
+- **Cost:** about 3× a single run. Estimated about $2.30 on the 8500; **measured $1.96** (§6, item 6), before Agent 3's prompt caching.
 - **Tested** with stand-ins on the 8500 (Agent 3 record §14), and **live on the 8500 on 2026-11-22** (§6, item 6).
 
 ## 3. Reserved for later: follow-up studies (option D)
@@ -221,13 +221,26 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 | `outcome` | text | yes | The agent's status or outcome | `ok` |
 | `route` | text | yes | Where the run went next, and the rule that sent it there (a table row, or `llm_choice`) | `→ agent4 (normal path)` |
 | `llm_model` | text, or empty | no | The model that used the tokens, needed to price them *(added in phase 3)*. Several models in one step are joined, e.g. `a+b`. A run stopped in Agent 3's preflight still carries the configured model, though no LLM ran | `claude-sonnet-5-5` |
-| `input_tokens`, `output_tokens` | whole numbers, or empty | no | Token use, from LangChain's usage report. Empty for steps without an LLM | `1400000`, `9000` |
-| `tokens_by_model` | `{model: {input_tokens, output_tokens}}`, or empty | no | Token use per model, as the provider names it. **Prices are matched on these keys** (not on `llm_model`), and a step with several models is priced per model and summed *(phase 5)* | `{"claude-sonnet-5-5": {...}}` |
+| `input_tokens`, `output_tokens` | whole numbers, or empty | no | Token use, from LangChain's usage report. Empty for steps without an LLM. **`input_tokens` is the total, including cache reads and writes** | `1400000`, `9000` |
+| `tokens_by_model` | `{model: {input_tokens, output_tokens, cache_read_tokens, cache_write_tokens}}`, or empty | no | Token use per model, as the provider names it. **Prices are matched on these keys** (not on `llm_model`), and a step with several models is priced per model and summed *(phase 5)*. **The cache fields** *(2026-11-23)* come from LangChain's `input_token_details`: `cache_read_tokens` = `cache_read`; `cache_write_tokens` = `ephemeral_5m_input_tokens` if present, otherwise `cache_creation` (1-hour writes are never requested). Default 0, so older logs still load and price as before | `{"claude-sonnet-5-5": {...}}` |
 | `note` | text | no | e.g. the guidance used for an Agent 5 rerun | — |
 
 **Cost is worked out from the tokens** with a price table in configuration, so a price change doesn't change the logs.
-- **The price table is the setting `FLOW_LLM_PRICES`:** `{"<model name>": {"input_usd_per_mtok": …, "output_usd_per_mtok": …}}`.
-- **Claude Sonnet 5.5 list price:** $2 per million input tokens, $10 per million output (Claude API pricing page: https://platform.claude.com/docs/en/about-claude/pricing; confirmed again 2026-11-09). Prices change, so check before relying on them.
+- **The price table is the setting `FLOW_LLM_PRICES`:** `{"<model name>": {"input_usd_per_mtok": …, "output_usd_per_mtok": …, "cache_read_usd_per_mtok": …, "cache_write_usd_per_mtok": …}}`. The two cache fields are optional *(added 2026-11-23)*; `cache_write_usd_per_mtok` is the **5-minute** write price.
+- **The formula** (per model, all / 1e6):
+  ```
+  uncached = input_tokens − cache_read_tokens − cache_write_tokens
+  cost = uncached × input + cache_read_tokens × cache_read
+       + cache_write_tokens × cache_write + output_tokens × output
+  ```
+- **Missing prices never stop a run** *(Taha, 2026-11-23)*.
+  - A price field is needed only if the step used those tokens (this applies to input and output too: a model with no output price but 0 output tokens is still priced).
+  - If a needed field is missing, or the model has no entry, **that step's cost is left empty** (not a partial number), with a note: `No <field> in FLOW_LLM_PRICES for <model>.` or `No entry in FLOW_LLM_PRICES for <model>.`
+  - **The run total is then also empty,** with the same note(s).
+  - **Where the notes appear:** the CLI (`Cost note:` lines under the totals, and under the all-levels total), `agent1.recheck` ("Tokens and cost"), `levels.json` (`cost_notes` per row, `total_cost_notes`), and the HTTP API and web form (UI record §2–3).
+  - In code: `agent1/history.py` (`_price`, `step_cost_detail`, `run_cost_detail`; `step_cost` and `run_cost` keep their old signatures).
+- **Claude Sonnet 5.5 list prices,** per million tokens: input $2, output $10 (Claude API pricing page: https://platform.claude.com/docs/en/about-claude/pricing; confirmed again 2026-11-09); **cache read $0.10, 5-minute cache write $2.50** (Sonnet 5.5 model page: https://platform.claude.com/docs/en/models/sonnet-5-5/overview; confirmed by Taha 2026-11-23). Prices change, so check before relying on them.
+- **The cache read and write counts are not shown** in the CLI or web steps tables (total in/out only); they're in `history.json`.
 
 ### 4.6 The final output: `FinalOutput` (the envelope)
 
@@ -308,4 +321,14 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
    - **Tests:** 544 offline tests pass (558 before: the Agent 2, demo, site and buses-view "not found" tests went; 13 new Agent 3 preflight tests came in). Stand-in checklist **37/37**.
    - **Stand-in pipeline runs** (`--station-type dc_fast --ports 4 --kw-per-port 150 --standin`): bus 60 completed (good, limited, 4 steps); bus 26 stopped with `phase_mismatch` (exit 2); bus 999 stopped with `bus_not_found` (exit 2).
    - **Choices made in the build:** `bus` and `model_file` are stripped and must not be blank (blank bus → `invalid_input`, where Agent 2 used to give `site_not_resolved`); the "bounded LLM goes back to an earlier agent" test now uses Agent 5 → Agent 3; a run stopped in the preflight keeps `llm_model` set to the configured model (as existing preflight stops already did).
-   - **Follow-up:** the UI (branch `origin/ui`) still sends `mode: "developer"`, which the form now rejects (every request fails with a 422). Fix: delete the `mode` line from `front_end/script.js` and from both payloads in `back_end/test_main.py`, and remove `"agent2", "agent2.testing"` from the UI's `pyproject.toml` package list. *(Done 2026-11-22: `main` merged into `ui`, these fixes made, the UI reworked, and `ui` merged into `main`; UI record.)*
+   - **Follow-up:** the UI (branch `origin/ui`) still sends `mode: "developer"`, which the form now rejects (every request fails with a 422). Fix: delete the `mode` line from `front_end/script.js` and from both payloads in `back_end/test_main.py`, and remove `"agent2", "agent2.testing"` from the UI's `pyproject.toml` package list. *(Done in the UI rework, 2026-11-22; UI record.)*
+8. **Agent 3 prompt caching and cache-aware cost logging** (2026-11-23; built by Claude Code; Agent 3 record §16). 568 offline tests pass (553 before); stand-in checklist 37/37. **Live runs, Agent 3 v0.3.4 with caching** (`dc_fast` 4 × 150 kW; no reruns; notice `not_reviewed`):
+
+| Run | Feeder, bus | Result | Agent 3 (in / out, cost) | Agent 4 | Agent 5 | Total |
+|---|---|---|---|---|---|---|
+| `20261123T070802Z_f41498` | 123-bus, `60` | `completed`: good, limited (C-1) | 198,917 / 2,999, **$0.1202** | 6,028 / 416, $0.0162 | 12,968 / 1,933, $0.0453 | **$0.1817** |
+| `20261123T071035Z_9a1a73` | 8500, `m1047325` | `completed`: **bad, high** (V-A1–V-A4); limiting factor `sx2748781a.1`, 0.9157734695299958 pu | 255,862 / 4,372, **$0.1639** | 48,926 / 1,616, $0.1140 | 57,558 / 2,567, $0.1408 | **$0.4187** |
+
+   - **Agent 3 cost −70% on both feeders** (123-bus $0.4053 → $0.1202, Agent 3 alone, v0.3.0; 8500 $0.5536 → $0.1639). The 8500 run total fell from $0.8151 to $0.4187 (−49%). `input_tokens` is the total including cached tokens, so the token counts are similar to before; the cost is lower because most of them were billed at the cache rates.
+   - **Results unchanged:** the 8500 run matches `_L100` (139 new undervoltages, 70 service and 69 primary; 188 worse; 21 lines newly over 100%, 61 worse; `line.ln6291242-1` 138.58% → 148.42%; 7 new primary overvoltages, 5 resolved; `vreg3_a` at maxtap). The 123-bus run matches the earlier ones (0.9706–1.0436 pu; placeholder thermal results as context).
+   - **On the 8500, Agents 4 and 5 now cost more than Agent 3** ($0.25 of $0.42), because they receive the full violation lists (overview §7.3: counts plus worst-10 tables).

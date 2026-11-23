@@ -27,7 +27,7 @@ import warnings
 from pathlib import Path
 from typing import Optional
 
-from agent1.history import step_cost
+from agent1.history import step_cost_detail, unique_notes
 from agent1.models import HistoryEntry
 from agent1.nodes import token_usage
 from agent1.settings import Agent1Settings, load_settings
@@ -202,15 +202,17 @@ def render(out: dict, settings: Agent1Settings) -> str:
             lines.append(f"  failure: {r.failure.failure_type}")
             lines += [f"  attempt {i + 1}: {e}" for i, e in enumerate(r.failure.attempt_errors)]
     lines.append("\nTokens and cost:")
-    total, unknown = 0.0, False
+    total, unknown, notes = 0.0, False, []
     for e in out["steps"]:
-        cost = step_cost(e, settings.llm_prices)
+        cost, step_notes = step_cost_detail(e, settings.llm_prices)
         unknown |= cost is None and e.input_tokens is not None
         total += cost or 0.0
+        notes += step_notes
         lines.append(f"  {e.agent}: in {e.input_tokens if e.input_tokens is not None else '-'}, "
                      f"out {e.output_tokens if e.output_tokens is not None else '-'}, "
                      f"model {e.llm_model or '-'}, cost {'-' if cost is None else f'${cost:.4f}'}")
     lines.append(f"  Total: {'-' if unknown else f'${total:.4f}'}")
+    lines += [f"  Cost note: {n}" for n in unique_notes(notes)]
     lines.append("\nWarnings: " + ("; ".join(out["warnings"]) if out["warnings"] else "none"))
     lines.append(f"\nRun folder: {out['folder']}")
     return "\n".join(lines)

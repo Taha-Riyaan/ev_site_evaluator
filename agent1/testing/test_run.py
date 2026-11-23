@@ -108,7 +108,8 @@ def test_costs_are_shown_from_the_price_table(settings, capsys):
     fo = build_final_output(run_id="r", steps=1, stop_reason="service_unavailable")
     priced = settings.model_copy(update={"llm_prices": {"m": ModelPrice(input_usd_per_mtok=3.0, output_usd_per_mtok=15.0)}})
     assert "Total cost: $3.0000" in render(fo, h, priced)
-    assert "Total cost: -  (a model is missing from FLOW_LLM_PRICES)" in render(fo, h, settings)
+    unpriced = render(fo, h, settings.model_copy(update={"llm_prices": {}}))
+    assert "Total cost: -" in unpriced and "Cost note: No entry in FLOW_LLM_PRICES for m." in unpriced
 
 
 def test_resume_through_the_entry_point(settings, capsys):

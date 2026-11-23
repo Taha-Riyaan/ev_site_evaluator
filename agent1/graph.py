@@ -157,7 +157,7 @@ def _stop_before_levels(run_id: str, level_set: str, stop_reason: str, settings:
     (folder / "final_output.json").write_text(out.model_dump_json(indent=2), encoding="utf-8")
     (folder / "history.json").write_text(json.dumps([entry.model_dump(mode="json")], indent=2), encoding="utf-8")
     record = {"parent_run_id": run_id, "level_set": level_set, "summary": f"no level ran ({stop_reason})",
-              "total_cost_usd": 0.0, "stop_reason": stop_reason, "user_message": out.user_message, "levels": []}
+              "total_cost_usd": 0.0, "total_cost_notes": [], "stop_reason": stop_reason, "user_message": out.user_message, "levels": []}
     (Path(settings.runs_dir) / run_id / "levels.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     return LevelsOutcome(run_id=run_id, level_set=level_set, record=record, stopped=(out, [entry]))
 

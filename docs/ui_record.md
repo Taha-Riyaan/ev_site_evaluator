@@ -1,6 +1,6 @@
 # Web UI and HTTP API: Record
 
-2026-11-22 · Taha Riyaan (with John Lopes) · from Claude Code's UI report (2026-11-22). Updated the same day after the merge: tests confirmed, `ui` merged into `main`.
+2026-11-22 · Taha Riyaan (with John Lopes) · from Claude Code's UI report (2026-11-22). Updated the same day after the merge: tests confirmed, `ui` merged into `main`. **Updated 2026-11-23: cost notes and cache-aware pricing (§2, §3, §5).**
 
 The user-facing entry point next to the CLI: a web form plus an HTTP API around the Orchestrator. System-wide rules: `claude/EV_Siting_Design_Decisions.md` (protected). The form it sends is the Orchestrator's `EvaluationRequest` (Orchestrator contract §4.1).
 
@@ -23,9 +23,10 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
   - `load_levels: "standard"` runs all three levels in one request (`run_evaluation_levels`); otherwise one run (`run_evaluation`).
 - **Response: `EvaluationResponse`** (a wrapper defined in `back_end/`; no agent's models changed):
   - `run_id`; `test_mode` (true for stand-in runs);
-  - `runs`: one per run, or per load level, each with `run_id`, `level`, the **`FinalOutput` unchanged**, `error`, `steps` (each history entry with tokens and its cost), `cost_usd`, `run_folder`;
-  - `levels_summary` (the code-built summary line); `total_cost_usd`.
-- **Cost** from the token counts and `FLOW_LLM_PRICES`. Empty ("–" on the page), never zero, if a model has no price.
+  - `runs`: one per run, or per load level, each with `run_id`, `level`, the **`FinalOutput` unchanged**, `error`, `steps` (each history entry with tokens, its cost and `cost_notes`), `cost_usd`, `cost_notes`, `run_folder`;
+  - `levels_summary` (the code-built summary line); `total_cost_usd`; `total_cost_notes`.
+  - *(`cost_notes` and `total_cost_notes` added 2026-11-23.)*
+- **Cost** from the token counts and `FLOW_LLM_PRICES`. **Since 2026-11-23, cached tokens are priced at their own rates** (Orchestrator contract §4.5). If a price the step needs is missing, the cost is empty ("–" on the page), never zero, and a note names the missing field and model, e.g. `No cache_read_usd_per_mtok in FLOW_LLM_PRICES for claude-sonnet-5-5.` An empty step also leaves the run total empty, with the same note.
 - **Status codes:** 422 an invalid form, rejected before anything runs (including the removed `mode` field); 200 the run finished, including a normal stop (e.g. `phase_mismatch`, `bus_not_found`) with its stop reason; 500 an error during the run, as JSON with the message, run ID and run folder.
 - **Each evaluation runs on its own worker thread with a fresh event loop.** On Windows, uvicorn 0.54's `--reload` mode uses an event loop that can't start subprocesses, and Agent 3 starts the PowerMCP server as one; without this every run under `--reload` failed. It also keeps the server responsive during long runs.
 - **Long runs:** no time limit on the server or the page; standard load levels are three studies in one request. If the connection drops, the run carries on on the server; each run ID is printed to the uvicorn console at the start, and results are saved under `runs/` as usual. Deliberately no job queue for now.
@@ -40,9 +41,11 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
   - the summary, or the stop message for a stopped run;
   - the notices in plain words;
   - the steps table with tokens and cost, the total cost, the run folder;
+  - **cost notes** (missing prices) under each run's cost and under the all-levels total *(since 2026-11-23)*;
   - a collapsed "Full result (JSON)" section.
   - With load levels: one block per level, then the summary line and total cost.
   - Points, limiting factor and required statements appear only in the JSON section for now.
+  - **Cache read and write counts are not shown;** they're stored only in the run's `history.json` (`tokens_by_model`).
 - **Behaviour:** the button is disabled during a run, with an elapsed timer; clear messages for invalid forms, server errors and a dropped connection; everything inserted as text, never as HTML.
 
 ## 4. Configuration: the default feeder
@@ -52,8 +55,8 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
 - **Reference for a real test on the 123-bus:** bus `60`, DC fast, 4 × 150 kW (600 kW): good, limited confidence in the recorded live runs (one early run, 2026-11-09, gave marginal, limited). 20 × 150 kW (3 MW): bad, V-A1, 9 new overvoltages, limiting factor 150r.2.
 
 ## 5. Tests
-- **`back_end/test_main.py`: 9 offline tests,** all with fake or scripted agents (free): the page is served; the response wrapper and costs; three invalid forms rejected (no bus, the removed `mode` field, 0 ports); test-mode marking; standard load levels going to the multi-level runner; a crash answering 500; the real Orchestrator graph through the endpoint.
-- **`python -m pytest -q`** runs every offline test, the UI's included: **553** (544 + 9), all passing (2026-11-22).
+- **`back_end/test_main.py`: 10 offline tests** (9 until 2026-11-23; one added for the cost notes), all with fake or scripted agents (free): the page is served; the response wrapper and costs; three invalid forms rejected (no bus, the removed `mode` field, 0 ports); test-mode marking; standard load levels going to the multi-level runner; a crash answering 500; the real Orchestrator graph through the endpoint; the cost notes.
+- **`python -m pytest -q`** runs every offline test, the UI's included: **568**, all passing (2026-11-23; 553 on 2026-11-22).
 - **Manual free check:** start the app, tick Test mode, try bus 60 (a verdict), 26 (`phase_mismatch`), 999 (`bus_not_found`). **Passed (2026-11-22, Taha: "all tests passed").**
 
 ## 6. Decisions (2026-11-22, Taha)
@@ -63,6 +66,7 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
 - **No cost estimates on the page,** only the measured cost after each run.
 - Long runs stay as one request; no job queue; the UI says what happens if the connection drops.
 - The results display stays simple until the Agent 5 change lands.
+- **2026-11-23:** a missing price never stops a run; the cost is left empty with a note naming the missing field (Orchestrator contract §4.5).
 
 ## 7. Next steps
 1. **Run on any feeder from the UI** (priority not set). Today the default is the 123-bus, and another feeder needs its server path typed in. Open questions:

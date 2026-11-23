@@ -1,6 +1,6 @@
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · last edited 2026-11-22
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · last edited 2026-11-23
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -31,7 +31,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 
 | File | What it is |
 |---|---|
-| `runner.py` | The plain loop (`submit_result`, the shared 3-attempt counter, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight (since v0.3.4 also the bus check, `bus_preflight`), one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call |
+| `runner.py` | The plain loop (`submit_result`, the shared 3-attempt counter, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight (since v0.3.4 also the bus check, `bus_preflight`), one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call. **Since 2026-11-23 also prompt caching** (`with_prompt_cache`, section 16) |
 | `config.py`, `.env.example` | All machine-specific settings, from `.env` |
 | `mcp_stdio_filter.py` | Keeps OpenDSS's plain-text prints off the MCP channel (section 9) |
 | `run_case.py` | Runs one case from the command line |
@@ -162,6 +162,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
   - Not a system-wide `ANTHROPIC_API_KEY`: Claude Code would then bill your usage to the API instead of your Pro plan.
   - The Pro account can't be used: LangChain needs an API key.
   - **From v0.2.0:** a system-wide model (`FLOW_LLM_MODEL`) plus an optional per-agent override (`AGENT3_LLM_MODEL`). No effort setting for now (section 12).
+  - **Since 2026-11-23: prompt caching** on the direct Anthropic API (`AGENT3_PROMPT_CACHE`, default true). Other providers get nothing added. Section 16.
 - **PowerMCP:**
   - **The bridge:** `langchain-mcp-adapters` wraps PowerMCP's 55 tools for the LLM and passes calls through. It's still PowerMCP doing the work.
   - **Launch:** Agent 3 launches **its own OpenDSS server per run** (stdio). The command and `POWERIO_MCP_ALLOWED_ROOTS` come from configuration (portable).
@@ -174,6 +175,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
   - **Missing model file:** $0, because the preflight stops it before the LLM.
   - The stand-in estimate of about $2.85 (section 9) was too high, because the real LLM batches its tool calls into about 10 turns. The first estimate of $1–1.50 was about right. Run details: section 9, "Live runs".
   - **v0.3.0 (the wrapper), measured 2026-11-16:** **$0.41** for one live `ok_600` run (187,705 input, 2,987 output tokens), about 70% less than v0.2.0. The figures above are for v0.2.0. Details: section 13. On the IEEE 8500-node feeder: **$0.4785** (219,818 / 3,885 tokens), 43 calls in 9 turns.
+  - **With prompt caching, measured 2026-11-23:** **$0.1202** on the 123-bus 600 kW case and **$0.1639** on the 8500 (−70% on both; cache reads $0.10 and 5-minute writes $2.50 per million). Section 16.
 
 ## 4. Choices made during the build (please confirm)
 1. **"Worst 10" is per label *and* per kind** (thermal, undervoltage, overvoltage), not per label alone.
@@ -261,10 +263,10 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 - **An `improved` label:** "unchanged" currently also covers violations that got better but are still there (e.g. 112% → 108%).
 - ~~**A pre-flight check in code**~~ **Done** in the runner (section 9); **extended to the bus check in v0.3.4** (section 15).
 - ~~**OpenDSS prints to stdout.**~~ **Confirmed and fixed** with `mcp_stdio_filter.py` (section 9).
-- **Prompt caching and a curated tool list** to cut cost *(lower cost: high priority, 2026-11-22; curated tool set: low priority, high effort)*. Since v0.3.0 an OK run costs about $0.41 (section 13). About 140k of its 188k input tokens are the fixed procedure plus the schemas of all 55 PowerMCP tools (15,934 tokens on the first turn), resent on every one of the 9 turns. Caching that part, or binding only the tools the procedure uses (section 6.2), are the next savings.
+- ~~**Prompt caching**~~ **Done 2026-11-23 (section 16):** Agent 3 −70% ($0.41 → $0.12 on the 123-bus; $0.55 → $0.16 on the 8500). **A curated tool list stays open** *(low priority, high effort; section 6.2)*: with caching, the 55 schemas are resent at the cache-read rate, so trimming them now saves little; its value is mainly in limiting what the LLM may call.
 - ~~**Cost of `get_pd_elements_records`**~~ **Resolved in v0.3.0:** the LLM gets a view with only the capacitor names (27,752 → 127 characters). The full result is on disk.
 - ~~**A provenance check**~~ **Dropped in v0.3.0:** the LLM no longer copies numbers. The 8 headline numbers it still writes are checked exactly against the pointed artifact (section 13). Numbers in its free text (reasons, notes) stay unchecked.
-- **Token logging and a cost guard for `run_case`** *(added 2026-11-16; low priority)*. The v0.3.0 live run used a scratchpad wrapper to count tokens and stop at $1.30, because `run_case` has neither. Every standalone Agent 3 run should log both.
+- **Token logging and a cost guard for `run_case`** *(added 2026-11-16; low priority)*. The v0.3.0 live run used a scratchpad wrapper to count tokens and stop at $1.30, because `run_case` has neither. Every standalone Agent 3 run should log both. *(Still open after 2026-11-23: the cache-aware logging is in the Orchestrator's path, `agent1.run`, not in `run_case`.)*
 - **The LLM's reasoning can't be inspected.** Its thinking blocks come back empty (signature only), and the transcript stores the raw content blocks. Noted, not a fault.
 
 ## 7. Verified tool behaviour (123-bus and 13-bus, 2026-11-02)
@@ -290,14 +292,14 @@ The baseline matches the earlier blind test (3,615.2 kW, 96.0 kW, 0.9792 / 1.050
 Also: the violation tools default to **0.95 / 1.05** in the current source, although their descriptions still say 1.04. The design doc has been corrected.
 
 ## 8. Next steps
-*(Rewritten 2026-11-22. Priorities for all project work are set in `claude/Project_Overview_and_Status.md` §7; this list covers Agent 3 and its studies. Done: the wrapper (v0.3.0), its 8500 test (v0.3.1), the study setup for large feeders (v0.3.2–0.3.3, section 14), the merge of `study-setup-1` into `main`, the live 8500 run at `--load-levels standard` (section 14), and the bus check in the code preflight (v0.3.4, section 15). The provenance check was dropped; section 6.6.)*
+*(Rewritten 2026-11-22. Priorities for all project work are set in `claude/Project_Overview_and_Status.md` §7; this list covers Agent 3 and its studies. Done: the wrapper (v0.3.0), its 8500 test (v0.3.1), the study setup for large feeders (v0.3.2–0.3.3, section 14), the merge of `study-setup-1` into `main`, the live 8500 run at `--load-levels standard` (section 14), the bus check in the code preflight (v0.3.4, section 15) and prompt caching (2026-11-23, section 16). The provenance check was dropped; section 6.6.)*
 1. **Check the 0.7 thermal results on the 8500** *(medium priority, top of the medium list)*: section 14, "8500, three levels (live)".
 2. ~~**Bus check into the code preflight**~~ **Done 2026-11-22 (v0.3.4, section 15).**
 3. **Decide:** should confidence be capped when the verdict rests on service-level violations (section 14, "Open")? That would be an Agent 5 change. *(Tentative; unchanged.)*
 4. **More feeders** *(high priority)*, one per session, free checks first: EPRI Ckt5, then Ckt24, and the IEEE 34-bus as a contrast case (section 14, "Candidate feeders").
 5. **Before using the 9500** *(parked)*: its storage divergence, open-switch nodes, 0-A cables and 69 kV classification (sections 13, 14).
 6. **Guards:** elements rated 0 A drop out of the loading table silently; the summary's minimum includes 0 pu nodes (section 13).
-7. **Cost:** prompt caching or binding fewer tools (sections 6.2, 6.6; **high priority**); curated tool set with the grid rule in code (low priority, high effort); token logging and a cost guard for `run_case` (low); print `kv_base × √3` in the buses view (medium, low effort).
+7. **Cost:** ~~prompt caching~~ **done 2026-11-23 (section 16)**; curated tool set with the grid rule in code (low priority, high effort); token logging and a cost guard for `run_case` (low); print `kv_base × √3` in the buses view (medium, low effort).
 8. **Half-winding ratings (D5)** *(low priority)*: compute each center-tap half-winding's rating, or state the limitation in the report (section 14).
 
 ## 9. Runner and checklist: what was built, tested and found (2026-11-02)
@@ -315,7 +317,7 @@ With the Agent 3 environment active (setup in `README.md`), from the repo root, 
 | `python -m agent3.run_case --bus 60 --kw 600 --standin` | One run by hand with the stand-in; prints a summary and the run folder | free |
 | `python -m agent3.run_case --bus 60 --kw 600` | One live run by hand | about $1.21–1.41 (an OK case, v0.2.0) |
 
-*The checklist report doesn't print costs. The live checklist figures come from pipeline runs of the same Agent 3 cases (section 3.7), so for a checklist run they're estimates. **They're v0.2.0 figures;** under v0.3.0 an `ok_600` run measured $0.41 (section 13), and the others haven't been measured yet.*
+*The checklist report doesn't print costs. The live checklist figures come from pipeline runs of the same Agent 3 cases (section 3.7), so for a checklist run they're estimates. **They're v0.2.0 figures;** under v0.3.0 an `ok_600` run measured $0.41 (section 13), and **with prompt caching (2026-11-23) $0.12** (section 16). The others haven't been measured yet.*
 
 **Where runs go** (since 2026-11-08; `runs/` is ignored by git):
 
@@ -425,7 +427,7 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
 1. **⚠ PowerMCP and Agent 3 need two separate Python environments.** PowerMCP requires `mcp>=2`; `langchain-mcp-adapters` (latest, 0.3.2) requires `mcp<2`. Agent 3 launches the server with PowerMCP's own Python (`AGENT3_MCP_COMMAND`), so this works. A client using mcp 1.30 talking to a server using mcp 2.3 was verified.
 2. **⚠ OpenDSS prints plain text on the MCP channel.** At shutdown the engine writes "Actor 1 terminated" to stdout, which crashed the MCP client after an otherwise complete run (the risk flagged in section 6.6). It's fixed on our side with `mcp_stdio_filter.py`: it forwards only JSON lines to the client and moves everything else to stderr. PowerMCP is untouched. It can be switched off with `AGENT3_FILTER_SERVER_STDOUT=false`.
 3. **Estimated cost (stand-in, superseded):** the stand-in's run makes **32 model calls** (one tool call per turn), and the context grows from about 10k to about 65k tokens: about 1.4 million input tokens, or about $2.85 per OK run. **Superseded by the measured live runs** ($1.21–1.41 per OK run, section 3.7): the real LLM batches its calls into about 10 turns.
-   - **Prompt caching** would cut most of the cost, since the procedure, tool schemas and earlier results are resent on every call. It's the obvious next optimisation.
+   - **Prompt caching** would cut most of the cost, since the procedure, tool schemas and earlier results are resent on every call. It's the obvious next optimisation. *(Done 2026-11-23, section 16.)*
 4. **Preflight in code** (agreed): a missing model file, referenced files that don't exist, or a path outside the allowed folders now returns `model_not_found` **without starting the LLM**. Missing PowerMCP tools are also caught before any LLM call. *(Extended to the bus check in v0.3.4, section 15.)*
 5. **LLM errors** (bad key, no credits, network, rate limits) return `unexpected_error` with the reason, instead of crashing. Since 2026-11-09 they also set `llm_call_failed` (section 12).
 6. **Each run gets its own folder**, `runs/<run_id>/`, holding a transcript of every model turn and tool call. The checklist's allowed-tools check reads from it. This is a log only, not the wrapper.
@@ -451,6 +453,8 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
 - **Agent Skills format:** agentskills.io (open standard, December 2025).
 - **LangChain MCP adapters, stateful sessions:** https://docs.langchain.com/oss/python/langchain/mcp
 - **Claude API pricing:** https://platform.claude.com/docs/en/about-claude/pricing
+- **Claude Sonnet 5.5 prices, including cache read and write:** https://platform.claude.com/docs/en/models/sonnet-5-5/overview
+- **Prompt caching (Anthropic):** https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 
 ## 12. Changes in v0.2.0 (decided and made 2026-11-08)
 
@@ -629,7 +633,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - **Cost:** **187,705 input and 2,987 output tokens, $0.4053**, against $1.3639 for v0.2.0 on the same case (−70%; −66% to −70% across the v0.2.0 runs). No prompt caching.
 - **How it was run:** through a scratchpad wrapper around `run_grid_agent`, for token counting and a $1.30 stop. `run_case` has neither (section 6.6).
 - **One detail:** the LLM passed kV `4.1599999999984` (a relative error of 4e-13, within the check). Left as is. **Option:** print `kv_base × √3` in the buses view, so the LLM copies the kV instead of computing it.
-- **Not yet measured under v0.3.0:** the 3 MW case live, the failure paths live (stand-in only so far), and a full pipeline run on the 123-bus. *(A full run on the 8500 has since been measured: $0.77, below.)*
+- **Not yet measured under v0.3.0:** the 3 MW case live, the failure paths live (stand-in only so far), and a full pipeline run on the 123-bus. *(A full run on the 8500 has since been measured: $0.77, below. A full 123-bus run with prompt caching was measured on 2026-11-23: $0.18, section 16.)*
 - **Future option** (decided 2026-11-15 to leave for now): code could call the reading tools itself after each converged solve, which would be cheaper still. For now the LLM calls them.
 
 ### Known gaps and build details (from the build report, 2026-11-16)
@@ -804,7 +808,7 @@ Total **$1.9631** (estimate was about $2.30). Every level `completed` on the fir
 - **To check (medium priority, top of the medium list; overview §7.3):** whether the 0.7 thermal pattern is real. Real: lines in series on one trunk carry about the same current, and `line.cap_1a` may be an ordinary line segment despite its name. Or an extraction fault: the rule takes the highest value across every phase and terminal, and windings are scaled by their own ratings. **How (free):** read the raw currents and ratings of these lines from the run folder's saved tool results and compare with the loading table and `extract.py`. The 0.7 verdict depends entirely on these values.
 
 ### Open
-- **Confidence on the 8500:** "high" at every level in the stand-in runs. Live, Agent 5 chose "limited" in the first v0.3.3 as-modelled run and "high" in the 2026-11-22 run of the same case. The ratings are real, and no warning or caveat lowers it. But the service-level results rest on a weaker model (full-kVA windings, balanced loads, no service transformer for the charger). *Tentative:* cap confidence when the verdict rests on service-level violations (an Agent 5 change; not decided).
+- **Confidence on the 8500:** "high" at every level in the stand-in runs. Live, Agent 5 chose "limited" in the first v0.3.3 as-modelled run and "high" in the 2026-11-22 run of the same case (and again "high" in the 2026-11-23 cached run, section 16). The ratings are real, and no warning or caveat lowers it. But the service-level results rest on a weaker model (full-kVA windings, balanced loads, no service transformer for the charger). *Tentative:* cap confidence when the verdict rests on service-level violations (an Agent 5 change; not decided).
 - **Candidate feeders** (`dss-extensions/electricdss-tst`, the same source as the 123-bus and 8500):
   - EPRI Ckt5 (about 3,000 buses) and Ckt24 (about 6,000), as different utilities' designs;
   - the IEEE 34-bus, as a long rural, voltage-limited contrast.
@@ -850,4 +854,47 @@ Part of Agent 2's removal (`claude/Agent2_Removal_Plan.md`; Orchestrator contrac
 - **Stand-in checklist: 37/37.** "No LLM call" is folded into F05, now "stopped in the preflight: no LLM call, no solve, no charger added". No check was dropped.
 - **Fixtures:** `fixtures/grid_results/ok_600.json` and `ok_3000.json` regenerated; only `procedure_version` changed (0.3.3 → 0.3.4). No physics values moved.
 - **Stand-in pipeline runs:** bus 60 completed (good, limited, 4 steps); bus 26 `phase_mismatch`; bus 999 `bus_not_found` (both exit code 2).
-- **Not yet run live** under v0.3.4. A bad bus should now cost $0.
+- **Live under v0.3.4** (2026-11-23, with prompt caching): the 123-bus 600 kW case and the 8500 both completed (section 16). A bad bus hasn't been run live; it should cost $0.
+
+## 16. Prompt caching (decided and built 2026-11-22/23)
+
+Item "Agent 3: lower cost" (high priority, overview §7.2). Decided by Taha 2026-11-22; built by Claude Code; live-tested 2026-11-23. **No new procedure version:** `SKILL.md`, `PROCEDURE_VERSION` (0.3.4), the `submit_result` schema and the answer key are unchanged.
+
+### Why
+Each turn resent the same fixed start of the request (the 55 PowerMCP tool schemas, `read_artifact`, `submit_result` and `SKILL.md`: 15,934 tokens on the first turn) plus the growing history. On the v0.3.0 `ok_600` run that fixed part was about 143k of the 188k input tokens (9 turns).
+
+### Options considered
+- **Prompt caching (chosen).** A cached start of the request is billed at the cache-read rate. Two ways:
+  - **prefix only:** one breakpoint after the tools and `SKILL.md`; the history is still paid in full each turn;
+  - **incremental (chosen):** the breakpoint moves to the end of the newest message each turn, so each turn pays full price only for what's new. Agent 3's history only grows, so each request starts with the whole previous one.
+- **Binding only the tools the procedure uses** (about 15 of 55): **not done.** With caching, the schemas cost only the read rate, so the saving is small; it also changes what the LLM may call (the curated tool set, section 6.2; low priority, high effort).
+- **Other providers:** OpenAI, Gemini and DeepSeek cache automatically, with no code change (checked 2026-11-22). Only Anthropic needs a marker.
+
+### What was built
+- **`agent3/runner.py`, `with_prompt_cache()`:** adds a top-level `cache_control={"type": "ephemeral"}` to the model's `model_kwargs`, **only for `ChatAnthropic` on the direct API** (`_llm_type == "anthropic-chat"`). On the direct API this is Anthropic's automatic caching: incremental, 5-minute lifetime, refreshed on each hit. It applies only to the model the runner creates itself, so stand-ins and passed-in models are untouched.
+- **Setting:** `AGENT3_PROMPT_CACHE` (default `true`) in `agent3/settings.py`.
+- **Agents 1, 4 and 5 are not cached** (Taha, 2026-11-22): mostly single calls, where a cache write (1.25× input) would never be read.
+- **Checked before the build** (Claude Code, `langchain-anthropic` 1.7.10, `anthropic` SDK 2.6.0): the library passes the top-level keyword into the request body on the direct API; `usage_metadata.input_tokens` includes cache reads and writes, broken out in `input_token_details`; Agent 3's loop sends an identical system prompt and tool list each turn and only appends messages. Between runs only the tools and `SKILL.md` match (the first user message holds the request), as long as `SKILL.md`, the PowerMCP version and the `AGENT3_READ_*` settings stay the same.
+- **Cost logging made cache-aware** (Orchestrator contract §4.5): `ModelTokens` gains `cache_read_tokens` and `cache_write_tokens`; `FLOW_LLM_PRICES` gains optional `cache_read_usd_per_mtok` and `cache_write_usd_per_mtok` (5-minute); cached tokens are priced at their own rates. A missing price never stops a run: the cost is left empty with a note naming the missing field (Taha, 2026-11-23).
+- **Prices (Sonnet 5.5,** per million tokens; Anthropic's Sonnet 5.5 page, confirmed by Taha 2026-11-23): input $2, output $10, **cache read $0.10** (0.05× input), **5-minute cache write $2.50** (1.25×).
+
+### Tests (free)
+- **pytest: 568 pass** (553 before): 4 Agent 3 caching tests (the marker for Anthropic only; off with `AGENT3_PROMPT_CACHE=false`; the request as sent equals the uncached one plus a top-level `cache_control`, with no block-level markers), 10 pricing and logging tests, 1 UI test.
+- **Stand-in checklist: 37/37.**
+
+### Live (2026-11-23, `claude-sonnet-5-5`, 600 kW `dc_fast`, full pipeline)
+
+| Run | Feeder, bus | Agent 3 status | Input / output tokens | Agent 3 cost | Before caching | Run total |
+|---|---|---|---|---|---|---|
+| `20261123T070802Z_f41498` | 123-bus, `60` | `ok` | 198,917 / 2,999 | **$0.1202** | $0.4053 (v0.3.0, Agent 3 alone) | $0.1817 (good, limited) |
+| `20261123T071035Z_9a1a73` | 8500, `m1047325` | `ok` | 255,862 / 4,372 | **$0.1639** | $0.5536 (`_L100`) | $0.4187 (bad, high) |
+
+- **Agent 3 −70% on both feeders.** The estimate before the build was $0.11–0.17 (123-bus) and $0.15–0.20 (8500).
+- **`input_tokens` is the total including cached tokens,** so the counts are similar to before; at the full input price, the 8500 run's input alone would have cost about $0.51. The read/write split for each run is in its `history.json` (`tokens_by_model`); it isn't shown in the CLI or web tables.
+- **Results unchanged.** The 8500 run matches `_L100` exactly: 139 new undervoltages (70 service, 69 primary), 188 made worse; 21 lines newly over 100%, 61 worse (`line.ln6291242-1` 138.58% → 148.42%); 7 new primary overvoltages, 5 resolved; limiting factor `sx2748781a.1` 0.9255562343023898 → 0.9157734695299958 pu; `vreg3_a` at maxtap; bad, high. The 123-bus run matches the earlier ones (good, limited; 0.9706–1.0436 pu).
+- **On the 8500, Agents 4 and 5 now cost more than Agent 3** ($0.25 of $0.42), because they receive the full violation lists. The next cost lever is passing counts plus the worst-10 tables (overview §7.3).
+
+### Small items from the build
+- **The "a price field is needed only if those tokens were used" rule also covers input and output:** a model with no output price but 0 output tokens is now priced (before, its cost was empty).
+- **The existing test prices** in `agent1/testing/test_parts.py` use $3 / $15 for `claude-sonnet-5-5`. Test data only; worth correcting to $2 / $10 so it isn't copied.
+- **`run_case` still logs no tokens** (section 6.6).

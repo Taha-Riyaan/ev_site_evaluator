@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from agent1.history import run_cost
+from agent1.history import run_cost_detail, unique_notes
 from config import FlowSettings, ModelPrice
 import state as st
 
@@ -133,12 +133,13 @@ class LevelRun:
             verdict, confidence, source = fo.interpretation.verdict, fo.interpretation.confidence, "agent5"
         elif fo is not None and fo.verdict_source == "rule_assigned":
             verdict, confidence, source = fo.assigned_verdict, fo.assigned_confidence, "rule_assigned"
+        cost, notes = run_cost_detail(self.state.history, prices) if self.state is not None else (None, [])
         return {
             "level": self.level, "multiplier": self.multiplier, "run_id": self.run_id, "model_file": self.model_file,
             "run_status": fo.run_status if fo is not None else "failed",
             "verdict": verdict, "confidence": confidence, "verdict_source": source,
             "stop_reason": fo.stop_reason if fo is not None else None,
-            "cost_usd": run_cost(self.state.history, prices) if self.state is not None else None,
+            "cost_usd": cost, "cost_notes": notes,
             "error": self.error,
         }
 
@@ -160,4 +161,5 @@ def levels_record(run_id: str, level_set: str, levels: list[LevelRun], prices: d
     return {"parent_run_id": run_id, "level_set": level_set,
             "summary": "; ".join(summary_part(r) for r in rows),
             "total_cost_usd": None if any(c is None for c in costs) else sum(costs),
+            "total_cost_notes": unique_notes(n for r in rows for n in r["cost_notes"]),
             "levels": rows}
