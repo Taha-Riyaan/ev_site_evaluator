@@ -16,11 +16,13 @@ import pytest
 from pydantic import ValidationError
 
 from agent3.settings import load_settings
-from agent3.models import PROCEDURE_VERSION, AgentSubmission, ChargerSpec, GridRequest, GridResult, Limits, Snapshot
+from agent3.models import PROCEDURE_VERSION, ChargerSpec, GridFacts, GridRequest, GridResult, Limits, Snapshot
 from agent3.compare import build_comparison
-from agent3.runner import AgentRun, ToolCallRecord, preflight_model, run_grid_agent, run_loop, submit_tool_spec
+from agent3.runner import (AgentRun, ToolCallRecord, bus_preflight, preflight_model, run_grid_agent, run_loop,
+                           submit_tool_spec)
 from agent3.testing import checklist as CL
-from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn, _call
+from agent3.testing.replay import ReplayServer, dump_folder
+from agent3.testing.standin import AlwaysInvalid, InvalidThenValid, Looper, NeverSubmits, ProcedureStandIn
 
 HERE = Path(__file__).resolve().parent
 
@@ -68,7 +70,7 @@ def test_invalid_submissions_stop_at_the_attempt_limit():
 
 def test_invalid_then_valid_is_accepted_and_counted():
     run, log = loop(InvalidThenValid())
-    assert run.result.status == "bus_not_found" and run.result.submission_attempts == 2
+    assert run.result.status == "compile_failed" and run.result.submission_attempts == 2
     assert any(k == "submit_invalid" for k, _ in log)
 
 
@@ -79,7 +81,15 @@ def test_tool_call_cap():
             return '{"success": true, "payload": {"buses": 1}}'
     run, _ = loop(Looper(), [FakeTool()])
     assert run.result.status == "step_limit_reached"
-    assert run.result.tool_calls_used == S.max_tool_calls == 40
+    assert run.result.tool_calls_used == S.max_tool_calls
+
+
+def test_first_message_states_the_tool_call_budget():
+    from agent3.runner import _first_message
+    s = S.model_copy(update={"max_tool_calls": 55})
+    msg = _first_message(req(), s.max_tool_calls)
+    assert "Tool-call budget for this run: 55 calls in total, including submit_result." in msg
+    assert "GridRequest:" in msg
 
 
 def test_runner_fills_request_and_counts_not_the_llm():
@@ -113,6 +123,99 @@ def test_preflight_outside_roots(tmp_path):
 @needs_feeder
 def test_preflight_passes_on_123_bus():
     assert preflight_model(req(), S) is None
+
+
+# ---------------------------------------------------------------- the bus preflight (code, before any LLM call)
+
+PREFLIGHT_TOOLS = ["compile_opendss_file", "get_model_summary_records", "get_buses_records"]
+
+
+def _transcript_kinds(run) -> list[str]:
+    lines = (run.run_dir / "transcript.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line)["kind"] for line in lines if line.strip()]
+
+
+@needs_feeder
+@pytest.mark.parametrize("bus, status, reason", [
+    ("999", "bus_not_found", "bus '999' not found among 132 buses"),
+    ("26", "phase_mismatch", "bus '26' has nodes [1, 3]; a 3-phase charger needs 1, 2, 3"),
+])
+def test_bus_preflight_stops_before_any_llm_call(bus, status, reason):
+    llm = NeverSubmits()
+    run = asyncio.run(run_grid_agent(req(bus=bus), S, llm=llm))
+    r = run.result
+    assert (r.status, r.failed_stage, r.reason) == (status, "bus_check", reason)
+    assert llm.calls == 0 and r.submission_attempts == 0 and r.tool_calls_used == 0
+    # nothing solved or added: the only calls are the preflight's three
+    assert [c.name for c in run.tool_calls] == PREFLIGHT_TOOLS
+    assert all(c.n == 0 and c.note.startswith("preflight") for c in run.tool_calls)
+    kinds = _transcript_kinds(run)
+    assert "ai" not in kinds and kinds.count("preflight_tool") == 3 and kinds[-1] == "preflight"
+
+
+@needs_feeder
+def test_bus_preflight_passes_bus_60_and_the_llm_starts():
+    llm = NeverSubmits()
+    run = asyncio.run(run_grid_agent(req(bus="60"), S, llm=llm))
+    assert llm.calls == 2 and run.result.failed_stage == "agent_loop"  # the LLM ran (and never submitted)
+    assert [c.name for c in run.tool_calls] == PREFLIGHT_TOOLS
+    kinds = _transcript_kinds(run)
+    assert "preflight" not in kinds and kinds.count("preflight_tool") == 3 and "ai" in kinds
+
+
+class _FakeTool:
+    """Replies in order; the last reply repeats. An exception reply is raised."""
+    def __init__(self, name, replies):
+        self.name, self.replies, self.calls = name, list(replies), 0
+
+    async def ainvoke(self, call):
+        self.calls += 1
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+_OK = {"compile_opendss_file": '{"success": true, "payload": "compiled"}',
+       "get_model_summary_records": '{"success": true, "payload": {"buses": 1}}',
+       "get_buses_records": json.dumps({"success": True, "payload": {"name": ["60"], "nodes": [[1, 2, 3]],
+                                                                     "kv_base": [2.4]}})}
+_FAIL = '{"success": false, "error": "boom"}'
+
+
+def _bus_preflight(bus="60", **replies):
+    tools = {n: _FakeTool(n, replies.get(n, [ok])) for n, ok in _OK.items()}
+    stop, calls = asyncio.run(bus_preflight(req(bus=bus), tools, lambda k, d: None))
+    return stop, calls, tools
+
+
+def test_bus_preflight_retries_a_failed_call_once():
+    stop, calls, tools = _bus_preflight(get_buses_records=[_FAIL, _OK["get_buses_records"]])
+    assert stop is None and tools["get_buses_records"].calls == 2
+    assert [(c.name, c.ok) for c in calls][-2:] == [("get_buses_records", False), ("get_buses_records", True)]
+
+
+@pytest.mark.parametrize("tool, status, stage", [
+    ("compile_opendss_file", "compile_failed", "compile"),
+    ("get_model_summary_records", "compile_failed", "compile"),
+    ("get_buses_records", "unexpected_error", "bus_check"),
+])
+@pytest.mark.parametrize("failure", [_FAIL, RuntimeError("boom")])
+def test_bus_preflight_stops_when_a_call_fails_twice(tool, status, stage, failure):
+    stop, _, tools = _bus_preflight(**{tool: [failure]})
+    assert stop[:2] == (status, stage) and stop[2].startswith(f"{tool} failed 2 times: ") and "boom" in stop[2]
+    assert tools[tool].calls == 2
+
+
+def test_bus_preflight_zero_buses_is_model_not_found():
+    stop, _, tools = _bus_preflight(get_model_summary_records=['{"success": true, "payload": {"buses": 0}}'])
+    assert stop[:2] == ("model_not_found", "compile") and tools["get_buses_records"].calls == 0
+
+
+def test_bus_preflight_bus_name_is_case_insensitive():
+    buses = json.dumps({"success": True, "payload": {"name": ["Bus7"], "nodes": [[1, 2, 3]], "kv_base": [2.4]}})
+    stop, _, _ = _bus_preflight(bus="bus7", get_buses_records=[buses])
+    assert stop is None
 
 
 # ---------------------------------------------------------------- submit tool + provider format
@@ -206,10 +309,21 @@ def test_checklist_allows_fixing_the_charger(good_run):
     assert not _fails(CL.check_ok_case("ok_600", ok), "K10")
 
 
-def test_checklist_catches_wrong_status_and_solve_before_bus_check(good_run):
+def test_checklist_catches_wrong_status_and_a_run_past_the_preflight(good_run):
     bad = copy.deepcopy(good_run)
     rows = CL.check_fail_case("bad_bus", bad)  # an ok run checked as if it were the bad-bus case
-    assert _fails(rows, "F01") and _fails(rows, "F02") and _fails(rows, "F05")
+    assert _fails(rows, "F01") and _fails(rows, "F02")
+    f05 = _fails(rows, "F05")
+    assert f05 and "solve_snapshot" in f05[0][3] and "LLM turn(s)" in f05[0][3]
+
+
+def test_the_llm_cannot_submit_a_bus_check_failure():
+    """The bus check is code's: the LLM's schema has no bus_not_found / phase_mismatch / bus_check."""
+    from agent3.models import AgentSubmission
+    for status, stage in (("bus_not_found", "bus_check"), ("phase_mismatch", "bus_check"),
+                          ("compile_failed", "bus_check")):
+        with pytest.raises(ValidationError):
+            AgentSubmission.model_validate({"status": status, "failed_stage": stage, "reason": "x"})
 
 
 def test_checklist_reset_catches_different_baselines(good_run):
@@ -285,7 +399,7 @@ def test_test_runs_stay_apart_from_system_runs(good_run, tmp_path):
     assert run.run_dir.parent.parent == tmp_path
 
 
-# ---------------------------------------------------------------- v0.2.0: synthetic submissions
+# ---------------------------------------------------------------- synthetic facts (v0.2.0 submissions, now GridFacts)
 
 
 def _snap(**over) -> dict:
@@ -298,7 +412,7 @@ def _snap(**over) -> dict:
 
 
 def _sub(**over) -> dict:
-    """A valid 'ok' submission: l1 made worse (110 -> 115 %), l2 new, node 5.1 a new undervoltage."""
+    """Valid 'ok' facts (since v0.3.0 built by code, not submitted): l1 made worse (110 -> 115 %), l2 new, node 5.1 a new undervoltage."""
     d = dict(
         status="ok",
         run_facts=dict(procedure_version=PROCEDURE_VERSION, bus_nodes=[1, 2, 3], bus_kv_base_ln=2.4,
@@ -319,8 +433,8 @@ def _sub(**over) -> dict:
     return d
 
 
-def _validate(d: dict) -> AgentSubmission:
-    return AgentSubmission.model_validate(d, context={"limits": Limits()})
+def _validate(d: dict) -> GridFacts:
+    return GridFacts.model_validate(d, context={"limits": Limits()})
 
 
 def _failure_sub(**over) -> dict:
@@ -457,28 +571,31 @@ def test_grid_result_json_round_trip():
     assert GridResult.model_validate_json(gr.model_dump_json()) == gr
 
 
-class _Submits:
-    """Submits one fixed payload."""
-    model_label = "scripted-standin"
-    def __init__(self, payload): self.payload = payload
-    def bind_tools(self, tools): return self
-    async def ainvoke(self, messages):
-        from langchain_core.messages import AIMessage
-        return AIMessage(content="", tool_calls=[_call("submit_result", **self.payload)])
+needs_recording_600 = pytest.mark.skipif(
+    not (dump_folder(600) / "index.json").is_file(),
+    reason="no recorded 600 kW tool outputs (local test data, kept out of git); make them with: "
+           "python -m agent3.testing.dump_tool_outputs --kw 600 --out agent3/testing/fixtures/tool_outputs/kw600 --scrub")
 
 
+@needs_recording_600
 def test_runner_fills_comparison_for_ok():
-    run, _ = loop(_Submits(_sub()))
-    assert run.result.status == "ok" and run.result.comparison is not None
-    assert run.result.comparison.violation_counts == {"new": {"undervoltage": 1, "thermal": 1}, "made_worse": {"thermal": 1}}
-    assert run.result.comparison.delta_feeder_kw == 600.0
-    assert run.result.comparison.largest_voltage_drop.delta_pu == 0.94 - 0.96
+    """Offline: the stand-in on recorded 600 kW outputs; code extracts the facts and computes the comparison."""
+    run, _ = loop(ProcedureStandIn(), ReplayServer(dump_folder(600)).tools())
+    r = run.result
+    assert r.status == "ok" and r.comparison is not None
+    assert r.comparison.violation_counts == CL.KEY["cases"]["ok_600"]["comparison"]["violation_counts"]
+    assert r.comparison.delta_feeder_kw == r.with_charger.feeder_kw - r.baseline.feeder_kw
+    drop = r.comparison.largest_voltage_drop
+    assert drop.node == "83.1" and drop.delta_pu == drop.with_charger_pu - drop.baseline_pu
 
 
+@needs_recording_600
 def test_runner_leaves_comparison_empty_on_failure():
-    run, _ = loop(_Submits(_failure_sub()))
+    """Every with-charger solve fails: charger_not_converged with the baseline kept, no comparison."""
+    run, _ = loop(ProcedureStandIn(), ReplayServer(dump_folder(600), fail_solves={2, 3, 4}).tools())
     assert run.result.status == "charger_not_converged" and run.result.comparison is None
-    assert run.result.baseline is not None
+    assert run.result.baseline is not None and run.result.with_charger is None
+    assert [a.succeeded for a in run.result.run_facts.recovery_actions] == [False, False]
 
 
 # ---------------------------------------------------------------- phase 4: the LLM-call marker and run_dir

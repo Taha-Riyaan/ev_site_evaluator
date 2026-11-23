@@ -8,8 +8,7 @@ An agentic tool that evaluates **one EV charging site** a user enters. It checks
 | # | Agent | Role | Status |
 |---|---|---|---|
 | 1 | Orchestrator | Takes the user's input, routes, can send the run back to any agent | built and tested offline (graph, checkpointing; no CLI yet) |
-| 2 | Site Resolver | Maps the location to a grid bus (later: checks validity) | stub (developer and demo modes) |
-| 3 | Grid Agent | Baseline vs with-charger power flow through PowerMCP; reports facts | **prototype built and tested** |
+ | 2 | Site Resolver | Removed (2026-11-22): the form gives the bus; Agent 3's code preflight checks it | removed (tag agent2-stub-v0.1) || 3 | Grid Agent | Baseline vs with-charger power flow through PowerMCP; reports facts | **prototype built and tested** |
 | 4 | Result Checker | Plausibility checks (code rules plus LLM) | built and tested offline (v0.1.0) |
 | 5 | Interpreter | Verdict, reasoning, risks, caveats | not built |
 | 6 | Reviewer | Checks the interpretation against the data | not built |
@@ -39,7 +38,6 @@ ev_site_evaluator/
   rubric.py              the interpretation rules (verdict, confidence, required statements); shared with Agent 6
   agent5/                Interpreter: models.py, settings.py, checks.py, runner.py, INTERPRET_PROMPT.md, testing/
   agent1/                Orchestrator: models.py, settings.py, intake.py, routing.py, limits.py, history.py, final_output.py, escalation.py, testing/ (graph.py, nodes.py, run.py from phase 4)
-  agent2/                Site Resolver STUB: models.py, resolver.py (developer pass-through, demo table), settings.py, testing/
 
 
 ```
@@ -83,6 +81,6 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 | `python -m fixtures.make_grid_results` | Regenerate the shared GridResult fixtures (stand-in, real PowerMCP, no LLM) |
 python -m agent1.run --demo demo_site_a --station-type dc_fast --ports 4 --kw-per-port 150
 
-
+ python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 --standin
 
 Live versions (cost money, need the user's OK): `python -m agent3.testing.checklist --mode live [--cases ...]`, `python -m agent3.run_case --bus 60 --kw 600`.

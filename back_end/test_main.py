@@ -37,7 +37,6 @@ def test_create_evaluation_returns_final_output(monkeypatch):
     response = TestClient(app).post(
         "/api/evaluations",
         json={
-            "mode": "developer",
             "bus": "60",
             "station_profile": {
                 "station_type": "dc_fast",
@@ -62,8 +61,7 @@ def test_create_evaluation_rejects_invalid_request_without_running(monkeypatch):
     response = TestClient(app).post(
         "/api/evaluations",
         json={
-            "mode": "developer",
-            "station_profile": {
+            "station_profile": {  # no bus: rejected before any run
                 "station_type": "dc_fast",
                 "ports": 4,
                 "kw_per_port": 150,

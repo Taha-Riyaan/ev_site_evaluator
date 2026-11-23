@@ -1,7 +1,6 @@
 """The agents the graph calls, as one replaceable bundle (so tests can swap in stand-ins).
 
 Each entry has one fixed shape, and the default adapters call the real agents:
-- agent2(SiteRequest) -> SiteResult
 - agent3(GridRequest, run_id=..., run_dir=...) -> GridResult        (Agent 3's run_grid_agent)
 - agent4(CheckRequest, runs_root=..., attempt=...) -> CheckResult  (Agent 4's run_result_checker)
 - agent5(InterpretRequest, runs_root=..., attempt=...) -> InterpretationResult
@@ -21,7 +20,6 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from agent1.settings import Agent1Settings
-from agent2.models import SiteRequest, SiteResult
 from agent3.models import GridRequest, GridResult
 from agent4.models import CheckRequest, CheckResult
 from agent5.models import InterpretationResult, InterpretRequest
@@ -64,7 +62,6 @@ Give a one-line reason."""
 
 @dataclass
 class Agents:
-    agent2: Callable[[SiteRequest], SiteResult]
     agent3: Callable[..., Awaitable[GridResult]]
     agent4: Callable[..., Awaitable[CheckResult]]
     agent5: Callable[..., Awaitable[InterpretationResult]]
@@ -74,7 +71,6 @@ class Agents:
 
 def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, router_llm=None) -> Agents:
     """The real agents (each with its own settings). The optional llmN are passed through, e.g. stand-ins."""
-    from agent2.resolver import resolve_site
     from agent3.runner import run_grid_agent
     from agent3.settings import load_settings as load3
     from agent4.runner import run_result_checker
@@ -101,4 +97,4 @@ def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, ro
         return await model.with_structured_output(schema, method="json_schema").ainvoke(
             [SystemMessage(content=ROUTER_PROMPT), HumanMessage(content=json.dumps(question.model_dump(), indent=1))])
 
-    return Agents(agent2=resolve_site, agent3=agent3, agent4=agent4, agent5=agent5, router=router)
+    return Agents(agent3=agent3, agent4=agent4, agent5=agent5, router=router)

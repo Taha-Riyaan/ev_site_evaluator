@@ -3,7 +3,7 @@
   "failed_stage": null,
   "reason": null,
   "run_facts": {
-    "procedure_version": "0.2.0",
+    "procedure_version": "0.3.4",
     "bus_nodes": [
       1,
       2,
@@ -15,6 +15,8 @@
     "control_mode": "Static",
     "baseline_max_iterations": 15,
     "charger_max_iterations": 15,
+    "baseline_max_control_iter": 100,
+    "charger_max_control_iter": 100,
     "baseline_converged": true,
     "charger_converged": true,
     "charger_confirmed_in_model": true,
@@ -33,6 +35,7 @@
       "3": 0.9988839974218265
     },
     "voltage_violations": [],
+    "voltage_not_assessed": [],
     "thermal_violations": [
       {
         "element": "line.l115",
@@ -59,8 +62,8 @@
       "reg1a": 1.0375,
       "reg2a": 1.0,
       "reg3a": 1.0125,
-      "reg4a": 1.0625,
       "reg3c": 1.0,
+      "reg4a": 1.0625,
       "reg4b": 1.025,
       "reg4c": 1.0375
     },
@@ -95,49 +98,59 @@
       {
         "node": "150r.1",
         "kind": "overvoltage",
-        "value_pu": 1.0562301269121597
+        "value_pu": 1.0562301269121597,
+        "level": "primary"
       },
       {
         "node": "150r.2",
         "kind": "overvoltage",
-        "value_pu": 1.0562380800731714
+        "value_pu": 1.0562380800731714,
+        "level": "primary"
       },
       {
         "node": "150r.3",
         "kind": "overvoltage",
-        "value_pu": 1.056236106095082
+        "value_pu": 1.056236106095082,
+        "level": "primary"
       },
       {
         "node": "149.1",
         "kind": "overvoltage",
-        "value_pu": 1.0562297034139843
+        "value_pu": 1.0562297034139843,
+        "level": "primary"
       },
       {
         "node": "149.2",
         "kind": "overvoltage",
-        "value_pu": 1.0562377492627042
+        "value_pu": 1.0562377492627042,
+        "level": "primary"
       },
       {
         "node": "149.3",
         "kind": "overvoltage",
-        "value_pu": 1.0562357337336965
+        "value_pu": 1.0562357337336965,
+        "level": "primary"
       },
       {
         "node": "1.2",
         "kind": "overvoltage",
-        "value_pu": 1.05028137035982
+        "value_pu": 1.05028137035982,
+        "level": "primary"
       },
       {
         "node": "2.2",
         "kind": "overvoltage",
-        "value_pu": 1.0500618292156896
+        "value_pu": 1.0500618292156896,
+        "level": "primary"
       },
       {
         "node": "83.2",
         "kind": "overvoltage",
-        "value_pu": 1.0510303316798486
+        "value_pu": 1.0510303316798486,
+        "level": "primary"
       }
     ],
+    "voltage_not_assessed": [],
     "thermal_violations": [
       {
         "element": "transformer.reg1a",
@@ -192,8 +205,8 @@
       "reg1a": 1.05625,
       "reg2a": 0.99375,
       "reg3a": 1.0125,
-      "reg4a": 1.0875,
       "reg3c": 0.99375,
+      "reg4a": 1.0875,
       "reg4b": 1.0375,
       "reg4c": 1.05
     },
@@ -220,15 +233,173 @@
   "caveats": [
     {
       "code": "placeholder_line_ratings",
-      "detail": "All lines have norm amps 400.0 (min = max)."
+      "detail": "All lines share one normal rating: line min norm amps = line max norm amps = 400.0 (A002), so thermal results may not be meaningful.",
+      "source": "code",
+      "llm_note": null
     },
     {
       "code": "no_service_transformer",
-      "detail": "Charger modelled directly on bus 60."
+      "detail": "The charger is modelled directly on bus 60 (no service transformer).",
+      "source": "code",
+      "llm_note": null
     },
     {
       "code": "assumed_power_factor",
-      "detail": "Charger power factor assumed 1.0."
+      "detail": "Charger power factor assumed 1.0.",
+      "source": "code",
+      "llm_note": null
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "agent3/artifacts/A002_get_model_summary_records.json",
+      "kind": "json",
+      "description": "feeder.model_summary: get_model_summary_records(), state 'loaded, not solved'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A003_get_buses_records.json",
+      "kind": "json",
+      "description": "feeder.buses: get_buses_records(), state 'loaded, not solved'",
+      "rows": 132
+    },
+    {
+      "path": "agent3/artifacts/A004_get_regcontrols_records.json",
+      "kind": "json",
+      "description": "feeder.regcontrols: get_regcontrols_records(), state 'loaded, not solved'",
+      "rows": 7
+    },
+    {
+      "path": "agent3/artifacts/A005_get_pd_elements_records.json",
+      "kind": "json",
+      "description": "feeder.pd_elements: get_pd_elements_records(), state 'loaded, not solved'",
+      "rows": 138
+    },
+    {
+      "path": "agent3/artifacts/A006_solve_snapshot.json",
+      "kind": "json",
+      "description": "baseline.solve: solve_snapshot(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A007_get_results_summary_records.json",
+      "kind": "json",
+      "description": "baseline.summary: get_results_summary_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A008_get_violation_voltage_ln_nodes_records.json",
+      "kind": "json",
+      "description": "baseline.voltage_violations: get_violation_voltage_ln_nodes_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 0
+    },
+    {
+      "path": "agent3/artifacts/A009_get_current_loading_percent_records.json",
+      "kind": "json",
+      "description": "baseline.loading: get_current_loading_percent_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 138
+    },
+    {
+      "path": "agent3/artifacts/A010_get_voltage_mag_ln_nodes_records.json",
+      "kind": "json",
+      "description": "baseline.voltages: get_voltage_mag_ln_nodes_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 278
+    },
+    {
+      "path": "agent3/artifacts/A011_get_transformers_records.json",
+      "kind": "json",
+      "description": "baseline.transformers: get_transformers_records(), state 'baseline, solved (solve #1, converged)'",
+      "rows": 8
+    },
+    {
+      "path": "agent3/artifacts/A012_get_element_data.json",
+      "kind": "json",
+      "description": "baseline.capacitors[0]: get_element_data(element_class=capacitor, element_name=c83), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A013_get_element_data.json",
+      "kind": "json",
+      "description": "baseline.capacitors[1]: get_element_data(element_class=capacitor, element_name=c88a), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A014_get_element_data.json",
+      "kind": "json",
+      "description": "baseline.capacitors[2]: get_element_data(element_class=capacitor, element_name=c90b), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A015_get_element_data.json",
+      "kind": "json",
+      "description": "baseline.capacitors[3]: get_element_data(element_class=capacitor, element_name=c92c), state 'baseline, solved (solve #1, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A020_solve_snapshot.json",
+      "kind": "json",
+      "description": "with_charger.solve: solve_snapshot(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A021_get_results_summary_records.json",
+      "kind": "json",
+      "description": "with_charger.summary: get_results_summary_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A022_get_violation_voltage_ln_nodes_records.json",
+      "kind": "json",
+      "description": "with_charger.voltage_violations: get_violation_voltage_ln_nodes_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 5
+    },
+    {
+      "path": "agent3/artifacts/A023_get_current_loading_percent_records.json",
+      "kind": "json",
+      "description": "with_charger.loading: get_current_loading_percent_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 138
+    },
+    {
+      "path": "agent3/artifacts/A024_get_voltage_mag_ln_nodes_records.json",
+      "kind": "json",
+      "description": "with_charger.voltages: get_voltage_mag_ln_nodes_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 278
+    },
+    {
+      "path": "agent3/artifacts/A025_get_transformers_records.json",
+      "kind": "json",
+      "description": "with_charger.transformers: get_transformers_records(), state 'with charger, solved (solve #2, converged)'",
+      "rows": 8
+    },
+    {
+      "path": "agent3/artifacts/A026_get_element_data.json",
+      "kind": "json",
+      "description": "with_charger.capacitors[0]: get_element_data(element_class=capacitor, element_name=c83), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A027_get_element_data.json",
+      "kind": "json",
+      "description": "with_charger.capacitors[1]: get_element_data(element_class=capacitor, element_name=c88a), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A028_get_element_data.json",
+      "kind": "json",
+      "description": "with_charger.capacitors[2]: get_element_data(element_class=capacitor, element_name=c90b), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A029_get_element_data.json",
+      "kind": "json",
+      "description": "with_charger.capacitors[3]: get_element_data(element_class=capacitor, element_name=c92c), state 'with charger, solved (solve #2, converged)'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A019_get_element_data.json",
+      "kind": "json",
+      "description": "charger.check: get_element_data(element_class=load, element_name=ev_charger_60), state 'charger added, not solved'",
+      "rows": 1
     }
   ],
   "comparison": {
@@ -255,13 +426,13 @@
         "baseline": 1.0,
         "with_charger": 0.99375
       },
-      "reg4a": {
-        "baseline": 1.0625,
-        "with_charger": 1.0875
-      },
       "reg3c": {
         "baseline": 1.0,
         "with_charger": 0.99375
+      },
+      "reg4a": {
+        "baseline": 1.0625,
+        "with_charger": 1.0875
       },
       "reg4b": {
         "baseline": 1.025,
@@ -282,153 +453,181 @@
         "thermal": 5
       }
     },
+    "violation_counts_by_level": {
+      "primary": {
+        "new": {
+          "overvoltage": 9
+        }
+      }
+    },
     "violation_table": [
       {
         "element": "150r.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562380800731714,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "149.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562377492627042,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "150r.3",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.056236106095082,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "149.3",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562357337336965,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "150r.1",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562301269121597,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "149.1",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0562297034139843,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "83.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0510303316798486,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "1.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.05028137035982,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "2.2",
         "kind": "overvoltage",
         "baseline_value": null,
         "with_charger_value": 1.0500618292156896,
-        "label": "new"
+        "label": "new",
+        "level": "primary"
       },
       {
         "element": "line.l116",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 193.64130362918598,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.sw2",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 193.64121117200648,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l52",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 189.17951359537028,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l53",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 184.71576719168223,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l58",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 182.5849983013801,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l55",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 182.5849906857122,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "transformer.reg1a",
         "kind": "thermal",
         "baseline_value": null,
         "with_charger_value": 147.35008995096578,
-        "label": "new"
+        "label": "new",
+        "level": null
       },
       {
         "element": "line.l115",
         "kind": "thermal",
         "baseline_value": 157.8598929480138,
         "with_charger_value": 266.2150796390475,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.sw1",
         "kind": "thermal",
         "baseline_value": 157.85973158597375,
         "with_charger_value": 266.214939494593,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l3",
         "kind": "thermal",
         "baseline_value": 153.3409969072237,
         "with_charger_value": 261.7987566455802,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l7",
         "kind": "thermal",
         "baseline_value": 151.0633522017086,
         "with_charger_value": 259.5660464666224,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       },
       {
         "element": "line.l10",
         "kind": "thermal",
         "baseline_value": 139.51541056363135,
         "with_charger_value": 248.2727734128562,
-        "label": "made_worse"
+        "label": "made_worse",
+        "level": null
       }
     ]
   },
@@ -448,9 +647,11 @@
       "v_max_pu": 1.05,
       "thermal_limit_pct": 100.0,
       "current_limit_type": "norm_amps"
-    }
+    },
+    "load_level": null
   },
-  "tool_calls_used": 32,
+  "tool_calls_used": 30,
   "submission_attempts": 1,
-  "llm_model": "scripted-standin"
+  "llm_model": "scripted-standin",
+  "llm_call_failed": false
 }

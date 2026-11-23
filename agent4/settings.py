@@ -25,9 +25,10 @@ class Agent4Settings(FlowSettings):
         validation_alias=AliasChoices("AGENT4_LLM_MODEL", "FLOW_LLM_MODEL"),
     )
 
-    # --- C04: ANSI C84.1 Range B for 120-600 V service (110-127 V on 120 V). Placeholders ---
-    sanity_v_min_pu: float = Field(default=0.9167, validation_alias="AGENT4_SANITY_V_MIN_PU")
-    sanity_v_max_pu: float = Field(default=1.0583, validation_alias="AGENT4_SANITY_V_MAX_PU")
+    # --- C04: physical plausibility range (placeholder, no source). Outside it -> a warning. How severe a
+    # voltage violation is stays with Agent 5's F-A7 ---
+    sanity_v_min_pu: float = Field(default=0.8, validation_alias="AGENT4_SANITY_V_MIN_PU")
+    sanity_v_max_pu: float = Field(default=1.2, validation_alias="AGENT4_SANITY_V_MAX_PU")
 
     # --- C10: the same value as Agent 3's voltage threshold for made_worse ---
     v_rise_tolerance_pu: float = Field(default=0.001, validation_alias="AGENT4_V_RISE_TOLERANCE_PU")

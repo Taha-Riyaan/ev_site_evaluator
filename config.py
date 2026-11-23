@@ -62,9 +62,14 @@ class FlowSettings(BaseSettings):
     # --- Logs: one folder per run, runs/<run_id>/<agent>/... ---
     runs_dir: Path = ROOT / "runs"
 
-    # --- The default feeder: used when a developer-mode request names no model file ---
+    # --- The default feeder: used when a request names no model file ---
     default_model_file: Optional[Path] = Field(
         default=None, description="Master .dss file. Absolute, or relative to the project root.")
+
+    # --- Load levels (D4): the folder for the generated master files, one per load level other than as modelled ---
+    derived_models_dir: Optional[Path] = Field(
+        default=None, description="Must exist and be under FLOW_ALLOWED_ROOTS (checked at use); never a model's own "
+                                  "folder. Only needed for load_levels 'standard'.")
 
     # --- Prices for cost reporting: {"<model name>": {"input_usd_per_mtok": ..., "output_usd_per_mtok": ...}} ---
     llm_prices: dict[str, ModelPrice] = Field(
@@ -80,7 +85,7 @@ class FlowSettings(BaseSettings):
             return ROOT / v  # module global, read at call time (tests can monkeypatch config.ROOT)
         return v
 
-    @field_validator("default_model_file")
+    @field_validator("default_model_file", "derived_models_dir")
     @classmethod
     def _model_file_relative_to_root(cls, v: Optional[Path]) -> Optional[Path]:
         if v is not None and not Path(v).is_absolute():

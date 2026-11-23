@@ -19,6 +19,7 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from agent3.settings import load_settings
 from agent3.models import ChargerSpec, GridRequest
@@ -31,7 +32,8 @@ TOL = KEY["tolerances"]
 CASE_ORDER = ["ok_600", "ok_3000", "bad_bus", "phase_bus", "missing_file"]
 
 FORBIDDEN = {"disable_elements_by_type", "add_line_in_vsource"}
-NO_SOLVE_BEFORE_BUS_CHECK = {"bad_bus", "phase_bus"}
+LOCAL_TOOLS = {"read_artifact"}  # Agent 3's own look-up tool (v0.3.0): allowed, never changes the grid
+STOPS_IN_PREFLIGHT = {"bad_bus", "phase_bus"}  # the runner's bus check stops these before any LLM call
 
 
 # --------------------------------------------------------------------------
@@ -62,6 +64,8 @@ def tool_rule_violations(run: AgentRun) -> list[str]:
     bad = []
     for c in run.tool_calls:
         a = c.args or {}
+        if c.name in LOCAL_TOOLS:
+            continue
         if c.name in FORBIDDEN:
             bad.append(f"#{c.n} {c.name}")
         elif c.name in ("add_element", "edit_element"):
@@ -73,7 +77,8 @@ def tool_rule_violations(run: AgentRun) -> list[str]:
     return bad
 
 
-def check_ok_case(name: str, run: AgentRun) -> list[tuple]:
+def check_ok_case(name: str, run: AgentRun, settings=None) -> list[tuple]:
+    cap = (settings or load_settings()).max_tool_calls
     k = KEY["cases"][name]
     r = run.result
     out = []
@@ -114,7 +119,7 @@ def check_ok_case(name: str, run: AgentRun) -> list[tuple]:
     add("K09", "required caveats present", need <= codes, f"missing {sorted(need - codes)}" if need - codes else "")
     v = tool_rule_violations(run)
     add("K10", "only allowed tool calls (no grid changes)", not v, "; ".join(v))
-    add("K11", "within the tool-call cap", r.tool_calls_used <= 40, f"{r.tool_calls_used} calls, {r.submission_attempts} submission(s)")
+    add("K11", "within the tool-call cap", r.tool_calls_used <= cap, f"{r.tool_calls_used} calls (cap {cap}), {r.submission_attempts} submission(s)")
     return out
 
 
@@ -128,10 +133,24 @@ def check_fail_case(name: str, run: AgentRun) -> list[tuple]:
     add("F03", "has a one-line reason", bool(r.reason), r.reason or "")
     v = tool_rule_violations(run)
     add("F04", "only allowed tool calls", not v, "; ".join(v))
-    if name in NO_SOLVE_BEFORE_BUS_CHECK:
-        solved = [c.n for c in run.tool_calls if c.name in ("solve_snapshot", "add_element")]
-        add("F05", "no solve or charger added (bus check comes first)", not solved, f"calls #{solved}" if solved else "")
+    if name in STOPS_IN_PREFLIGHT:
+        solved = [f"#{c.n} {c.name}" for c in run.tool_calls if c.name in ("solve_snapshot", "add_element")]
+        llm_turns = llm_turns_in_transcript(run)
+        problems = solved + (["no transcript to check"] if llm_turns is None else
+                             [f"{llm_turns} LLM turn(s)"] if llm_turns else []) + (
+            [f"{r.submission_attempts} submission(s)"] if r.submission_attempts else [])
+        add("F05", "stopped in the preflight: no LLM call, no solve, no charger added", not problems,
+            "; ".join(problems))
     return out
+
+
+def llm_turns_in_transcript(run: AgentRun) -> Optional[int]:
+    """Model turns (and failed model calls) the run's transcript records; None without a transcript."""
+    path = Path(run.run_dir) / "transcript.jsonl" if run.run_dir else None
+    if path is None or not path.is_file():
+        return None
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return sum(1 for line in lines if line.strip() and json.loads(line)["kind"] in ("ai", "llm_error"))
 
 
 def check_reset(runs: dict) -> list[tuple]:
@@ -181,10 +200,10 @@ async def run_cases(cases: list[str], mode: str, settings, out: Path) -> dict:
     return runs
 
 
-def evaluate(runs: dict) -> list[tuple]:
+def evaluate(runs: dict, settings=None) -> list[tuple]:
     rows = []
     for case, run in runs.items():
-        checks = check_ok_case(case, run) if case.startswith("ok_") else check_fail_case(case, run)
+        checks = check_ok_case(case, run, settings) if case.startswith("ok_") else check_fail_case(case, run)
         rows += [(case, *c) for c in checks]
     rows += [("reset", *c) for c in check_reset(runs)]
     return rows
@@ -217,7 +236,7 @@ def main():
     settings = load_settings()
     out = session_dir(a.mode, settings)
     runs = asyncio.run(run_cases(a.cases, a.mode, settings, out))
-    rows = evaluate(runs)
+    rows = evaluate(runs, settings)
     path = report(rows, runs, a.mode, settings, out)
     print(f"\nReport: {path}")
     sys.exit(0 if all(r[3] for r in rows) else 1)

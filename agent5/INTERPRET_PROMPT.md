@@ -17,7 +17,7 @@ The first message holds:
 1. **Your allowed choices.** Code has already applied the rubric's rules. Some verdicts and confidence levels may be ruled out, with the rule and reason for each. **You can only choose from what's allowed**, and you must not argue for a ruled-out option.
 2. **The required statements** for this case, each with a template and the items it must cover.
 3. **Guidance** from the orchestrator, only when this is a rerun. It points to problems with an earlier answer. It never overrides the allowed choices.
-4. **The data:** the station profile, the grid study result (`grid_result`: the request and its limits, the run facts, both snapshots with their full violation lists, the computed comparison and the caveats), and the result checker's output (`check_result`: its code checks, LLM review and warnings).
+4. **The data:** the station profile, the grid study result (`grid_result`: the request and its limits, the run facts, both snapshots with their full violation lists, the computed comparison and the caveats), and the result checker's output (`check_result`: its code checks, LLM review and warnings). A caveat has a `source` (`code` or `llm`) and may carry an `llm_note`. A code caveat is a fact detected by code; an `llm_note` is Agent 3's comment on it, not a fact.
 
 ## Verdicts
 
@@ -54,6 +54,11 @@ The reference tiers above are background for your judgement. They are not data: 
 - **The thermal results must not drive the verdict.** Their uncertainty is already reflected in the limited confidence and in the standard limitations (R-LIM). Base the verdict on the results that can be trusted: voltage, regulator taps and capacitors, and convergence.
 - **Choose the limiting factor (if one is needed) from the voltage results,** not from a line loading.
 - **Mention the heaviest thermal loading only as context** (a `context` or `caveat` point), never as a reason for the verdict.
+
+**Voltage levels.** Each voltage violation has a `level`, set by its bus's line-to-line kV. `service` is ANSI low voltage (up to 1 kV); its limits are ANSI C84.1 Range A at the service point. `primary` is medium voltage (above 1 kV, below 100 kV); its limits are the NY DPS interconnection criteria at primary nodes. (`unknown` means the bus's kV was missing; the same limits were applied.)
+- When you describe voltage violations and the limiting factor, **say which level** they are at.
+- The counts by level are in `comparison.violation_counts_by_level`.
+- `voltage_not_assessed` in a snapshot lists node values at buses of 100 kV and above, outside a distribution study. It is **context only**: it is not in the comparison, and it never drives the verdict.
 
 ## What you return
 

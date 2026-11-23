@@ -80,7 +80,7 @@ def c04_voltages_possible(gr: GridResult, sanity_v_min_pu: float, sanity_v_max_p
         listed = ", ".join(f"{k} = {values[k]}" for k in outside)
         return CheckItem(check_id="C04", outcome="warn",
                          detail=f"outside the sanity range {sanity_v_min_pu}..{sanity_v_max_pu} pu "
-                                f"(ANSI C84.1 Range B, placeholder): {listed}", values=used)
+                                f"(physical plausibility range, placeholder, no source): {listed}", values=used)
     lo, hi = min(values.values()), max(values.values())
     return CheckItem(check_id="C04", outcome="pass",
                      detail=f"all {len(values)} values finite, > 0 and within {sanity_v_min_pu}..{sanity_v_max_pu} pu "
@@ -94,13 +94,17 @@ def c04_voltages_possible(gr: GridResult, sanity_v_min_pu: float, sanity_v_max_p
 
 def c09_limits_match_lists(gr: GridResult, limits: Optional[Limits] = None) -> CheckItem:
     """In each snapshot: v_max_pu > v_max iff an overvoltage is listed, and v_min_pu < v_min iff
-    an undervoltage is listed. A value exactly at a limit isn't a violation."""
+    an undervoltage is listed. A value exactly at a limit isn't a violation.
+
+    "Listed" counts voltage_violations (the assessed levels) PLUS voltage_not_assessed: the feeder's
+    summary min and max cover every node, including the ones at levels that are not assessed."""
     lim = limits or gr.request.limits
     values: dict[str, float] = {"v_min": lim.v_min_pu, "v_max": lim.v_max_pu}
     problems, fine = [], []
     for name, s in _present(gr):
-        n_over = sum(1 for v in s.voltage_violations if v.kind == "overvoltage")
-        n_under = sum(1 for v in s.voltage_violations if v.kind == "undervoltage")
+        listed_all = list(s.voltage_violations) + list(s.voltage_not_assessed)
+        n_over = sum(1 for v in listed_all if v.kind == "overvoltage")
+        n_under = sum(1 for v in listed_all if v.kind == "undervoltage")
         values.update({f"{name}.v_max_pu": s.v_max_pu, f"{name}.v_min_pu": s.v_min_pu,
                        f"{name}.overvoltages_listed": n_over, f"{name}.undervoltages_listed": n_under})
         over, under = s.v_max_pu > lim.v_max_pu, s.v_min_pu < lim.v_min_pu
@@ -112,7 +116,8 @@ def c09_limits_match_lists(gr: GridResult, limits: Optional[Limits] = None) -> C
             problems.append(f"{name} min V {s.v_min_pu} < {lim.v_min_pu} but no undervoltage listed")
         if n_under and not under:
             problems.append(f"{name} lists {n_under} undervoltage(s) but min V {s.v_min_pu} >= {lim.v_min_pu}")
-        fine.append(f"{name} min {s.v_min_pu} / max {s.v_max_pu} with {n_under} under- and {n_over} overvoltages listed")
+        extra = f" ({len(s.voltage_not_assessed)} at not-assessed levels)" if s.voltage_not_assessed else ""
+        fine.append(f"{name} min {s.v_min_pu} / max {s.v_max_pu} with {n_under} under- and {n_over} overvoltages listed{extra}")
     if len(values) == 2:
         return CheckItem(check_id="C09", outcome="skipped", detail="no snapshot to check", values={})
     if problems:

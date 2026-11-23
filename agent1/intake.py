@@ -1,5 +1,5 @@
 """Orchestrator intake (contract §2.1, §4.1): validate the form, check the connection is three-phase,
-fill in the default feeder, and build the requests for Agents 2 and 3. Pure apart from settings.
+fill in the default feeder, and build Agent 3's request. Pure apart from settings.
 
 Order: form validation (invalid_input) -> three-phase check (not_three_phase) -> default feeder.
 All of it happens before any agent runs.
@@ -12,7 +12,6 @@ from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from agent1.models import EvaluationRequest, StopReason
-from agent2.models import SiteRequest, SiteResult
 from agent3.models import ChargerSpec, GridRequest, Limits
 from config import FlowSettings
 from station import StationProfile
@@ -60,7 +59,7 @@ def intake(form: Any, settings: FlowSettings) -> IntakeResult:
                             detail=f"station_type '{sp.station_type}' needs a {sp.phases}-phase connection; "
                                    "only three-phase stations are supported for now")
 
-    if request.mode == "developer" and request.model_file is None:
+    if request.model_file is None:
         if settings.default_model_file is None:
             return IntakeResult(stop_reason="invalid_input",
                                 detail="no model_file was given and no default feeder is configured "
@@ -69,19 +68,15 @@ def intake(form: Any, settings: FlowSettings) -> IntakeResult:
     return IntakeResult(request=request, profile=sp)
 
 
-def site_request(request: EvaluationRequest, run_id: str) -> SiteRequest:
-    """Agent 2's input, from the validated form."""
-    return SiteRequest(run_id=run_id, mode=request.mode, bus=request.bus, model_file=request.model_file,
-                       demo_location=request.demo_location)
-
-
-def grid_request(site: SiteResult, profile: StationProfile, settings: FlowSettings) -> GridRequest:
-    """Agent 3's input: the resolved bus and feeder, the charger from the station profile (kw = total_kw),
-    and the limits from configuration."""
-    if site.status != "ok":
-        raise ValueError(f"Agent 3 needs a resolved site; Agent 2 returned '{site.status}'")
+def grid_request(request: EvaluationRequest, profile: StationProfile, settings: FlowSettings, *,
+                 load_level: Optional[str] = None, level_model_file: Optional[str] = None) -> GridRequest:
+    """Agent 3's input: the form's bus and feeder (the default feeder filled in by intake), the charger from the
+    station profile (kw = total_kw), and the limits from configuration. For a load level other than as modelled,
+    `level_model_file` (the generated master) replaces the form's feeder; `load_level` is passed on for tracing
+    ('as_modelled' if empty)."""
     return GridRequest(
-        model_file=site.model_file, bus=site.bus, charger=ChargerSpec(kw=profile.total_kw),
+        model_file=level_model_file or request.model_file, bus=request.bus, charger=ChargerSpec(kw=profile.total_kw),
         limits=Limits(v_min_pu=settings.v_min_pu, v_max_pu=settings.v_max_pu,
                       thermal_limit_pct=settings.thermal_limit_pct),
+        load_level=load_level or "as_modelled",
     )

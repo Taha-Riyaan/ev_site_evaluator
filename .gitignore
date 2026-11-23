@@ -21,6 +21,10 @@ env/
 # --- Run outputs (transcripts, results, checklist reports) ---
 runs/
 
+# --- Agent 3 local test data (recorded PowerMCP outputs; regenerate for free with
+#     python -m agent3.testing.dump_tool_outputs --kw <600|480|3000> --out agent3/testing/fixtures/tool_outputs/kw<kW> --scrub) ---
+agent3/testing/fixtures/
+
 # --- Claude Code: personal files only (shared .claude/ files are committed) ---
 **/.claude/settings.local.json
 **/.claude/agent-memory-local/

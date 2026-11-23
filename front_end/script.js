@@ -6,7 +6,6 @@ event.preventDefault();
 
 const data = new FormData(form);
 const payload = {
-    mode: "developer",
     bus: String(data.get("bus")),
     station_profile: {
     station_type: data.get("station_type"),

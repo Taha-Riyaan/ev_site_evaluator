@@ -41,15 +41,14 @@ def agents_600():
 
 
 def test_forms_from_arguments():
-    assert form_from_args(parse_args(["--demo", "demo_site_a", *STATION])) == {
-        "mode": "demo", "demo_location": "demo_site_a",
-        "station_profile": {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150.0}}
+    assert form_from_args(parse_args(["--bus", "60", *STATION])) == {
+        "bus": "60", "station_profile": {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150.0}}
     assert form_from_args(parse_args(["--bus", "60", "--model-file", "x.dss", "--simultaneity", "0.5", *STATION])) == {
-        "mode": "developer", "bus": "60", "model_file": "x.dss",
+        "bus": "60", "model_file": "x.dss",
         "station_profile": {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150.0, "simultaneity": 0.5}}
 
 
-def test_developer_mode_through_the_entry_point(settings, capsys):
+def test_a_bus_through_the_entry_point(settings, capsys):
     code = main(["--bus", "60", *STATION, "--run-id", "20261109T000000Z_cli001"], agents=agents_600(),
                 settings=settings)
     out = capsys.readouterr().out
@@ -60,15 +59,14 @@ def test_developer_mode_through_the_entry_point(settings, capsys):
     assert f"Run folder: {settings.runs_dir / '20261109T000000Z_cli001'}" in out
 
 
-def test_demo_mode_through_the_entry_point(settings, capsys):
-    code = main(["--demo", "demo_site_a", *STATION], agents=agents_600(), settings=settings)
-    out = capsys.readouterr().out
-    assert code == 0 and "Notices: not_reviewed, illustrative_mapping" in out
+def test_the_demo_option_is_gone():
+    with pytest.raises(SystemExit):
+        parse_args(["--demo", "demo_site_a", *STATION])
 
 
 def test_form_file_and_a_stop(settings, tmp_path, capsys):
     form = tmp_path / "site.json"
-    form.write_text(json.dumps({"mode": "demo", "demo_location": "demo_site_b",
+    form.write_text(json.dumps({"bus": "26",
                                 "station_profile": {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150}}))
     agents = make_agents(ScriptedGrid(gr_fail("phase_mismatch", "bus_check", "bus '26' has nodes [1, 3]")))
     code = main(["--form", str(form)], agents=agents, settings=settings)
@@ -107,7 +105,7 @@ def test_costs_are_shown_from_the_price_table(settings, capsys):
     h = [HistoryEntry(step=1, agent="agent3", attempt=1, started_at=t, ended_at=t, outcome="ok", route="-> agent4",
                       input_tokens=1_000_000, output_tokens=0, llm_model="m",
                       tokens_by_model={"m": ModelTokens(input_tokens=1_000_000)})]
-    fo = build_final_output(run_id="r", mode="developer", steps=1, stop_reason="service_unavailable")
+    fo = build_final_output(run_id="r", steps=1, stop_reason="service_unavailable")
     priced = settings.model_copy(update={"llm_prices": {"m": ModelPrice(input_usd_per_mtok=3.0, output_usd_per_mtok=15.0)}})
     assert "Total cost: $3.0000" in render(fo, h, priced)
     assert "Total cost: -  (a model is missing from FLOW_LLM_PRICES)" in render(fo, h, settings)
@@ -135,7 +133,7 @@ def test_resume_through_the_entry_point(settings, capsys):
 @needs_feeder
 def test_standin_end_to_end_with_the_real_powermcp_server(settings, capfd):
     """--standin: Agent 3's scripted stand-in through the real PowerMCP server, Agents 4 and 5 real with scripted
-    LLMs. Free. Developer mode with the Agent 3 test feeder (the 123-bus), bus 60, 4 x 150 kW.
+    LLMs. Free. The Agent 3 test feeder (the 123-bus), bus 60, 4 x 150 kW.
     (capfd, not capsys: the MCP client hands sys.stderr to the server process, which needs a real file handle.)"""
     code = main(["--bus", "60", "--model-file", str(A3.test_feeder), *STATION, "--standin"], settings=settings)
     out = capfd.readouterr().out
