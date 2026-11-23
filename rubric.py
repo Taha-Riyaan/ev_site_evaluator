@@ -5,7 +5,7 @@ Pure functions, no I/O. Agent 5 evaluates them before its LLM is called; the Rev
 
 - Verdict rules (V-A1, V-A2, V-A3, V-A4, V-C2, V-C3) and confidence rules (C-1 .. C-5) only
   RULE OUT options. They combine; `bad` and `low` are never ruled out, so a choice always remains.
-- Required statements (R-B2, R-B3, R-B4, R-C1, R-C2, R-C6, R-LIM): fixed template text supplied
+- Required statements (R-B2, R-B3, R-B4, R-B5, R-C1, R-C2, R-C6, R-LIM): fixed template text supplied
   by code, plus the items each must cover.
 
 The rules are about kinds of outcome, so they apply to any feeder. The values come in from
@@ -21,7 +21,8 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent3.models import (
-    THERMAL_WORSE_THRESHOLD_PCT, VOLTAGE_WORSE_THRESHOLD_PU, Caveat, GridResult, ViolationRow,
+    LEVELS_ASSESSED, THERMAL_WORSE_THRESHOLD_PCT, VOLTAGE_WORSE_THRESHOLD_PU, AssessedLevel, Caveat,
+    Comparison, GridResult, Label, TapChange, ViolationKind, ViolationRow, VoltageChange,
 )
 from agent4.models import CheckResult
 from station import StationProfile
@@ -71,6 +72,41 @@ class RuleEvaluation(_Strict):
         return self
 
 
+class RelativeFacts(_Strict):
+    """Code-built changes from baseline to with-charger, supplied to the Interpreter and Reviewer."""
+
+    violation_counts: dict[Label, dict[ViolationKind, int]] = Field(
+        description="All assessed violation counts by change label and kind; reused from Agent 3's comparison."
+    )
+    violation_counts_by_level: dict[AssessedLevel, dict[Label, dict[ViolationKind, int]]] = Field(
+        description="Assessed voltage violation counts by level, label and kind; reused from Agent 3's comparison."
+    )
+    worst_new_rows: dict[ViolationKind, ViolationRow] = Field(
+        description="Worst available new row per kind, selected from the comparison table; includes before/after values."
+    )
+    worst_made_worse_rows: dict[ViolationKind, ViolationRow] = Field(
+        description="Worst available made-worse row per kind, selected from the comparison table; includes before/after values."
+    )
+    charger_bus_delta_v_pu: dict[str, float] = Field(
+        description="Per-node charger-bus voltage changes; reused from Agent 3's comparison."
+    )
+    largest_voltage_drop: Optional[VoltageChange] = Field(
+        description="The largest voltage drop, including baseline and with-charger values; reused from the comparison."
+    )
+    tap_changes: dict[str, TapChange] = Field(description="Regulator tap changes; reused from the comparison.")
+    capacitor_changes: dict[str, str] = Field(description="Capacitor state changes; reused from the comparison.")
+    delta_feeder_kw: float = Field(description="Feeder kW change; reused from the comparison.")
+    delta_feeder_kvar: float = Field(description="Feeder kvar change; reused from the comparison.")
+    delta_losses_kw: float = Field(description="Losses kW change; reused from the comparison.")
+    delta_losses_kvar: float = Field(description="Losses kvar change, computed from the two snapshots.")
+    baseline_violation_counts: dict[ViolationKind, int] = Field(
+        description="Baseline counts by kind, including assessed voltage and thermal violations."
+    )
+    baseline_violation_counts_by_level: dict[
+        AssessedLevel, dict[Literal["undervoltage", "overvoltage"], int]
+    ] = Field(description="Baseline assessed voltage violation counts by service, primary and unknown level.")
+
+
 # --------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------
@@ -100,6 +136,61 @@ def _limit(gr: GridResult, kind: str) -> tuple[str, float, str]:
 
 def _unit(kind: str) -> str:
     return "%" if kind == "thermal" else " pu"
+
+
+def _row_with_charger_value(row: ViolationRow) -> float:
+    if row.with_charger_value is None:
+        raise ValueError(f"{row.element}: a new or made-worse violation needs a with-charger value")
+    return row.with_charger_value
+
+
+def _worst_rows_by_kind(comparison: Comparison, label: Label) -> dict[ViolationKind, ViolationRow]:
+    result: dict[ViolationKind, ViolationRow] = {}
+    for kind in ("undervoltage", "overvoltage", "thermal"):
+        rows = [r for r in comparison.violation_table if r.label == label and r.kind == kind]
+        if rows:
+            pick = min if kind == "undervoltage" else max
+            result[kind] = pick(rows, key=lambda r: (_row_with_charger_value(r), r.element))
+    return result
+
+
+def build_relative_facts(gr: GridResult) -> RelativeFacts:
+    """Build relative facts from an ok GridResult without rounding or recomputing comparison values.
+
+    Not-assessed voltage nodes stay outside these counts and remain context in the source snapshots.
+    """
+    if gr.status != "ok" or gr.comparison is None or gr.baseline is None or gr.with_charger is None:
+        raise ValueError("relative facts need an 'ok' GridResult with both snapshots and a comparison")
+
+    baseline_counts: dict[ViolationKind, int] = {
+        "undervoltage": 0, "overvoltage": 0, "thermal": 0,
+    }
+    baseline_by_level: dict[AssessedLevel, dict[Literal["undervoltage", "overvoltage"], int]] = {
+        level: {"undervoltage": 0, "overvoltage": 0} for level in LEVELS_ASSESSED
+    }
+    for violation in gr.baseline.voltage_violations:
+        if violation.level not in baseline_by_level:
+            continue
+        baseline_counts[violation.kind] += 1
+        baseline_by_level[violation.level][violation.kind] += 1
+    baseline_counts["thermal"] = len(gr.baseline.thermal_violations)
+
+    return RelativeFacts(
+        violation_counts=gr.comparison.violation_counts,
+        violation_counts_by_level=gr.comparison.violation_counts_by_level,
+        worst_new_rows=_worst_rows_by_kind(gr.comparison, "new"),
+        worst_made_worse_rows=_worst_rows_by_kind(gr.comparison, "made_worse"),
+        charger_bus_delta_v_pu=gr.comparison.charger_bus_delta_v_pu,
+        largest_voltage_drop=gr.comparison.largest_voltage_drop,
+        tap_changes=gr.comparison.tap_changes,
+        capacitor_changes=gr.comparison.capacitor_changes,
+        delta_feeder_kw=gr.comparison.delta_feeder_kw,
+        delta_feeder_kvar=gr.comparison.delta_feeder_kvar,
+        delta_losses_kw=gr.comparison.delta_losses_kw,
+        delta_losses_kvar=gr.with_charger.losses_kvar - gr.baseline.losses_kvar,
+        baseline_violation_counts=baseline_counts,
+        baseline_violation_counts_by_level=baseline_by_level,
+    )
 
 
 def _violation_rule(gr: GridResult, rule_id: str, label: str, kinds: tuple[str, ...]) -> Optional[FiredRule]:
@@ -262,6 +353,19 @@ def required_statements(gr: GridResult, cr: CheckResult, sp: StationProfile) -> 
         template=(f"This verdict covers the requested station only ({sp.station_type}, {sp.total_kw} kW at bus "
                   f"{gr.request.bus}). Other new loads or stations are not included."),
         must_cover=["the verdict covers the requested station only"]))
+    relative = build_relative_facts(gr)
+    baseline_voltage_counts = [
+        f"{level}: {count} {kind} violation(s)"
+        for level, counts in relative.baseline_violation_counts_by_level.items()
+        for kind, count in counts.items()
+        if count
+    ]
+    if baseline_voltage_counts:
+        out.append(RequiredStatement(
+            statement_id="R-B5",
+            template=("Voltage violations existed before the charger: " + "; ".join(baseline_voltage_counts)
+                      + ". This site did not cause them."),
+            must_cover=["violations existed before the charger", "the counts", "this site did not cause them"]))
     if cr.warnings:
         listed = "; ".join(f"{w.check_id}: {w.message}" for w in cr.warnings)
         out.append(RequiredStatement(

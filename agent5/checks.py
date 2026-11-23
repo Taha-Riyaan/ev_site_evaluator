@@ -9,6 +9,7 @@ All problems are returned together, so they go back to the LLM in one message.
 6. at least one Point, and a non-empty summary
 7. a point's factor_id that names a verdict or confidence rule (V-..., C-...) names one that fired
    (added after the first live run, 2026-11-09: a point was tagged V-A1 when only C-1 had fired)
+8-10. two-section content and a relative limiting factor (also exposed for the future Reviewer)
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Any
 
 from agent3.models import GridResult
 from agent5.models import InterpretationSubmission, InterpretRequest
-from rubric import RuleEvaluation, ruled_out_by
+from rubric import RelativeFacts, RuleEvaluation, build_relative_facts, ruled_out_by
 
 # A standalone number written inside a string, e.g. the 400.0 in "All lines have norm amps 400.0 (min = max)."
 # Digits that are part of an identifier don't count: not the 150 or 2 in "150r.2", the 116 in "line.l116",
@@ -42,13 +43,14 @@ def _walk_numbers(node: Any, out: set[float]) -> None:
             _walk_numbers(v, out)
 
 
-def input_numbers(request: InterpretRequest) -> set[float]:
-    """Every number in the input (grid_result, check_result, station_profile), from a recursive walk
-    over their JSON form: numeric values, plus standalone numbers written inside text values (e.g. caveat
-    details), but never digits inside identifiers such as node or element names."""
+def input_numbers(request: InterpretRequest, relative_facts: RelativeFacts | None = None) -> set[float]:
+    """Every number in the input, including code-built relative facts, using the same recursive walk."""
     out: set[float] = set()
     for part in (request.grid_result, request.check_result, request.station_profile):
         _walk_numbers(part.model_dump(mode="json"), out)
+    if relative_facts is None:
+        relative_facts = build_relative_facts(request.grid_result)
+    _walk_numbers(relative_facts.model_dump(mode="json"), out)
     return out
 
 
@@ -73,8 +75,35 @@ def _is_known(x: float, known: set[float]) -> bool:
     return not (isinstance(x, float) and math.isnan(x)) and x in known  # exact equality, no tolerance
 
 
+def check_two_section_requirements(sub: InterpretationSubmission, gr: GridResult) -> list[str]:
+    """Checks 8-10, available for Agent 6 to import and reuse independently."""
+    problems: list[str] = []
+    if not sub.relative_summary.strip():
+        problems.append("8 relative_summary is empty: explain what the charger changed and how it supports the verdict")
+    if not any(point.section == "relative" for point in sub.points):
+        problems.append("9 points has no relative-section point: include at least one Point with section='relative'")
+
+    factor = sub.limiting_factor
+    if (sub.verdict in ("marginal", "bad") and factor is not None
+            and factor.element in input_elements(gr)):
+        controls = any(
+            factor.element in snapshot.regulator_taps or factor.element in snapshot.capacitor_states
+            for snapshot in (gr.baseline, gr.with_charger)
+            if snapshot is not None
+        )
+        rows = [row for row in (gr.comparison.violation_table if gr.comparison is not None else [])
+                if row.element == factor.element]
+        if not controls and not any(row.label in ("new", "made_worse") for row in rows):
+            labels = ", ".join(sorted({row.label for row in rows})) or "no violation-table label"
+            problems.append(
+                f"10 limiting_factor.element '{factor.element}' is labelled {labels}; choose a new or made_worse "
+                "violation, or a regulator or capacitor"
+            )
+    return problems
+
+
 def check_submission(sub: InterpretationSubmission, evaluation: RuleEvaluation,
-                     request: InterpretRequest) -> list[str]:
+                     request: InterpretRequest, relative_facts: RelativeFacts | None = None) -> list[str]:
     """Every problem with one submission, each a one-line message the LLM can act on. Empty = accepted."""
     problems: list[str] = []
     why = ruled_out_by(evaluation)
@@ -97,7 +126,7 @@ def check_submission(sub: InterpretationSubmission, evaluation: RuleEvaluation,
                         "largest-drop node, or a regulator or capacitor name")
 
     # 4. no invented numbers
-    known = input_numbers(request)
+    known = input_numbers(request, relative_facts)
     for i, p in enumerate(sub.points):
         for nv in p.values or []:
             if not _is_known(nv.value, known):
@@ -127,4 +156,5 @@ def check_submission(sub: InterpretationSubmission, evaluation: RuleEvaluation,
         if fid.upper().startswith(("V-", "C-")) and fid not in fired:
             problems.append(f"7 points[{i}].factor_id '{fid}' names a rule that didn't fire for this case (fired: "
                             f"{', '.join(fired) or 'none'}): use one of those, a factor (F-...), or leave it empty")
+    problems.extend(check_two_section_requirements(sub, request.grid_result))
     return problems

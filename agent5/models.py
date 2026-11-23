@@ -26,7 +26,7 @@ __all__ = [
     "InterpretationResult",
 ]
 
-CONTRACT_VERSION = "0.1.0"
+CONTRACT_VERSION = "0.2.0"
 
 
 class _Strict(BaseModel):
@@ -70,10 +70,11 @@ class Point(_Strict):
     """One point behind the decision."""
 
     kind: Literal["reason", "risk", "caveat", "context"] = Field(description="What role it played.")
+    section: Literal["overall", "relative"] = Field(description="Which assessment section this point supports.")
     text: str = Field(description="One short sentence.")
     values: Optional[list[NamedValue]] = Field(
         default=None, description="The numbers it relies on, each copied EXACTLY as it appears in the input (every digit).")
-    in_summary: bool = Field(description="Whether the summary mentions it, or it was factored in without being mentioned.")
+    in_summary: bool = Field(description="Whether the summary for this section mentions it, or it was factored in without being mentioned.")
     factor_id: Optional[str] = Field(default=None, description="The rubric item it relates to, if any, e.g. 'F-A7' or 'V-A1'.")
 
 
@@ -96,10 +97,12 @@ class InterpretationSubmission(_Strict):
 
     verdict: Verdict = Field(description="Your pick, from the allowed verdicts.")
     confidence: Confidence = Field(description="Your pick, from the allowed confidence levels.")
-    summary: str = Field(description="The overall assessment in your own words: what you think and why, as a short paragraph.")
+    summary: str = Field(description="OVERALL: the condition of the feeder with the charger connected.")
+    relative_summary: str = Field(
+        description="RELATIVE: what the charger changed versus baseline, and why those changes support the verdict."
+    )
     points: list[Point] = Field(
-        description="The breakdown: every point behind the decision, both those mentioned in the summary and those "
-        "factored in but not mentioned.")
+        description="Every point behind the decision, tagged overall or relative, whether mentioned in that section's summary or not.")
     limiting_factor: Optional[LimitingFactor] = Field(
         default=None, description="Required when the verdict is marginal or bad; optional (usually empty) for good.")
     required_statements: list[StatementText] = Field(description="One entry for every required statement.")
@@ -146,7 +149,11 @@ class InterpretationResult(_Strict):
     status: Literal["ok", "failed"]
     verdict: Optional[Verdict] = None
     confidence: Optional[Confidence] = None
-    summary: Optional[str] = None
+    summary: Optional[str] = Field(default=None, description="OVERALL assessment of the feeder with the charger connected.")
+    relative_summary: str = Field(
+        default="",
+        description="RELATIVE assessment of what the charger changed versus baseline. Empty only for legacy saved results.",
+    )
     points: list[Point] = Field(default_factory=list)
     limiting_factor: Optional[LimitingFactor] = None
     required_statements: list[StatementText] = Field(default_factory=list)
@@ -160,12 +167,26 @@ class InterpretationResult(_Strict):
     llm_model: str = Field(description="The model actually used.")
     contract_version: str = CONTRACT_VERSION
 
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_points_are_overall(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or not isinstance(data.get("points"), list):
+            return data
+        migrated = dict(data)
+        migrated["points"] = [
+            {**point, "section": "overall"} if isinstance(point, dict) and "section" not in point else point
+            for point in data["points"]
+        ]
+        return migrated
+
     @model_validator(mode="after")
     def _status_consistency(self) -> "InterpretationResult":
         if self.status == "ok":
             missing = [n for n in ("verdict", "confidence", "summary") if getattr(self, n) is None]
             if missing or self.failure is not None:
                 raise ValueError(f"status 'ok' needs verdict, confidence and summary and no failure (missing: {missing})")
+            if "relative_summary" in self.model_fields_set and not self.relative_summary.strip():
+                raise ValueError("status 'ok' needs a non-empty relative_summary")
         elif self.failure is None:
             raise ValueError("status 'failed' needs a failure report")
         return self

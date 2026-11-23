@@ -65,7 +65,7 @@ def test_needs_review_reaches_the_final_output(settings):
     ev = rules_for("ok_600", reviewer)          # V-C2, C-1, C-2, C-5: marginal or bad, low confidence only
     gr = gr_ok()
     answer = {**valid_600(ev), "verdict": "marginal", "confidence": "low",
-              "limiting_factor": {"element": "60.1", "kind": "other", "value": gr.with_charger.charger_bus_v_pu["1"],
+              "limiting_factor": {"element": "reg1a", "kind": "other", "value": gr.with_charger.v_max_pu,
                                   "description": "The numbers were flagged for review."}}
     s = run(dev_form(), settings, make_agents(ScriptedGrid(gr), reviewer=reviewer,
                                               interpreter=ScriptedInterpreter([answer])))

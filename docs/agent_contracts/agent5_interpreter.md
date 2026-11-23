@@ -1,6 +1,6 @@
 # Agent 5 (Interpreter): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built in phase 2; live-tested 2026-11-09; changes after the first live run in section 15) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)**
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.2.0 (two-section output; additive legacy loading) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)**
 
 This contract defines what Agent 5 receives, how its verdict is constrained and what it returns, so it can be built without knowing how the other agents work inside.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -16,7 +16,8 @@ This contract defines what Agent 5 receives, how its verdict is constrained and 
 Turns the checked grid results into a response for the user:
 - a **verdict**
 - a **confidence** rating
-- an **overall assessment in its own words**
+- an **OVERALL assessment** of the feeder with the charger connected
+- a **RELATIVE assessment** of what the charger changed versus baseline
 - a **breakdown of the points behind it**
 - the **main limiting factor** (when there is one)
 - the **statements that must always be made**
@@ -25,7 +26,7 @@ It must not invent numbers or claim causes the data doesn't support.
 
 **Scope: grid feasibility only,** for the requested station type. Distance to the nearest station is out of scope: it needed real coordinates from Agent 2, which was removed on 2026-11-22. Its reserved output slot (`nearest_station`) was removed with it (section 17).
 
-**Planned (high priority, 2026-11-22):** the final response should put more weight on how the bus and feeder change relative to the baseline, likely as a separate section next to the overall assessment (overview §7.2). Not yet designed.
+**The verdict is argued from the RELATIVE condition.** OVERALL describes the resulting feeder condition and supplies context and required statements; it must not, by itself, push the verdict. The two summaries and their supporting points are separately labelled.
 
 ## 2. Decided approach: modified C (2026-11-09)
 
@@ -71,7 +72,7 @@ It must not invent numbers or claim causes the data doesn't support.
 | Verdict | Meaning |
 |---|---|
 | **good** | No new or worsened problems. The site can connect as studied |
-| **marginal** | No new or worsened violation, but real concerns (e.g. close to a limit, a regulator at its limit, warnings). Worth a closer look |
+| **marginal** | No new or worsened violation, but charger-related changes warrant a closer look |
 | **bad** | New or worsened violations. It would need mitigation or upgrades before connecting |
 
 Three levels for now. **Possible later:** splitting bad into "minor fix" and "major upgrade", which needs a sourced severity grading first.
@@ -111,9 +112,9 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | F-A5 | Violations that existed before and are **unchanged** | Context only. The site didn't cause them |
 | F-A6 | Violations the charger **resolves** | Context. It may count in the site's favour |
 | F-A7 | **Severity** (how far over, how many) | The LLM's judgement. **Reference tiers in its prompt:** voltage, ANSI Range B for service above 600 V, where 1.05–1.058 pu is the "tolerable, not for long" zone (Pacific Power handbook, quoting C84.1); thermal, over the normal rating but under the emergency rating is less severe than over both |
-| F-A8 | **Headroom** (close to a limit without crossing it) | The LLM may mention it. No rule, since there's no sourced margin (deferred) |
-| F-A9 | **A regulator at its tap limit** | A factor, with the caveat. No planning criterion was found that makes it a fail; the physics (no adjustment left) is well documented |
-| F-A10 | **Regulators tapped or capacitors switched** to stay within limits | Context. Normal regulator behaviour |
+| F-A8 | **Headroom** (close to a limit without crossing it) | The LLM may mention it as OVERALL context. It cannot by itself push the verdict; no sourced margin exists (deferred) |
+| F-A9 | **A regulator at its tap limit** | OVERALL context, with the caveat. It cannot by itself push the verdict; no planning criterion was found that makes it a fail |
+| F-A10 | **Regulators tapped or capacitors switched** to stay within limits | The changes are RELATIVE facts; normal regulator behaviour is context, not a verdict rule |
 | F-A11 | **Losses rose** | Information only. A cost, not a feasibility limit |
 | F-B1 | **Station size and type** | Context, e.g. "a 600 kW DC fast hub". The size is already in the grid results |
 
@@ -126,6 +127,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | R-B2 | Simultaneity is 1.0 | The verdict assumes the worst case: every port drawing full power at once |
 | R-B3 | Simultaneity is below 1.0 | The real peak could be higher if more ports charge at the same time |
 | R-B4 | Always | The verdict covers **the requested station only** |
+| R-B5 | Baseline has assessed voltage violations | The violation counts by assessed voltage level; the violations existed before the charger and this site did not cause them |
 | R-C1 | Agent 4 warnings exist | Each warning, by check ID |
 | R-C2 | `needs_review` | A prominent notice that the numbers were flagged for review |
 | R-C6 | `value_unavailable` or `losses_decreased` | What's missing, or why losses fell |
@@ -178,6 +180,8 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `allowed_confidence` | list from `high` / `limited` / `low` | yes | What the LLM may choose. Always contains `low` | `["limited", "low"]` |
 | `required_statements` | list of `RequiredStatement` | yes | Every statement from 4.5 that applies to this case, each with its template | R-B2, R-B4, R-LIM |
 
+**`RelativeFacts`** is built by code from `GridResult` before the LLM call and included in its input and transcript. It reuses Agent 3's comparison counts, worst-row selection data, voltage changes, tap/capacitor changes, feeder changes and kW loss delta exactly; code computes the kvar loss delta and baseline violation counts. It includes counts by label/kind and by assessed voltage level, baseline assessed counts for R-B5, and before/after values for worst new and made-worse rows. Nodes at or above 100 kV remain context only.
+
 **`FiredRule`**
 
 | Field | Type | Required | Meaning | Example |
@@ -201,8 +205,9 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 |---|---|---|---|---|
 | `verdict` | one of `allowed_verdicts` | yes | Its pick | `good` |
 | `confidence` | one of `allowed_confidence` | yes | Its pick | `limited` |
-| `summary` | text | yes | **The overall assessment, in its own words:** what it thinks and why, as a short paragraph | `Voltage stays within limits... the thermal results can't be trusted because the line ratings are placeholders...` |
-| `points` | list of `Point` | yes | **The breakdown:** every point behind the decision, both those mentioned in the summary and those factored in but not mentioned | — |
+| `summary` | text | yes | **OVERALL:** the feeder condition with the charger connected, including all with-charger violations and regulator tap-limit context | `Voltage stays within limits...` |
+| `relative_summary` | text | yes | **RELATIVE:** what the charger changed versus baseline and why those changes support the verdict; use code-built `RelativeFacts`, never calculate differences, sums or ratios | `The charger created ...` |
+| `points` | list of `Point` | yes | Every point behind the decision, tagged for its OVERALL or RELATIVE section | — |
 | `limiting_factor` | `LimitingFactor`, or empty | required for marginal and bad; optional for good | The main thing driving the verdict (D3) | empty |
 | `required_statements` | list of `{statement_id, text}` | yes | One entry for **every** required statement in `RuleEvaluation`. The text may adjust the template's wording but must cover its items | `R-LIM: This is one snapshot...` |
 
@@ -211,9 +216,10 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | Field | Type | Required | Meaning | Example |
 |---|---|---|---|---|
 | `kind` | one of `reason` / `risk` / `caveat` / `context` | yes | What role it played | `caveat` |
+| `section` | `overall` / `relative` | yes | Which assessment section the point supports | `relative` |
 | `text` | text | yes | One short sentence | `Thermal overloads appear only because every line uses a 400 A placeholder rating` |
 | `values` | list of `NamedValue` (`{name, value}`) | no | The numbers it relies on, **exactly as they appear in the input**. A list, not a map, since strict structured output (`json_schema`) can't carry a map *(changed 2026-11-09)* | `[{"name": "line.l116 loading_pct", "value": 105.09355502817857}]` |
-| `in_summary` | true / false | yes | Whether the summary mentions it, or it was factored in without being mentioned | `true` |
+| `in_summary` | true / false | yes | Whether the summary for this section mentions it, or it was factored in without being mentioned | `true` |
 | `factor_id` | text | no | The rubric item it relates to, if any (4.2–4.4) | `F-A7` |
 
 **`LimitingFactor`**
@@ -230,10 +236,13 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 1. **`verdict` is in `allowed_verdicts`,** and **`confidence` is in `allowed_confidence`.**
 2. **`limiting_factor` is present** when the verdict is marginal or bad.
 3. **`limiting_factor.element` exists in the input data.** Accepted *(decided in phase 0)*: a node or element in either snapshot's violation lists; a charger-bus node in `<bus>.<node>` form (e.g. `60.1`); the largest-drop node; a regulator or capacitor name (since a regulator at its limit can be the limiting factor, F-A9).
-4. **Every number in `values` and `limiting_factor.value` appears in the input.** This is how "no invented numbers" is checked. It's possible here because all of Agent 5's input is in hand. *(Confirmed 2026-11-09.)*
+4. **Every number in `values` and `limiting_factor.value` appears in the input, including code-built `RelativeFacts`.** This is how "no invented numbers" is checked. *(Confirmed 2026-11-09; RelativeFacts added in v0.2.0.)*
 5. **Every `statement_id` in `RuleEvaluation.required_statements` appears in `required_statements`,** with non-empty text.
 6. **At least one `Point` is present,** and `summary` isn't empty.
 7. **A `factor_id` that names a V- or C- rule must name a rule that fired** *(added 2026-11-09)*. Factor IDs (F-…) and an empty one are always accepted. The Orchestrator has a matching guidance template that lists the rules that did fire.
+8. **`relative_summary` is not empty.**
+9. **At least one point has `section="relative"`.**
+10. **For marginal and bad verdicts, `limiting_factor.element` is a `new` or `made_worse` violation-table row, or a regulator or capacitor.** An `unchanged` or `resolved` violation cannot be the limiting factor; the error identifies its table label.
 
 **Not checked by code (prompt rule only):** numbers in sentences (summary, point text, descriptions, statements) must be values from the data, at most rounded; no differences, sums, ratios or other numbers worked out by the LLM *(added 2026-11-09)*. A code check is a later item; the recheck tool (section 15) reports any such number.
 
@@ -242,7 +251,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | Field | Type | Required | Meaning | Example |
 |---|---|---|---|---|
 | `status` | one of `ok` / `failed` | yes | `failed` after all attempts fail | `ok` |
-| `verdict`, `confidence`, `summary`, `points`, `limiting_factor`, `required_statements` | from the submission | when `ok` | The LLM's accepted submission | — |
+| `verdict`, `confidence`, `summary`, `relative_summary`, `points`, `limiting_factor`, `required_statements` | from the submission | when `ok` | The LLM's accepted submission | — |
 | `rules_applied` | list of `FiredRule` | yes | From `RuleEvaluation`, **filled in by code** | — |
 | `allowed_verdicts`, `allowed_confidence` | lists | yes | From `RuleEvaluation`, filled in by code | — |
 | `followup_request` | empty | yes | **Reserved for later; always empty** (D4) | empty |
@@ -250,7 +259,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `attempts` | whole number | yes | Counted by code | `1` |
 | `guidance_used` | text, or empty | yes | The guidance this call received, for tracing | empty |
 | `llm_model` | text | yes | The model actually used | `anthropic:claude-sonnet-5-5` |
-| `contract_version` | text | yes | | `0.1.0` |
+| `contract_version` | text | yes | | `0.2.0` |
 
 *(`nearest_station` was removed 2026-11-22; section 17.)*
 
@@ -263,7 +272,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `last_output` | the last submission, or empty | no | What the LLM last returned, if anything | — |
 | `fired_rules` | list of `FiredRule` | yes | So the Orchestrator can fall back to a rule-based verdict. **Only V-A1 to V-A4 count** for that fallback (Orchestrator contract §2.5) | — |
 
-**The grid data is referenced, not copied.** `InterpretationResult` doesn't repeat Agent 3's or Agent 4's numbers, apart from the values its points and rules cite.
+**The grid data is referenced, not copied.** `InterpretationResult` doesn't repeat Agent 3's or Agent 4's numbers, apart from the values its points and rules cite. Old saved results load with an empty `relative_summary` and old points defaulted to `section="overall"`; new submissions must supply both.
 
 ## 10. Worked examples (IEEE 123-bus, charger at bus 60)
 
@@ -291,7 +300,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 
 ## 11. Tracing
 
-- **The run folder:** `runs/<run_id>/agent5/transcript.jsonl`, holding the `RuleEvaluation`, every LLM prompt and reply, and every check result.
+- **The run folder:** `runs/<run_id>/agent5/transcript.jsonl`, holding the `RuleEvaluation`, `RelativeFacts`, every LLM prompt and reply, and every check result.
 - **On a rerun:** `attempt_N/`, so nothing is overwritten.
 
 ## 12. Testing plan
@@ -392,3 +401,11 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 - **R-LIM keeps** "distance to existing stations was not evaluated": still true.
 - **The last version with the field** is at git tag `agent2-stub-v0.1`.
 - **Tests:** Agent 5's tests updated; the full suite passes (544 after the whole Agent 2 removal).
+
+## 18. Change: two-section output (v0.2.0)
+
+- `summary` is the OVERALL feeder condition with the charger connected; required `relative_summary` explains changes versus baseline and why they support the verdict. The verdict argument is driven by RELATIVE changes, not the overall condition by itself.
+- `Point.section` is required on new submissions. Old saved results load with an empty `relative_summary` and points defaulted to `overall`.
+- `RelativeFacts` is built from `GridResult`, sent to the LLM, and logged alongside `RuleEvaluation`. Check 4 accepts its values. R-B5 supplies baseline assessed-voltage counts and says those violations existed before the charger and were not caused by the site.
+- The CLI, recheck report, and web output identify both sections; recheck scans `relative_summary` against the data and code-built facts.
+- **Contract version:** `0.2.0`.

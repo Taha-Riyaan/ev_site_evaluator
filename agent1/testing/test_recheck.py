@@ -22,6 +22,7 @@ from agent5.settings import load_settings as load_agent5_settings
 from agent5.testing.standin import ScriptedInterpreter
 from agent5.testing.test_interpreter import valid_600
 from fixtures import load_grid_result
+from rubric import build_relative_facts
 from station import StationProfile
 
 from agent1.testing.standins import PROFILES, rules_for
@@ -67,8 +68,10 @@ def test_calculated_numbers_in_sentences_are_listed(tmp_path):
                                         settings=load_agent4_settings(), llm=ScriptedReviewer()))
     req = InterpretRequest(run_id="r", grid_result=gr, check_result=cr, station_profile=sp)
     loading = next(t.loading_pct for t in gr.with_charger.thermal_violations if t.element == "line.l115")
+    delta_losses_kvar = build_relative_facts(gr).delta_losses_kvar
     answer = {**valid_600(rules_for("ok_600")),
-              "summary": f"line.l115 went to {round(loading, 1)}%, a rise of about 21 points; minimum 0.9706 pu."}
+              "summary": f"line.l115 went to {round(loading, 1)}%, a rise of about 21 points; minimum 0.9706 pu.",
+              "relative_summary": f"Losses changed by {delta_losses_kvar} kvar."}
     r = asyncio.run(run_interpreter(req, runs_root=tmp_path, settings=load_agent5_settings(),
                                     llm=ScriptedInterpreter([answer])))
     assert prose_numbers_not_in_data(r, req) == [("summary", 21.0)]       # the rounded values pass; the difference doesn't
