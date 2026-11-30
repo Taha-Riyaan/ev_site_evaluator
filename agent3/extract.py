@@ -83,8 +83,11 @@ def capacitor_names(p: dict) -> list[str]:
     return [n.split(".", 1)[1] for n in p["name"] if str(n).lower().startswith("capacitor.")]
 
 
-def regulator_names(p: dict) -> list[str]:
-    """Regulator transformers: the `transformer` column of get_regcontrols_records."""
+def regulator_names(p: Optional[dict]) -> list[str]:
+    """Regulator transformers: the `transformer` column of get_regcontrols_records.
+    A model with no regulators: the tool sends no payload (just {"success": true}, or payload null) -> []."""
+    if p is None or (isinstance(p, dict) and set(p) == {"success"}):
+        return []
     return list(p["transformer"])
 
 
