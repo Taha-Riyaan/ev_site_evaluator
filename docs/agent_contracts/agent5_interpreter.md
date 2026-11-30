@@ -1,6 +1,6 @@
 # Agent 5 (Interpreter): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.2.0 (two-section output; additive legacy loading) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)**
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.2.0 (two-section output; additive legacy loading) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)** · two-section output (v0.2.0) 2026-11-23, section 18
 
 This contract defines what Agent 5 receives, how its verdict is constrained and what it returns, so it can be built without knowing how the other agents work inside.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -62,7 +62,10 @@ It must not invent numbers or claim causes the data doesn't support.
 ### Future work (recorded, not now)
 - **The full split of responsibilities:**
   - **Agent 5** owns "the verdict obeys the rules".
-  - **The Reviewer (Agent 6)** owns "the explanation matches the data": no invented numbers, no unsupported causes, the caveats included, the limiting factor points to real data, and reworded required statements still say what they must. It *reads* Agent 5's rule results instead of re-checking them.
+  - **The Reviewer (Agent 6)** owns "the explanation matches the data": no invented numbers, no unsupported causes, the caveats included, the limiting factor points to real data, and reworded required statements still say what they must. It *reads* Agent 5's rule results instead of re-checking them. For the two sections, it also checks that:
+    - each point's `section` agrees with its `factor_id` (e.g. F-A5, unchanged pre-existing violations, belongs in RELATIVE);
+    - the RELATIVE prose does not blame the charger for baseline problems;
+    - direction words ("rose", "fell") match the data.
   - **The Orchestrator** owns what happens after a failure.
 
 ## 4. The rubric (decided 2026-11-09)
@@ -182,6 +185,27 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 
 **`RelativeFacts`** is built by code from `GridResult` before the LLM call and included in its input and transcript. It reuses Agent 3's comparison counts, worst-row selection data, voltage changes, tap/capacitor changes, feeder changes and kW loss delta exactly; code computes the kvar loss delta and baseline violation counts. It includes counts by label/kind and by assessed voltage level, baseline assessed counts for R-B5, and before/after values for worst new and made-worse rows. Nodes at or above 100 kV remain context only.
 
+**`RelativeFacts`** (model in `rubric.py`, shared with Agent 6; built by `build_relative_facts`)
+
+| Field | Type | Required | Meaning | Example (600 kW case, `ok_600` fixture) |
+|---|---|---|---|---|
+| `violation_counts` | label → kind → whole number | yes | Assessed violation counts by change label and kind. Reused from the comparison | `{"new": {"thermal": 3}, "made_worse": {"thermal": 5}}` |
+| `violation_counts_by_level` | level → label → kind → whole number | yes | Assessed voltage violation counts by level, label and kind. Reused from the comparison | `{}` |
+| `worst_new_rows` | kind → `ViolationRow` | yes (may be empty) | The worst `new` row per kind, with its before/after values. A kind with no rows is left out | `{"thermal": {"element": "line.l116", "kind": "thermal", "baseline_value": null, "with_charger_value": 105.09355502817857, "label": "new", "level": null}}` |
+| `worst_made_worse_rows` | kind → `ViolationRow` | yes (may be empty) | The worst `made_worse` row per kind, same rule | `{"thermal": {"element": "line.l115", "kind": "thermal", "baseline_value": 157.8598929480138, "with_charger_value": 178.88875483436252, "label": "made_worse", "level": null}}` |
+| `charger_bus_delta_v_pu` | node → number | yes | The charger-bus voltage change per node. Reused from the comparison | `{"1": -0.008673776112935183, "2": -0.006093156534909605, "3": -0.006023428050922264}` |
+| `largest_voltage_drop` | `VoltageChange`, or empty | yes (may be empty) | The largest voltage drop, with baseline and with-charger values. Reused from the comparison | `{"node": "83.1", "baseline_pu": 1.047817713076082, "with_charger_pu": 1.0384391091423202, "delta_pu": -0.009378603933761775}` |
+| `tap_changes` | regulator → `TapChange` (`{baseline, with_charger}`) | yes (may be empty) | Regulator tap changes. Reused from the comparison | `{}` |
+| `capacitor_changes` | capacitor → text | yes (may be empty) | Capacitor state changes. Reused from the comparison | `{}` |
+| `delta_feeder_kw` | number | yes | Feeder kW change. Reused from the comparison | `623.3890260441194` |
+| `delta_feeder_kvar` | number | yes | Feeder kvar change. Reused from the comparison | `77.00092669923333` |
+| `delta_losses_kw` | number | yes | Losses kW change. Reused from the comparison | `35.04184493142151` |
+| `delta_losses_kvar` | number | yes | Losses kvar change, **computed by code**: with-charger `losses_kvar` minus baseline `losses_kvar` | `72.52620761935097` |
+| `baseline_violation_counts` | kind → whole number | yes | Baseline counts by kind: voltage violations at assessed levels only, and all baseline thermal violations. Computed by code | `{"undervoltage": 0, "overvoltage": 0, "thermal": 5}` |
+| `baseline_violation_counts_by_level` | level (`service` / `primary` / `unknown`) → `undervoltage` / `overvoltage` → whole number | yes | Baseline assessed voltage violation counts by level. Computed by code; R-B5 fires when any is above zero | `{"service": {"undervoltage": 0, "overvoltage": 0}, "primary": {"undervoltage": 0, "overvoltage": 0}, "unknown": {"undervoltage": 0, "overvoltage": 0}}` |
+
+**The worst-row rule.** `worst_new_rows` and `worst_made_worse_rows` are taken from the comparison's `violation_table`, which Agent 3 caps at 10 rows per label and kind, and for voltage rows per level too (`WORST_N_PER_LABEL`, `agent3/models.py`). Per kind, code picks the lowest `with_charger_value` for undervoltage and the highest for overvoltage and thermal; ties are broken by element name (the sort key is `(with_charger_value, element)`).
+
 **`FiredRule`**
 
 | Field | Type | Required | Meaning | Example |
@@ -235,7 +259,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 
 1. **`verdict` is in `allowed_verdicts`,** and **`confidence` is in `allowed_confidence`.**
 2. **`limiting_factor` is present** when the verdict is marginal or bad.
-3. **`limiting_factor.element` exists in the input data.** Accepted *(decided in phase 0)*: a node or element in either snapshot's violation lists; a charger-bus node in `<bus>.<node>` form (e.g. `60.1`); the largest-drop node; a regulator or capacitor name (since a regulator at its limit can be the limiting factor, F-A9).
+3. **`limiting_factor.element` exists in the input data.** Accepted *(decided in phase 0)*: a node or element in either snapshot's violation lists; a charger-bus node in `<bus>.<node>` form (e.g. `60.1`); the largest-drop node; a regulator or capacitor name (since a regulator at its limit can be the limiting factor, F-A9). For marginal and bad verdicts, check 10 narrows this further: a charger-bus node or the largest-drop node passes check 3 but fails check 10 unless it is a `new` or `made_worse` row.
 4. **Every number in `values` and `limiting_factor.value` appears in the input, including code-built `RelativeFacts`.** This is how "no invented numbers" is checked. *(Confirmed 2026-11-09; RelativeFacts added in v0.2.0.)*
 5. **Every `statement_id` in `RuleEvaluation.required_statements` appears in `required_statements`,** with non-empty text.
 6. **At least one `Point` is present,** and `summary` isn't empty.
@@ -245,6 +269,12 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 10. **For marginal and bad verdicts, `limiting_factor.element` is a `new` or `made_worse` violation-table row, or a regulator or capacitor.** An `unchanged` or `resolved` violation cannot be the limiting factor; the error identifies its table label.
 
 **Not checked by code (prompt rule only):** numbers in sentences (summary, point text, descriptions, statements) must be values from the data, at most rounded; no differences, sums, ratios or other numbers worked out by the LLM *(added 2026-11-09)*. A code check is a later item; the recheck tool (section 15) reports any such number.
+- **Allowed in sentences,** because they are not invented numbers:
+  - rounding a data value;
+  - the magnitude of a signed value (e.g. 0.0094 for a delta of `-0.009378603933761775`);
+  - the prompt's reference-tier numbers (e.g. 1.05, 1.058; not run data).
+- **Still not allowed:** any number the LLM computes (differences, sums, ratios, percentages).
+- **The recheck tool** (`agent1/recheck.py`) matches a sentence number against data values rounded to the digits shown, so a rounded data value passes. It may still report a magnitude (e.g. 0.0094, live `ok_600` recheck) or a reference-tier number that is not in the run data (e.g. 1.058, live `ok_3000` recheck) as unmatched. That is known and harmless; changing the tool is a separate, later item.
 
 ## 9. Output: `InterpretationResult`
 
@@ -274,6 +304,8 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 
 **The grid data is referenced, not copied.** `InterpretationResult` doesn't repeat Agent 3's or Agent 4's numbers, apart from the values its points and rules cite. Old saved results load with an empty `relative_summary` and old points defaulted to `section="overall"`; new submissions must supply both.
 
+**An `InterpretationResult` with status `ok` is rejected if `relative_summary` was supplied but is empty** (or blank; validator `_status_consistency` in `agent5/models.py`). Old saved results that omit the field still load.
+
 ## 10. Worked examples (IEEE 123-bus, charger at bus 60)
 
 **600 kW**
@@ -284,8 +316,17 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 - **Expected:** **good, limited confidence.** No limiting factor. The points cover:
   - clean voltage (0.9706 to 1.0436 pu)
   - three new thermal overloads that are meaningless on placeholder ratings
-  - unchanged pre-existing overloads (F-A5)
-  - losses up about 35.0 kW (F-A11). In `values` the exact number must be used (`35.04184491481712` in the shared fixture)
+  - the 5 pre-existing overloads, made worse by the charger; placeholder-rating artifacts
+  - losses up about 35.0 kW (F-A11). In `values` the exact number must be used (`35.04184493142151` in the shared fixture)
+- **Two sections:**
+  - **`relative_summary` focus:** no new or made-worse voltage violation (`violation_counts` holds thermal rows only, and `violation_counts_by_level` is empty), no tap or capacitor changes, and the voltage drops the charger causes. That is what supports good.
+  - **Relative points** (from `RelativeFacts`):
+    - the charger-bus drops (`charger_bus_delta_v_pu`: `-0.008673776112935183`, `-0.006093156534909605`, `-0.006023428050922264`)
+    - the largest drop, at `83.1` (`delta_pu` `-0.009378603933761775`)
+    - 3 new and 5 made-worse thermal rows, context only on placeholder ratings: worst new `line.l116` at `105.09355502817857`; worst made worse `line.l115`, `157.8598929480138` → `178.88875483436252`
+    - `delta_losses_kw` `35.04184493142151` (F-A11)
+  - **R-B5 does not fire:** baseline has no voltage violations, so the required statements stay R-B2, R-B4, R-LIM.
+  - **Live recheck (`docs/agent5_two_sections_results.md`):** good, limited, no limiting factor; the prose said there were zero voltage violations before and after the charger.
 
 **3 MW**
 - **Code:**
@@ -297,6 +338,16 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
     - the 6 regulator tap changes (F-A10)
     - severity: 1.0562 is inside the 1.05–1.058 tier (F-A7)
     - the placeholder thermal results
+- **Two sections:**
+  - **`relative_summary` focus:** the 9 new primary overvoltages (`violation_counts_by_level`), which drive bad. The limiting factor `150r.2` is a `new` row, so it passes check 10.
+  - **Relative points** (from `RelativeFacts`):
+    - the worst new overvoltage: `150r.2`, no baseline value, `1.0562380800731714` with the charger
+    - the 6 tap changes: reg1a, reg4a, reg4b, reg4c tapped up; reg2a, reg3c tapped down (`tap_changes`); no capacitor changes
+    - the largest drop, at `63.1` (`delta_pu` `-0.02653387938040286`)
+    - 7 new and 5 made-worse thermal rows, context only on placeholder ratings: worst new `line.l116` at `193.64130362918598`; worst made worse `line.l115`, `157.8598929480138` → `266.2150796390475`
+    - `delta_losses_kw` `254.01490919646523` (F-A11)
+  - **R-B5 does not fire:** baseline has no voltage violations (the `ok_3000` baseline lists none).
+  - **Live recheck (`docs/agent5_two_sections_results.md`):** bad, limited, limiting factor `150r.2` at `1.0562380800731714`; the prose said no voltage violations existed in baseline and identified the with-charger overvoltages as new.
 
 ## 11. Tracing
 
@@ -311,6 +362,11 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
   - the two invariants (bad and low always allowed)
   - the required statements per case
 - **The code checks (free):** one rejecting and one accepting case per check in section 8.
+  - **Checks 8 to 10, `RelativeFacts` and legacy loading** are covered in `agent5/testing/test_interpreter.py`:
+    - checks 8 and 9: `test_check_rejects` (cases `8` and `9`), `test_missing_relative_summary_is_fed_back_then_fixed`
+    - check 10: `test_check_3_accepts_known_elements_and_check_10_limits_bad_factors`, `test_check_10_rejects_preexisting_violation_rows`, `test_check_10_accepts_new_limiting_factor_from_three_mw_example`, `test_unchanged_limiting_factor_is_fed_back_then_fixed`
+    - `RelativeFacts`: `test_relative_facts_reuse_comparison_and_compute_missing_losses_kvar`, `test_relative_facts_keep_heavy_baseline_violations_as_unchanged`, `test_check_4_accepts_code_built_relative_facts`
+    - legacy loading: `test_legacy_interpretation_result_defaults_to_overall_section`, `test_new_interpretation_submissions_require_relative_summary_and_point_section`
 - **The LLM layer:**
   - **a scripted stand-in,** as for Agent 3: a valid pick, a forbidden pick, a missing limiting factor, an invented number, a missing statement, and a service error
   - **one optional live call per case** (cents)
@@ -402,7 +458,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 - **The last version with the field** is at git tag `agent2-stub-v0.1`.
 - **Tests:** Agent 5's tests updated; the full suite passes (544 after the whole Agent 2 removal).
 
-## 18. Change: two-section output (v0.2.0)
+## 18. Change: two-section output (v0.2.0) (2026-11-23)
 
 - `summary` is the OVERALL feeder condition with the charger connected; required `relative_summary` explains changes versus baseline and why they support the verdict. The verdict argument is driven by RELATIVE changes, not the overall condition by itself.
 - `Point.section` is required on new submissions. Old saved results load with an empty `relative_summary` and points defaulted to `overall`.

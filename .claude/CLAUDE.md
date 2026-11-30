@@ -70,11 +70,13 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 ## Rules for Claude Code in this project
 1. **Don't run tests unless the user asks.** After a change, report what changed (a short diff summary) and **suggest** which free test would check it.
 2. **Never run anything that calls a real LLM** (`--mode live`, or `run_case` without `--standin`) without the user's explicit OK. Each live run costs money (about $1.2–1.4 for an Agent 3 study).
-3. **Ask before changing** any agent's `models.py` (the contracts between agents), any `SKILL.md`, any `agent4/REVIEW_PROMPT.md`, any `answer_key.json`, any `agent5/INTERPRET_PROMPT.m`, any `rubric.py`, or the docs copies, .
+3. **Ask before changing** any agent's `models.py` (the contracts between agents), any `SKILL.md`, any `agent4/REVIEW_PROMPT.md`, any `answer_key.json`, any `agent5/INTERPRET_PROMPT.md`, any `rubric.py`, or the docs copies.
 4. **Don't modify PowerMCP** or anything in its environment.
 5. Keep changes to what was asked. If something else looks wrong, mention it rather than fixing it.
 6. The user coordinates several agents. When a change is done, say what you changed and which files, so the next agent can pick up from there.
-7. **Docs follow every change.** Once everything is changed, prompt the user to update the docs in the claude.ai project, with a ready-to-paste message listing the exact changes. Once the user confirms the project docs are updated, update the `docs/` copies in Claude Code to match (the one exception to "never edit them").
+7. **Docs follow every change.** Once everything is changed, prompt the user to update the docs in the claude.ai project, with a ready-to-paste message listing the exact changes. Once the user confirms the project docs are updated, update the `docs/` copies in Claude Code to match (the one exception to "never edit them"). Also update them when the user gives a prompt or instruction that clearly asks for a docs update. Without one of these, don't edit the copies.
+8. **Clarify assumptions; don't proceed on them.** If a request is ambiguous, or you would have to assume something to continue, stop and ask the user first. Proceeding on an assumption and reporting it afterwards is the rare exception, not the default: use it only when asking is impractical. When you do, list every assumption in your report.
+9. **Don't break conventions needlessly.** Follow the existing patterns (doc formats such as the contract field tables, naming, file layout, how similar things are already done). If a change needs to break a convention, say so and ask before doing it.
 
 ## Free test commands (run only when asked)
 | Command | Checks |
