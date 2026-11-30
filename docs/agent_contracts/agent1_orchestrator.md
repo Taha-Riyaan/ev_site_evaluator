@@ -1,10 +1,11 @@
 # Agent 1 (Orchestrator): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12) · **Agent 2 and demo mode removed 2026-11-22 (§2.2)**; live load-level run added (§6) · **2026-11-23: cache-aware cost logging (§4.5); live runs with Agent 3 prompt caching (§6, item 8)**
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12) · **Agent 2 and demo mode removed 2026-11-22 (§2.2)**; live load-level run added (§6) · **2026-11-23: cache-aware cost logging (§4.5); live runs with Agent 3 prompt caching (§6, item 8)** · **2026-11-29: the HTTP API recorded as a second entry point (§2.13)**
 
 This contract records what the Orchestrator takes in, how it routes the run and what it returns.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
 - **The agents it calls:** Agent 3 (`claude/Agent3_Grid_Agent_Record.md`), Agent 4 (`claude/agent_contracts/agent4_result_checker.md`), Agent 5 (`claude/agent_contracts/agent5_interpreter.md`).
+- **The web form and HTTP API around it:** `claude/UI_Record.md` (summary in §2.13).
 
 **Format.** Field tables use the same layout as the Agent 4 and 5 contracts: name, type, whether it's required, meaning, example. Every field is meant to map one-to-one onto a Pydantic model.
 
@@ -144,6 +145,23 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **Cost:** about 3× a single run. Estimated about $2.30 on the 8500; **measured $1.96** (§6, item 6), before Agent 3's prompt caching.
 - **Tested** with stand-ins on the 8500 (Agent 3 record §14), and **live on the 8500 on 2026-11-22** (§6, item 6).
 
+### 2.13 Entry points: the CLI and the HTTP API (built 2026-11-22; recorded here 2026-11-29)
+- **Two entry points call the same graph:** the CLI, `python -m agent1.run` (§6, item 3), and an **HTTP API** (FastAPI, `back_end/main.py`) with a web form (`front_end/`). Start: `python -m uvicorn back_end.main:app` from the repo root. Full detail: `claude/UI_Record.md` §2–3.
+- **Endpoint: `POST /api/evaluations`** takes `EvaluationRequest` (4.1) **unchanged** and answers when the run has finished.
+  - **Test mode:** `?standin=true` runs the free scripted stand-ins (the CLI's `--standin`). The response carries `test_mode: true`, and the page shows "Test mode: scripted results, not a real study".
+  - **Load levels in one request:** `load_levels: "standard"` runs all three levels (`run_evaluation_levels`, 2.12); otherwise one run (`run_evaluation`).
+- **Response: `EvaluationResponse`,** a wrapper defined in `back_end/`; **no agent's models changed** and the `FinalOutput` (4.6) is passed through unchanged.
+  - `run_id`; `test_mode`;
+  - `runs`: one per run, or per load level, each with `run_id`, `level`, the `FinalOutput`, `error`, `steps` (each history entry with tokens, its cost and `cost_notes`), `cost_usd`, `cost_notes`, `run_folder`;
+  - `levels_summary` (the code-built summary line, 2.12); `total_cost_usd`; `total_cost_notes`.
+  - Cost is worked out as in 4.5; a missing price leaves the cost empty, with a note, never zero.
+- **Status codes:**
+  - **422:** an invalid form, rejected before anything runs (including the removed `mode` field);
+  - **200:** the run finished, including a normal stop (e.g. `phase_mismatch`, `bus_not_found`) with its stop reason in the `FinalOutput`;
+  - **500:** an error during the run, as JSON with the message, run ID and run folder.
+- **Each evaluation runs on its own worker thread with a fresh event loop.** Why: on Windows, uvicorn 0.54's `--reload` mode uses an event loop that can't start subprocesses, and Agent 3 starts the PowerMCP server as one; without this, every run under `--reload` failed. It also keeps the server responsive during long runs.
+- **Scope (decided 2026-11-22, Taha):** single user, local machine; no login, no job queue, no time limit, one evaluation per request. **No resume over the API** (the CLI's `--resume` covers it). If the connection drops, the run carries on on the server; its run ID is printed to the uvicorn console at the start and its results are saved under `runs/` as usual.
+
 ## 3. Reserved for later: follow-up studies (option D)
 - **A route Interpreter → Orchestrator → grid study,** allowed but unused for now. Agent 5's output has a reserved `followup_request` field, always empty for now.
 - **Follow-up results are stored separately** from the original study: their own state slot (`followups`, 4.4) and their own run folder (e.g. `runs/<id>/followup_1/`).
@@ -237,7 +255,7 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
   - A price field is needed only if the step used those tokens (this applies to input and output too: a model with no output price but 0 output tokens is still priced).
   - If a needed field is missing, or the model has no entry, **that step's cost is left empty** (not a partial number), with a note: `No <field> in FLOW_LLM_PRICES for <model>.` or `No entry in FLOW_LLM_PRICES for <model>.`
   - **The run total is then also empty,** with the same note(s).
-  - **Where the notes appear:** the CLI (`Cost note:` lines under the totals, and under the all-levels total), `agent1.recheck` ("Tokens and cost"), `levels.json` (`cost_notes` per row, `total_cost_notes`), and the HTTP API and web form (UI record §2–3).
+  - **Where the notes appear:** the CLI (`Cost note:` lines under the totals, and under the all-levels total), `agent1.recheck` ("Tokens and cost"), `levels.json` (`cost_notes` per row, `total_cost_notes`), and the HTTP API and web form (2.13; UI record §2–3).
   - In code: `agent1/history.py` (`_price`, `step_cost_detail`, `run_cost_detail`; `step_cost` and `run_cost` keep their old signatures).
 - **Claude Sonnet 5.5 list prices,** per million tokens: input $2, output $10 (Claude API pricing page: https://platform.claude.com/docs/en/about-claude/pricing; confirmed again 2026-11-09); **cache read $0.10, 5-minute cache write $2.50** (Sonnet 5.5 model page: https://platform.claude.com/docs/en/models/sonnet-5-5/overview; confirmed by Taha 2026-11-23). Prices change, so check before relying on them.
 - **The cache read and write counts are not shown** in the CLI or web steps tables (total in/out only); they're in `history.json`.
@@ -268,8 +286,9 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
   - `agent1/`: the Orchestrator
   - `agent3/`, `agent4/`, `agent5/`
   - `fixtures/`: shared frozen `GridResult`s for ok_600 and ok_3000, plus a freshness test
+  - `back_end/`, `front_end/`: the HTTP API and web form (2.13) *(merged into `main` 2026-11-22)*
   - *(`agent2/`, the Agent 2 stub, was removed 2026-11-22; kept at tag `agent2-stub-v0.1`)*
-- **Dependencies** (in `pyproject.toml`, which replaced `requirements.txt`): `langgraph >=1.2.20,<2`, `langgraph-checkpoint-sqlite >=3.1.3,<4`.
+- **Dependencies** (in `pyproject.toml`, which replaced `requirements.txt`): `langgraph >=1.2.20,<2`, `langgraph-checkpoint-sqlite >=3.1.3,<4`; for the HTTP API, `fastapi` and `uvicorn`.
 - **Every agent entry point** takes optional `settings` and `llm` arguments for stand-ins, as Agent 3 does.
 - **Token use** is logged with LangChain's usage-metadata callback, around every agent call, without changing any agent. Stand-in runs log empty token fields.
 - **Phase 3** built the plain-code parts of `agent1/` (`models`, `settings`, `intake`, `routing`, `limits`, `history`, `final_output`, `escalation`) and the `agent2/` stub (since removed).
@@ -284,7 +303,7 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 ## 6. Still to do, and live runs
 1. ~~**The routing table as code**~~ **Done** (phases 3–4; 2.4).
 2. ~~**The test plan**~~ **Done offline** (phase 4): every route in 2.4 run through the graph with stand-in agents, plus the limits, clearing, escalation, the bounded LLM and resuming from a checkpoint.
-3. ~~**Phase 5**~~ **Done.** The entry point is `python -m agent1.run` (`--bus`, `--model-file`, the station options e.g. `--station-type dc_fast --ports 4 --kw-per-port 150`, `--form`, `--resume`, `--load-levels standard`, `--standin` for a free full run; exit codes 0 completed, 2 stopped, 1 failed). *(`--demo` removed 2026-11-22.)* 368 offline tests passed at the time.
+3. ~~**Phase 5**~~ **Done.** The entry point is `python -m agent1.run` (`--bus`, `--model-file`, the station options e.g. `--station-type dc_fast --ports 4 --kw-per-port 150`, `--form`, `--resume`, `--load-levels standard`, `--standin` for a free full run; exit codes 0 completed, 2 stopped, 1 failed). *(`--demo` removed 2026-11-22.)* 368 offline tests passed at the time. *(The second entry point, the HTTP API, came 2026-11-22: 2.13.)*
    - **First live run** (2026-11-09, run `20261109T111420Z_46a68d`, `demo_site_a`, 4 × 150 kW `dc_fast`): `completed` on the first attempt, no reruns. **Marginal, limited confidence** (only C-1 fired). Notices `not_reviewed`, `illustrative_mapping`.
    - **Tokens and cost** (at $2 / $10 per million): Agent 3 634,432 in / 4,992 out, $1.32; Agent 4 $0.02; Agent 5 $0.04; **total $1.38**.
    - **Fixed after that run** (Agent 5 contract §15): placeholder thermal results no longer drive the verdict; Agent 5's check 7 (rule IDs must have fired); no calculated numbers in sentences; `method="json_schema"` everywhere, with `Point.values` as a list. **Live recheck of Agents 4–5** (`python -m agent1.recheck`, run `20261109T112913Z_aecbe6`): good, limited confidence, no warnings, $0.056. 389 offline tests pass.

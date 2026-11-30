@@ -1,8 +1,8 @@
 # Web UI and HTTP API: Record
 
-2026-11-22 · Taha Riyaan (with John Lopes) · from Claude Code's UI report (2026-11-22). Updated the same day after the merge: tests confirmed, `ui` merged into `main`. **Updated 2026-11-23: cost notes and cache-aware pricing (§2, §3, §5).**
+2026-11-22 · Taha Riyaan (with John Lopes) · from Claude Code's UI report (2026-11-22). Updated the same day after the merge: tests confirmed, `ui` merged into `main`. **Updated 2026-11-23: cost notes and cache-aware pricing (§2, §3, §5).** 2026-11-29: the docs to update (§8) are all done.
 
-The user-facing entry point next to the CLI: a web form plus an HTTP API around the Orchestrator. System-wide rules: `claude/EV_Siting_Design_Decisions.md` (protected). The form it sends is the Orchestrator's `EvaluationRequest` (Orchestrator contract §4.1).
+The user-facing entry point next to the CLI: a web form plus an HTTP API around the Orchestrator. System-wide rules: `claude/EV_Siting_Design_Decisions.md` (protected). The form it sends is the Orchestrator's `EvaluationRequest` (Orchestrator contract §4.1); the API is summarised in the Orchestrator contract §2.13.
 
 ---
 
@@ -79,8 +79,8 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
 3. **Rework the results display** after the Agent 5 change.
 4. **Later, if needed:** resume in the UI; more detail in the results (points, limiting factor, required statements); running the API beyond the local machine (no login or queue today).
 
-## 8. Docs to update (from the report)
+## 8. Docs to update (from the report): all done
 - ~~**Design doc**~~ **Done 2026-11-22** (with Taha's permission): entry points in §2; the human-checkpoint row in §5.
-- **Orchestrator contract:** the HTTP API as a second entry point (endpoint, response wrapper, 422/200/500, test mode, load levels in one request); the worker-thread event loop and why. *(Pending; this record holds the detail meanwhile.)*
-- **`.claude/CLAUDE.md` (Taha pastes):** `back_end/` and `front_end/` in the Layout; `python -m pytest -q` as the "All offline tests" command; the free UI check.
-- **`README.md`** already describes the form and API ("The web form and HTTP API"); the `docs/` copies should match it. This record is also copied to the repo as `docs/ui_record.md`.
+- ~~**Orchestrator contract**~~ **Done 2026-11-29:** the HTTP API as a second entry point, §2.13.
+- ~~**`.claude/CLAUDE.md`**~~ **Done:** `back_end/` and `front_end/` in the Layout; `python -m pytest -q` as the "All offline tests" command; the free UI check.
+- ~~**`docs/` copies**~~ **Done;** this record is also copied to the repo as `docs/ui_record.md`. The repo `README.md` describes the form and API ("The web form and HTTP API").
