@@ -5,8 +5,10 @@ Pure functions, no I/O. Agent 5 evaluates them before its LLM is called; the Rev
 
 - Verdict rules (V-A1, V-A2, V-A3, V-A4, V-C2, V-C3) and confidence rules (C-1 .. C-5) only
   RULE OUT options. They combine; `bad` and `low` are never ruled out, so a choice always remains.
-- Required statements (R-B2, R-B3, R-B4, R-B5, R-C1, R-C2, R-C6, R-LIM): fixed template text supplied
-  by code, plus the items each must cover.
+- Required statements (R-B2, R-B3, R-B4, R-B5, R-C1, R-C2, R-C6, R-TX, R-LIM): fixed template text supplied
+  by code, plus the items each must cover. Since Agent 3 v0.4.0 the station connects through a transformer:
+  R-LIM states how it was connected (connection_text), and R-TX the assumed specs of any transformer the
+  study added (with their sources, from Agent 3's connection plan).
 
 The rules are about kinds of outcome, so they apply to any feeder. The values come in from
 outside: limits from `grid_result.request.limits`, feeder facts from Agent 3's caveats, thresholds
@@ -22,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent3.models import (
     LEVELS_ASSESSED, THERMAL_WORSE_THRESHOLD_PCT, VOLTAGE_WORSE_THRESHOLD_PU, AssessedLevel, Caveat,
-    Comparison, GridResult, Label, TapChange, ViolationKind, ViolationRow, VoltageChange,
+    Comparison, ConnectionPlan, GridResult, Label, TapChange, ViolationKind, ViolationRow, VoltageChange,
 )
 from agent4.models import CheckResult
 from station import StationProfile
@@ -88,7 +90,12 @@ class RelativeFacts(_Strict):
         description="Worst available made-worse row per kind, selected from the comparison table; includes before/after values."
     )
     charger_bus_delta_v_pu: dict[str, float] = Field(
-        description="Per-node charger-bus voltage changes; reused from Agent 3's comparison."
+        description="Per-node voltage changes at the chosen bus (the form's bus); reused from Agent 3's comparison."
+    )
+    building_bus_delta_v_pu: dict[str, float] = Field(
+        default_factory=dict,
+        description="Per-node voltage changes at the building bus, when it existed before the station; reused from "
+                    "Agent 3's comparison. Empty when the study added the building bus."
     )
     largest_voltage_drop: Optional[VoltageChange] = Field(
         description="The largest voltage drop, including baseline and with-charger values; reused from the comparison."
@@ -181,6 +188,7 @@ def build_relative_facts(gr: GridResult) -> RelativeFacts:
         worst_new_rows=_worst_rows_by_kind(gr.comparison, "new"),
         worst_made_worse_rows=_worst_rows_by_kind(gr.comparison, "made_worse"),
         charger_bus_delta_v_pu=gr.comparison.charger_bus_delta_v_pu,
+        building_bus_delta_v_pu=gr.comparison.building_bus_delta_v_pu,
         largest_voltage_drop=gr.comparison.largest_voltage_drop,
         tap_changes=gr.comparison.tap_changes,
         capacitor_changes=gr.comparison.capacitor_changes,
@@ -388,15 +396,53 @@ def required_statements(gr: GridResult, cr: CheckResult, sp: StationProfile) -> 
             text.append("Losses fell with the charger: " + " | ".join(c.detail for c in fell))
             cover.append("why losses fell")
         out.append(RequiredStatement(statement_id="R-C6", template=" ".join(text), must_cover=cover))
+    plan = gr.run_facts.connection
+    if plan is not None and plan.transformers:
+        specs = "; ".join(
+            f"{t.name}: {t.kva:g} kVA, {t.kv_hv_ll:g} kV to {t.kv_lv_ll:g} kV line-to-line, {t.xhl_pct:g}% impedance, "
+            f"winding connection {t.connection} (sizes: {t.size_basis}; impedance: {t.impedance_basis})"
+            for t in plan.transformers)
+        out.append(RequiredStatement(
+            statement_id="R-TX",
+            template=(f"The station connects through a transformer added by the study, with assumed specs: {specs}. "
+                      "A real site's transformer could differ."),
+            must_cover=["the transformer was added by the study", "its assumed size, voltages, impedance and "
+                        "connection", "the sources of those specs"]))
+    if plan is None:  # results from before Agent 3 v0.4.0: one load on the chosen bus
+        how = "The charger is modelled directly on the primary feeder with no service transformer"
+        how_item = "no service transformer"
+    else:
+        how = connection_text(plan)
+        how_item = "how the station was connected"
     out.append(RequiredStatement(
         statement_id="R-LIM",
         template=(f"This is a single snapshot study ({loading_condition(gr)}) on a test "
-                  "feeder, not a real utility network. The charger is modelled directly on the primary feeder with no "
-                  f"service transformer, at an assumed power factor of {gr.request.charger.power_factor}. Distance to "
-                  "existing charging stations was not evaluated."),
-        must_cover=["one snapshot at the stated load level", "a test feeder", "no service transformer",
+                  f"feeder, not a real utility network. {how}, at an assumed power factor of "
+                  f"{gr.request.charger.power_factor}. Distance to existing charging stations was not evaluated."),
+        must_cover=["one snapshot at the stated load level", "a test feeder", how_item,
                     "the assumed power factor", "distance to existing stations not evaluated"]))
     return out
+
+
+def connection_text(plan: ConnectionPlan) -> str:
+    """How the station was connected, in one sentence without a final full stop (Agent 3's connection plan)."""
+    level = "feeder" if plan.chosen_bus_level == "feeder" else "low-voltage"
+    if plan.action == "direct":
+        how = (f"The station is connected directly at bus {plan.chosen_bus}, a three-phase {level} bus, which is "
+               "its building bus")
+    elif plan.action == "existing_transformer":
+        how = (f"The station is connected at bus {plan.chosen_bus} (a {level} bus) through the existing transformer "
+               f"{plan.existing_transformer}, with its loads on building bus {plan.building_bus}")
+    else:
+        names = ", ".join(t.name for t in plan.transformers)
+        how = (f"The station is connected at bus {plan.chosen_bus} (a {level} bus) through a new transformer added "
+               f"by the study ({names}), with its loads on the new building bus {plan.building_bus}")
+    if any(ld.pair for ld in plan.loads):
+        how += (", as single-phase loads on the wire pairs "
+                + ", ".join(f"{ld.pair} ({ld.kw:g} kW)" for ld in plan.loads))
+    else:
+        how += ", as one three-phase load"
+    return how
 
 
 def loading_condition(gr: GridResult) -> str:

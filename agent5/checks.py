@@ -56,7 +56,8 @@ def input_numbers(request: InterpretRequest, relative_facts: RelativeFacts | Non
 
 def input_elements(gr: GridResult) -> set[str]:
     """Names a limiting factor may point to: violation nodes and elements in either snapshot, the
-    charger-bus nodes ('<bus>.<node>'), the largest-drop node, and regulator and capacitor names."""
+    charger-bus nodes ('<bus>.<node>'), the building-bus nodes ('<building bus>.<node>'), the largest-drop node,
+    and regulator and capacitor names."""
     out: set[str] = set()
     for s in (gr.baseline, gr.with_charger):
         if s is None:
@@ -64,6 +65,8 @@ def input_elements(gr: GridResult) -> set[str]:
         out.update(v.node for v in s.voltage_violations)
         out.update(t.element for t in s.thermal_violations)
         out.update(f"{gr.request.bus}.{n}" for n in s.charger_bus_v_pu)
+        if gr.run_facts.connection is not None:
+            out.update(f"{gr.run_facts.connection.building_bus}.{n}" for n in (s.building_bus_v_pu or {}))
         out.update(s.regulator_taps)
         out.update(s.capacitor_states)
     if gr.comparison is not None and gr.comparison.largest_voltage_drop is not None:
@@ -122,8 +125,8 @@ def check_submission(sub: InterpretationSubmission, evaluation: RuleEvaluation,
     # 3. the limiting factor points to real data
     if sub.limiting_factor is not None and sub.limiting_factor.element not in input_elements(request.grid_result):
         problems.append(f"3 limiting_factor.element '{sub.limiting_factor.element}' isn't in the input data: use a node or "
-                        "element exactly as written in the violation lists, a charger-bus node ('<bus>.<node>'), the "
-                        "largest-drop node, or a regulator or capacitor name")
+                        "element exactly as written in the violation lists, a charger-bus node ('<bus>.<node>'), a "
+                        "building-bus node, the largest-drop node, or a regulator or capacitor name")
 
     # 4. no invented numbers
     known = input_numbers(request, relative_facts)
