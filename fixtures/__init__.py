@@ -1,7 +1,7 @@
 """Shared test fixtures: frozen Agent 3 `GridResult`s used by the tests of Agents 4 and 5 and the Orchestrator.
 
     from fixtures import load_grid_result
-    gr = load_grid_result("ok_600")      # or "ok_3000"
+    gr = load_grid_result("ok_600")      # or "ok_2400"
 
 The files in grid_results/ were made by `python -m fixtures.make_grid_results`: Agent 3's runner
 with the scripted stand-in (ProcedureStandIn) on the IEEE 123-bus feeder through the real
@@ -20,8 +20,15 @@ from agent3.models import GridResult
 HERE = Path(__file__).resolve().parent
 GRID_DIR = HERE / "grid_results"
 
-# case -> charger kW at bus 60 (the same cases as Agent 3's answer key)
-GRID_CASES: dict[str, float] = {"ok_600": 600.0, "ok_3000": 3000.0}
+# case -> (station type, ports, kW per port) at bus 60: DC fast cases of Agent 3's answer key. Since v0.4.0 each
+# station connects through a new transformer; ok_2400 replaced ok_3000 (3,000 kW is above the largest 480 V
+# pad-mount, 2,500 kVA, so it now stops before the study).
+GRID_CASES: dict[str, tuple[str, int, float]] = {"ok_600": ("dc_fast", 4, 150.0), "ok_2400": ("dc_fast", 16, 150.0)}
+
+
+def case_kw(case: str) -> float:
+    _, ports, kw_per_port = GRID_CASES[case]
+    return ports * kw_per_port
 
 
 def grid_result_path(case: str) -> Path:
