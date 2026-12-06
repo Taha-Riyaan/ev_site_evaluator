@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from agent3.models import GridResult
 from station import StationProfile
 
-CHECKER_VERSION = "0.1.0"
+CHECKER_VERSION = "0.2.0"  # 0.2.0 (2026-11-30): the building bus in C04/C10; the connection in the review
 
 CheckId = Literal["C01", "C02", "C04", "C09", "C10"]
 CheckOutcome = Literal["pass", "warn", "fail", "skipped"]

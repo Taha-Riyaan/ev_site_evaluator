@@ -2,7 +2,7 @@
 
     python -m pytest agent4/testing -q
 
-Fixtures: the frozen ok_600 / ok_3000 GridResults in fixtures/grid_results/ (Agent 3's runner
+Fixtures: the frozen ok_600 / ok_2400 GridResults in fixtures/grid_results/ (Agent 3's runner
 with its scripted stand-in on the IEEE 123-bus feeder). Broken copies are made with model_copy,
 which skips validation: Agent 3's validators would reject most of them (e.g. an 'ok' result
 without a snapshot), so the checks are tested on these constructed objects directly.
@@ -28,9 +28,9 @@ from fixtures import load_grid_result
 from station import StationProfile
 
 S = load_settings()
-CASES = ("ok_600", "ok_3000")
+CASES = ("ok_600", "ok_2400")
 PROFILES = {"ok_600": dict(station_type="dc_fast", ports=4, kw_per_port=150.0),
-            "ok_3000": dict(station_type="dc_fast", ports=20, kw_per_port=150.0)}
+            "ok_2400": dict(station_type="dc_fast", ports=16, kw_per_port=150.0)}
 
 
 @pytest.fixture(params=CASES)
@@ -65,23 +65,25 @@ def run(gr: GridResult, tmp_path, llm=None, case="ok_600", **kw) -> CheckResult:
 
 
 def test_checks_on_ok_600():
+    """600 kW DC fast behind a new 750 kVA transformer: the lowest voltage is the new building bus's node 1."""
     items = {c.check_id: c for c in K.run_code_checks(gr_of("ok_600"), S)}
     assert {k: c.outcome for k, c in items.items()} == {"C01": "pass", "C02": "pass", "C04": "pass", "C09": "pass",
-                                                       "C10": "pass"}
-    assert items["C04"].values["with_charger.v_min_pu"] == 0.9705541531027979  # exact, unrounded
-    deltas = gr_of("ok_600").comparison.charger_bus_delta_v_pu  # all three fell (about -0.0087, -0.0061, -0.0060)
-    assert items["C10"].values == {**{f"delta_v_pu.60.{n}": d for n, d in deltas.items()}, "v_rise_tolerance_pu": 0.001}
-    assert all(d < 0 for d in deltas.values())
+                                                       "C10": "skipped"}
+    assert items["C04"].values["with_charger.v_min_pu"] == 0.9678007627272887  # exact, unrounded
+    assert items["C04"].values["with_charger.building_bus_v_pu.ev_bldg_60.1"] == 0.9678007627272887
+    assert not any(k.startswith("baseline.building_bus") for k in items["C04"].values)  # new bus: none in the baseline
+    assert items["C10"].values == {"tap_changes": 3, "capacitor_changes": 0}
+    assert "3 regulator tap change(s)" in items["C10"].detail
 
 
-def test_checks_on_ok_3000():
-    items = {c.check_id: c for c in K.run_code_checks(gr_of("ok_3000"), S)}
+def test_checks_on_ok_2400():
+    items = {c.check_id: c for c in K.run_code_checks(gr_of("ok_2400"), S)}
     assert {k: c.outcome for k, c in items.items()} == {"C01": "pass", "C02": "pass", "C04": "pass", "C09": "pass",
                                                        "C10": "skipped"}
-    assert items["C04"].values["with_charger.v_max_pu"] == 1.0562380800731714  # <= 1.2
-    assert items["C09"].values["with_charger.overvoltages_listed"] == 9
-    assert items["C10"].values == {"tap_changes": 6, "capacitor_changes": 0}
-    assert "6 regulator tap change(s)" in items["C10"].detail
+    assert items["C04"].values["with_charger.v_min_pu"] == 0.9491399551275245  # >= 0.8
+    assert items["C09"].values["with_charger.undervoltages_listed"] == 1
+    assert items["C10"].values == {"tap_changes": 5, "capacitor_changes": 0}
+    assert "5 regulator tap change(s)" in items["C10"].detail
 
 
 def test_every_item_has_a_detail_and_its_values(case):
@@ -166,9 +168,9 @@ def test_c09_max_over_limit_with_no_overvoltage_listed_fails():
     assert item.outcome == "fail" and "with_charger max V 1.06 > 1.05 but no overvoltage listed" in item.detail
 
 
-def test_c09_overvoltage_listed_with_max_within_limit_fails():
-    item = K.c09_limits_match_lists(with_snap(gr_of("ok_3000"), "with_charger", v_max_pu=1.05))
-    assert item.outcome == "fail" and "lists 9 overvoltage(s) but max V 1.05 <= 1.05" in item.detail
+def test_c09_undervoltage_listed_with_min_within_limit_fails():
+    item = K.c09_limits_match_lists(with_snap(gr_of("ok_2400"), "with_charger", v_min_pu=0.95))
+    assert item.outcome == "fail" and "lists 1 undervoltage(s) but min V 0.95 >= 0.95" in item.detail
 
 
 def test_c09_min_under_limit_with_no_undervoltage_listed_fails():
@@ -189,13 +191,13 @@ def _only_not_assessed(gr: GridResult, name: str = "with_charger") -> GridResult
 
 
 def test_c09_counts_not_assessed_violations_as_listed():
-    """The feeder's min/max cover every node. A max over the limit explained only by a not-assessed node is fine."""
-    gr = _only_not_assessed(gr_of("ok_3000"))
-    assert gr.with_charger.voltage_violations == [] and len(gr.with_charger.voltage_not_assessed) == 9
-    assert gr.with_charger.v_max_pu > gr.request.limits.v_max_pu
+    """The feeder's min/max cover every node. A min under the limit explained only by a not-assessed node is fine."""
+    gr = _only_not_assessed(gr_of("ok_2400"))
+    assert gr.with_charger.voltage_violations == [] and len(gr.with_charger.voltage_not_assessed) == 1
+    assert gr.with_charger.v_min_pu < gr.request.limits.v_min_pu
     item = K.c09_limits_match_lists(gr)
-    assert item.outcome == "pass" and "(9 at not-assessed levels)" in item.detail
-    assert item.values["with_charger.overvoltages_listed"] == 9
+    assert item.outcome == "pass" and "(1 at not-assessed levels)" in item.detail
+    assert item.values["with_charger.undervoltages_listed"] == 1
     # without the not-assessed list the same snapshot would be a false C09 failure
     assert K.c09_limits_match_lists(gr.model_copy(update={"with_charger": gr.with_charger.model_copy(
         update={"voltage_not_assessed": []})})).outcome == "fail"
@@ -227,14 +229,35 @@ def test_c09_uses_the_request_limits():
 # ---------------------------------------------------------------- C10
 
 
+def no_controls(gr: GridResult, **update) -> GridResult:
+    """The fixture's comparison with no tap or capacitor change (both fixtures move regulator taps), plus `update`."""
+    return with_comparison(gr, **{"tap_changes": {}, "capacitor_changes": {}, **update})
+
+
 def test_c10_rise_without_tap_changes_warns():
-    gr = with_comparison(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.002, "2": -0.006, "3": -0.006})
+    gr = no_controls(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.002, "2": -0.006, "3": -0.006})
     item = K.c10_charger_bus_no_rise(gr, S.v_rise_tolerance_pu)
     assert item.outcome == "warn" and "60.1 +0.002" in item.detail
 
 
+def test_c10_covers_the_building_bus_when_it_existed_before():
+    """An existing building bus (direct or existing-transformer connection) has baseline voltages: a rise there warns."""
+    gr = no_controls(gr_of("ok_600"), building_bus_delta_v_pu={"1": 0.003, "2": -0.01, "3": -0.01})
+    item = K.c10_charger_bus_no_rise(gr, S.v_rise_tolerance_pu)
+    assert item.outcome == "warn" and "ev_bldg_60.1 +0.003" in item.detail
+    assert item.values["delta_v_pu.ev_bldg_60.2"] == -0.01 and "delta_v_pu.60.1" in item.values
+
+
+def test_c10_passes_on_the_fixture_without_controls():
+    gr = no_controls(gr_of("ok_600"))
+    deltas = gr.comparison.charger_bus_delta_v_pu  # all three fell (about -0.0093, -0.0064, -0.0066)
+    item = K.c10_charger_bus_no_rise(gr, S.v_rise_tolerance_pu)
+    assert item.outcome == "pass" and all(d < 0 for d in deltas.values())
+    assert item.values == {**{f"delta_v_pu.60.{n}": d for n, d in deltas.items()}, "v_rise_tolerance_pu": 0.001}
+
+
 def test_c10_same_rise_with_tap_changes_is_skipped():
-    taps = gr_of("ok_3000").comparison.tap_changes
+    taps = gr_of("ok_2400").comparison.tap_changes
     gr = with_comparison(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.002, "2": -0.006, "3": -0.006},
                          tap_changes=taps)
     item = K.c10_charger_bus_no_rise(gr, S.v_rise_tolerance_pu)
@@ -242,12 +265,12 @@ def test_c10_same_rise_with_tap_changes_is_skipped():
 
 
 def test_c10_capacitor_change_also_skips():
-    gr = with_comparison(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.002}, capacitor_changes={"c83": "[1] -> [0]"})
+    gr = no_controls(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.002}, capacitor_changes={"c83": "[1] -> [0]"})
     assert K.c10_charger_bus_no_rise(gr, S.v_rise_tolerance_pu).outcome == "skipped"
 
 
 def test_c10_rise_exactly_at_the_tolerance_passes():
-    gr = with_comparison(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.001, "2": 0.0, "3": -0.006})
+    gr = no_controls(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.001, "2": 0.0, "3": -0.006})
     assert K.c10_charger_bus_no_rise(gr, 0.001).outcome == "pass"
 
 
@@ -302,7 +325,7 @@ def test_layer1_fail_blocks_even_when_the_llm_says_plausible(tmp_path):
 
 
 def test_code_warn_proceeds_with_a_code_warning(tmp_path):
-    gr = with_comparison(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.002, "2": -0.006, "3": -0.006})
+    gr = no_controls(gr_of("ok_600"), charger_bus_delta_v_pu={"1": 0.002, "2": -0.006, "3": -0.006})
     r = run(gr, tmp_path)
     assert r.outcome == "proceed_with_warnings"
     assert [(w.source, w.check_id) for w in r.warnings] == [("code", "C10")]
@@ -316,7 +339,7 @@ def test_decide_is_pure_and_matches_the_runner(tmp_path):
 
 def test_settings_used_and_version(tmp_path):
     r = run(gr_of("ok_600"), tmp_path)
-    assert r.checker_version == "0.1.0"
+    assert r.checker_version == "0.2.0"
     assert r.settings_used.model_dump() == {"llm_model": S.llm_model, "sanity_v_min_pu": 0.8,
                                             "sanity_v_max_pu": 1.2, "v_rise_tolerance_pu": 0.001}
 
@@ -329,16 +352,18 @@ def test_llm_input_is_exactly_the_contract_list(tmp_path):
     run(gr_of("ok_600"), tmp_path, llm)
     assert llm.schema is LLMReviewSubmission
     sent = json.loads(llm.messages[1].content.split("\n\n", 1)[1])
-    assert set(sent) == {"station_profile", "charger_kw", "baseline", "with_charger", "comparison", "caveats",
-                         "code_checks"}
+    assert set(sent) == {"station_profile", "charger_kw", "connection", "baseline", "with_charger", "comparison",
+                         "caveats", "code_checks"}
     assert sent["charger_kw"] == 600.0 and sent["station_profile"]["total_kw"] == 600.0
+    assert sent["connection"]["action"] == "new_transformer" and sent["connection"]["transformers"][0]["kva"] == 750.0
+    assert "station_master" not in sent["connection"]   # a machine path the reviewer doesn't need
     assert "run_facts" not in json.dumps(sent) and "transcript" not in json.dumps(sent)
     assert "No verdict on the site" in llm.messages[0].content
 
 
 def test_review_input_keeps_full_precision():
-    data = review_input(check_request(gr_of("ok_3000"), "ok_3000"), [])
-    assert data["with_charger"]["v_max_pu"] == 1.0562380800731714
+    data = review_input(check_request(gr_of("ok_2400"), "ok_2400"), [])
+    assert data["with_charger"]["v_min_pu"] == 0.9491399551275245
 
 
 # ---------------------------------------------------------------- the entry point and the transcript
@@ -429,7 +454,7 @@ def test_settings_override_and_defaults(monkeypatch):
 # ---------------------------------------------------------------- StationProfile
 
 
-@pytest.mark.parametrize("station_type,phases", [("dc_fast", 3), ("level2_commercial", 3), ("level2_home", 1)])
+@pytest.mark.parametrize("station_type,phases", [("dc_fast", 3), ("level2_commercial", 3)])
 def test_station_profile_derives_total_and_phases(station_type, phases):
     p = StationProfile(station_type=station_type, ports=4, kw_per_port=150, simultaneity=0.5)
     assert p.total_kw == 4 * 150 * 0.5 and p.phases == phases
@@ -443,7 +468,8 @@ def test_station_profile_json_round_trip():
 
 
 @pytest.mark.parametrize("bad", [dict(total_kw=500), dict(phases=1), dict(simultaneity=0), dict(simultaneity=1.2),
-                                 dict(ports=0), dict(kw_per_port=0), dict(station_type="level3"), dict(extra=1)])
+                                 dict(ports=0), dict(kw_per_port=0), dict(station_type="level3"), dict(extra=1),
+                                 dict(station_type="level2_home")])  # removed 2026-11-30: now an unknown type
 def test_station_profile_rejects(bad):
     with pytest.raises(ValidationError):
         StationProfile(**{"station_type": "dc_fast", "ports": 4, "kw_per_port": 150, **bad})

@@ -1,7 +1,8 @@
 """Agent 4, Layer 2: one LLM review in a fresh context (contract §7).
 
-The LLM gets the station profile, the charger kW, both snapshots, the computed comparison,
-the caveats and the Layer 1 results, and nothing else (not Agent 3's transcript or run facts).
+The LLM gets the station profile, the charger kW, the connection (Agent 3's connection plan, v0.4.0),
+both snapshots, the computed comparison, the caveats and the Layer 1 results, and nothing else (not
+Agent 3's transcript or its other run facts).
 It answers Q1-Q3 plus an overall rating through structured output (LLMReviewSubmission).
 
 Provider-neutral: LangChain `init_chat_model` with the settings' model string, then
@@ -27,6 +28,8 @@ def review_input(request: CheckRequest, code_checks: list[CheckItem]) -> dict:
     return {
         "station_profile": request.station_profile.model_dump(mode="json"),
         "charger_kw": gr.request.charger.kw,
+        "connection": (gr.run_facts.connection.model_dump(mode="json", exclude={"station_master"})
+                       if gr.run_facts.connection is not None else None),
         "baseline": gr.baseline.model_dump(mode="json") if gr.baseline else None,
         "with_charger": gr.with_charger.model_dump(mode="json") if gr.with_charger else None,
         "comparison": gr.comparison.model_dump(mode="json") if gr.comparison else None,
