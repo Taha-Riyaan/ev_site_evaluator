@@ -180,8 +180,6 @@ async def run_evaluation_levels(form: Any, *, settings: Optional[Agent1Settings]
     checked = intake(form, settings)
     if not checked.ok:
         ctx = {"detail": checked.detail}
-        if checked.profile is not None:
-            ctx.update(station_type=checked.profile.station_type, phases=checked.profile.phases)
         return _stop_before_levels(run_id, str(form.get("load_levels") if isinstance(form, dict) else "?"),
                                    checked.stop_reason, settings, started,
                                    f"stop: {checked.stop_reason} (load levels: intake)", **ctx)

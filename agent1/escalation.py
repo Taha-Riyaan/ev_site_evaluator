@@ -63,8 +63,8 @@ def guidance_for(result: InterpretationResult, request: InterpretRequest) -> Opt
                          "exactly as written in the data, with its value.")
         elif code == "3":
             notes.append("Your limiting factor names an element that isn't in the data. Use a node or element exactly "
-                         "as written in the violation lists, a charger-bus node written <bus>.<node>, the largest-drop "
-                         "node, or a regulator or capacitor name.")
+                         "as written in the violation lists, a charger-bus node written <bus>.<node>, a building-bus "
+                         "node, the largest-drop node, or a regulator or capacitor name.")
         elif code == "4":
             notes.append("Some numbers in your answer don't appear in the data. Copy every number in values and in the "
                          "limiting factor exactly as it appears, every digit, and don't compute new ones.")

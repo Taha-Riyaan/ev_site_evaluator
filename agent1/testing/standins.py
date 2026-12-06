@@ -27,7 +27,7 @@ from station import StationProfile
 
 FEEDER = "C:/feeders/123Bus/IEEE123Master.dss"
 PROFILES = {"ok_600": {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150},
-            "ok_3000": {"station_type": "dc_fast", "ports": 20, "kw_per_port": 150}}
+            "ok_2400": {"station_type": "dc_fast", "ports": 16, "kw_per_port": 150}}
 
 
 def dev_form(case: str = "ok_600", bus: str = "60", **extra) -> dict:

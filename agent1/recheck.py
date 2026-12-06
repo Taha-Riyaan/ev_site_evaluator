@@ -227,7 +227,7 @@ def main(argv: Optional[list[str]] = None, *, settings: Optional[Agent1Settings]
     ap.add_argument("run_id", nargs="?", help="the earlier run whose GridResult to reuse")
     ap.add_argument("--grid-file", help="a GridResult JSON file instead of a run (needs the station profile options)")
     ap.add_argument("--standin", action="store_true", help="free: scripted reviewer and a code-built answer")
-    ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial", "level2_home"])
+    ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial"])
     ap.add_argument("--ports", type=int)
     ap.add_argument("--kw-per-port", type=float)
     ap.add_argument("--simultaneity", type=float, default=1.0)

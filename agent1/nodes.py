@@ -21,7 +21,7 @@ from langchain_core.callbacks import get_usage_metadata_callback
 
 from agent1.agents import Agents, RouteQuestion, choice_schema
 from agent1.escalation import guidance_for, note_numbers_not_in_run, rule_assignment
-from agent1.final_output import build_final_output, describe_failure
+from agent1.final_output import build_final_output, connection_summary, describe_failure
 from agent1.intake import grid_request, intake
 from agent1.limits import count_move
 from agent1.models import HistoryEntry, ModelTokens
@@ -132,11 +132,10 @@ class Nodes:
     async def intake(self, state: RunState) -> dict:
         started = _now()
         result = intake(state.form, self.settings)
-        updates: dict = {"request": result.request, "station_profile": result.profile}
+        updates: dict = {"request": result.request, "station_profile": result.profile,
+                         "intake_notices": list(result.notices)}
         outcome = "ok" if result.ok else result.stop_reason
         ctx = {"detail": result.detail}
-        if result.profile is not None:
-            ctx.update(station_type=result.profile.station_type, phases=result.profile.phases)
 
         # ---- HUMAN CHECKPOINT (§2.10), off by default (AGENT1_HUMAN_CHECKPOINT) -------------------------
         # The place to confirm the parsed input with the user before the grid run. It only applies once the
@@ -303,6 +302,7 @@ class Nodes:
         out = build_final_output(
             run_id=state.run_id, steps=len(state.history),
             interpretation=state.interpretation, check_result=state.check_result, assignment=state.assignment,
+            extra_notices=state.intake_notices, connection_summary=connection_summary(state.grid_result),
             stop_reason=stop.stop_reason if stop else None, **(stop.context if stop else {}))
         folder = Path(self.settings.runs_dir) / state.run_id / "orchestrator"
         folder.mkdir(parents=True, exist_ok=True)

@@ -30,7 +30,7 @@ from agent5.models import InterpretRequest
 from agent5.runner import run_interpreter
 from agent5.settings import load_settings as load_agent5_settings
 from agent5.testing.standin import ScriptedInterpreter
-from agent5.testing.test_interpreter import valid_3000, valid_600
+from agent5.testing.test_interpreter import valid_2400, valid_600
 from config import ModelPrice
 from fixtures import load_grid_result
 from rubric import FiredRule, evaluate_rules
@@ -88,9 +88,30 @@ def test_intake_without_any_feeder_is_invalid():
     assert r.stop_reason == "invalid_input" and "FLOW_DEFAULT_MODEL_FILE" in r.detail
 
 
-def test_intake_rejects_single_phase_before_any_agent():
+def test_intake_rejects_level2_home_as_an_unknown_type():
+    """level2_home was removed (2026-11-30): it is now an unknown station type, rejected before any agent."""
     r = intake({"bus": "60", "station_profile": {"station_type": "level2_home", "ports": 1, "kw_per_port": 7.2}}, S)
-    assert r.stop_reason == "not_three_phase" and "level2_home" in r.detail and "1-phase" in r.detail
+    assert r.stop_reason == "invalid_input" and "station_type" in r.detail
+
+
+@pytest.mark.parametrize("kw_per_port,warned", [(16.63, False), (16.64, False), (16.65, True), (19.2, True)])
+def test_level2_power_warning(kw_per_port, warned):
+    """80 A x 208 V = 16.64 kW per port: above it, a notice; the run continues."""
+    r = intake({"bus": "60", "station_profile": {"station_type": "level2_commercial", "ports": 4,
+                                                 "kw_per_port": kw_per_port}}, S)
+    assert r.ok and r.notices == (["level2_power_above_208v"] if warned else [])
+
+
+def test_no_level2_power_warning_for_dc_fast():
+    r = intake({"bus": "60", "station_profile": {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150}}, S)
+    assert r.ok and r.notices == []
+
+
+def test_level2_warning_constant_and_text():
+    from agent1.final_output import NOTICE_TEXT
+    from agent1.intake import LEVEL2_MAX_KW_PER_PORT_208V
+    assert LEVEL2_MAX_KW_PER_PORT_208V == 16.64
+    assert "above what Level 2 can deliver at 208 V (80 A x 208 V = 16.64 kW)" in NOTICE_TEXT["level2_power_above_208v"]
 
 
 def test_request_for_agent3():
@@ -98,6 +119,18 @@ def test_request_for_agent3():
     g = grid_request(r.request, r.request.station_profile, S)
     assert g.bus == "60" and g.model_file == S.default_model_file.as_posix() and g.charger.kw == 600.0
     assert g.charger.power_factor == 1.0 and g.charger.phases == 3
+    assert (g.charger.station_type, g.charger.ports, g.charger.kw_per_port, g.charger.simultaneity) == \
+        ("dc_fast", 4, 150.0, 1.0)
+
+
+def test_request_for_agent3_carries_the_level2_station():
+    form = {"bus": "60", "station_profile": {"station_type": "level2_commercial", "ports": 5, "kw_per_port": 7,
+                                             "simultaneity": 0.8}}
+    r = intake(form, S)
+    g = grid_request(r.request, r.request.station_profile, S)
+    assert (g.charger.station_type, g.charger.ports, g.charger.kw_per_port, g.charger.simultaneity) == \
+        ("level2_commercial", 5, 7.0, 0.8)
+    assert g.charger.kw == 5 * 7 * 0.8
     assert (g.limits.v_min_pu, g.limits.v_max_pu, g.limits.thermal_limit_pct) == (S.v_min_pu, S.v_max_pu,
                                                                                    S.thermal_limit_pct)
 
@@ -110,12 +143,15 @@ ROWS = [
     # (agent, outcome, kwargs, rule_id, action, target, stop_reason)
     ("orchestrator", "ok", {}, "R-INTAKE-OK", "next_agent", "agent3", None),
     ("orchestrator", "invalid_input", {}, "R-INTAKE-INVALID", "stop", None, "invalid_input"),
-    ("orchestrator", "not_three_phase", {}, "R-INTAKE-NOT-THREE-PHASE", "stop", None, "not_three_phase"),
     ("agent3", "ok", {}, "R-A3-OK", "next_agent", "agent4", None),
     ("agent3", "model_not_found", {}, "R-A3-MODEL-NOT-FOUND", "stop", None, "setup_problem"),
     ("agent3", "compile_failed", {}, "R-A3-COMPILE-FAILED", "stop", None, "setup_problem"),
     ("agent3", "bus_not_found", {}, "R-A3-BUS-NOT-FOUND", "stop", None, "bus_not_found"),
     ("agent3", "phase_mismatch", {}, "R-A3-PHASE-MISMATCH", "stop", None, "phase_mismatch"),
+    ("agent3", "multiple_service_transformers", {}, "R-A3-MULTIPLE-TRANSFORMERS", "stop", None,
+     "multiple_service_transformers"),
+    ("agent3", "bus_level_not_supported", {}, "R-A3-BUS-LEVEL", "stop", None, "bus_level_not_supported"),
+    ("agent3", "station_too_large", {}, "R-A3-STATION-TOO-LARGE", "stop", None, "station_too_large"),
     ("agent3", "charger_add_failed", {}, "R-A3-CHARGER-ADD-FAILED", "rerun", "agent3", None),
     ("agent3", "step_limit_reached", {}, "R-A3-STEP-LIMIT-REACHED", "rerun", "agent3", None),
     ("agent3", "base_not_converged", {}, "R-A3-BASE-NOT-CONVERGED", "stop", None, "base_not_converged"),
@@ -237,12 +273,12 @@ def entry(**kw) -> HistoryEntry:
                            "route": "-> agent4 (R-A3-OK)", **kw})
 
 
-PRICES = {"claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=3.0, output_usd_per_mtok=15.0)}
+PRICES = {"claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=2.0, output_usd_per_mtok=10.0)}
 
 
 def test_step_cost_from_tokens():
     e = entry(input_tokens=1_000_000, output_tokens=10_000, llm_model="claude-sonnet-5-5")
-    assert step_cost(e, PRICES) == 3.0 + 0.15
+    assert step_cost(e, PRICES) == 2.0 + 0.1
 
 
 @pytest.mark.parametrize("kw,prices", [
@@ -257,7 +293,7 @@ def test_missing_price_or_tokens_gives_empty_cost_not_zero(kw, prices):
 def test_run_cost():
     priced = entry(input_tokens=1_000_000, output_tokens=0, llm_model="claude-sonnet-5-5")
     no_llm = entry(step=2, agent="orchestrator")
-    assert run_cost([priced, no_llm], PRICES) == 3.0
+    assert run_cost([priced, no_llm], PRICES) == 2.0
     assert run_cost([priced, entry(step=3, input_tokens=5, output_tokens=5, llm_model="x")], PRICES) is None
 
 
@@ -366,8 +402,10 @@ def test_token_usage_keeps_the_cache_breakdown(details, reads, writes):
 
 
 def test_price_table_shape_in_settings(monkeypatch):
-    monkeypatch.setenv("FLOW_LLM_PRICES", '{"claude-sonnet-5-5": {"input_usd_per_mtok": 3, "output_usd_per_mtok": 15}}')
-    assert load_settings().llm_prices == {"claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=3, output_usd_per_mtok=15)}
+    monkeypatch.setenv("FLOW_LLM_PRICES", '{"claude-sonnet-5-5": {"input_usd_per_mtok": 2, "output_usd_per_mtok": 10}}')
+    # _env_file=None: ignore the developer's real .env, whose own FLOW_LLM_PRICES would be merged into the result
+    assert load_settings(_env_file=None).llm_prices == {
+        "claude-sonnet-5-5": ModelPrice(input_usd_per_mtok=2, output_usd_per_mtok=10)}
 
 
 def test_history_entry_round_trip():
@@ -378,7 +416,7 @@ def test_history_entry_round_trip():
 # ---------------------------------------------------------------- shared Agent 4 / Agent 5 results
 
 
-PROFILES = {"ok_600": StationProfile(**PROFILE), "ok_3000": StationProfile(station_type="dc_fast", ports=20,
+PROFILES = {"ok_600": StationProfile(**PROFILE), "ok_2400": StationProfile(station_type="dc_fast", ports=16,
                                                                          kw_per_port=150)}
 
 
@@ -408,7 +446,7 @@ def ev(req):
 # ---------------------------------------------------------------- the final output (§4.6)
 
 
-STOP_CONTEXT = dict(detail="something specific", station_type="level2_home", phases=1, bus="26", limit="Agent 3 reruns (1)",
+STOP_CONTEXT = dict(detail="something specific", bus="26", limit="Agent 3 reruns (1)",
                     last_failure=describe_failure("agent4", "blocked", "C09: with_charger max V 1.06 > 1.05"))
 
 
@@ -420,6 +458,43 @@ def test_every_stop_reason_has_a_message(stop_reason):
                                                           "interpretation_failed", "grid_study_failed") else "stopped")
     assert out.verdict_source is None and out.notices == ["not_reviewed"] and out.run_folder == f"{RUN_ID}/"
     assert set(USER_MESSAGES) == set(typing.get_args(StopReason))
+
+
+def test_connection_summary_from_the_plan():
+    from agent1.final_output import connection_summary
+    gr = load_grid_result("ok_600")
+    assert connection_summary(gr) == ("Bus 60 (feeder bus, 4.16 kV): new 750 kVA transformer ev_tx_60 (4.16 to 0.48 kV, "
+                                      "5.75% impedance) to new building bus ev_bldg_60; one three-phase 600 kW load.")
+    plan = gr.run_facts.connection.model_dump()
+    plan.update(action="direct", chosen_bus="b208", chosen_bus_level="low_voltage", chosen_bus_kv_ll=0.208,
+                building_bus="b208", building_bus_kv_ll=0.208, transformers=[], new_buses={},
+                loads=[dict(name="x_ab", bus1="b208.1.2", phases=1, kv=0.208, kw=14.0, pair="A-B", ports=2),
+                       dict(name="x_bc", bus1="b208.2.3", phases=1, kv=0.208, kw=7.0, pair="B-C", ports=1)])
+    from agent3.models import ConnectionPlan
+    direct = gr.model_copy(update={"run_facts": gr.run_facts.model_copy(
+        update={"connection": ConnectionPlan.model_validate(plan)})})
+    assert connection_summary(direct) == ("Bus b208 (low-voltage bus, 0.208 kV): connected directly (it is the building "
+                                          "bus, 0.208 kV); loads on wire pairs A-B 14 kW (2 ports), B-C 7 kW (1 port).")
+    assert connection_summary(None) is None
+    no_plan = gr.model_copy(update={"run_facts": gr.run_facts.model_copy(update={"connection": None})})
+    assert connection_summary(no_plan) is None
+
+
+def test_final_output_carries_the_intake_notice_and_the_connection():
+    out = build_final_output(run_id=RUN_ID, steps=3, stop_reason="phase_mismatch", bus="26", detail="x",
+                             extra_notices=("level2_power_above_208v",), connection_summary="Bus 26 ...")
+    assert out.notices == ["not_reviewed", "level2_power_above_208v"] and out.connection_summary == "Bus 26 ..."
+    assert FinalOutput.model_validate_json(out.model_dump_json()) == out
+
+
+@pytest.mark.parametrize("stop_reason,phrase", [
+    ("multiple_service_transformers", "The tool won't choose a building for you"),
+    ("bus_level_not_supported", "can't be connected at bus '26'"),
+    ("station_too_large", "too large to study as one site"),
+])
+def test_new_stop_messages(stop_reason, phrase):
+    out = build_final_output(run_id=RUN_ID, steps=2, stop_reason=stop_reason, bus="26", detail="the reason")
+    assert phrase in out.user_message and "the reason" in out.user_message and out.run_status == "stopped"
 
 
 def test_charger_not_converged_states_no_cause():
@@ -452,13 +527,13 @@ def test_notices_needs_review(runs):
 
 
 def test_rule_assigned_verdict(runs):
-    failed = interpret(runs, "ok_3000", [RuntimeError("down")] * 3)
+    failed = interpret(runs, "ok_2400", [RuntimeError("down")] * 3)
     assignment = rule_assignment(failed.failure.fired_rules)
     out = build_final_output(run_id=RUN_ID, steps=7, interpretation=failed,
-                             check_result=runs["ok_3000"].check_result, assignment=assignment)
+                             check_result=runs["ok_2400"].check_result, assignment=assignment)
     assert out.run_status == "completed" and out.verdict_source == "rule_assigned"
     assert (out.assigned_verdict, out.assigned_confidence) == ("bad", "low")
-    assert out.assigned_reason.startswith("V-A1: 9 new overvoltage(s)")
+    assert out.assigned_reason.startswith("V-A1: 1 new undervoltage(s)")
     assert out.interpretation == failed and "rule_assigned_verdict" in out.notices
 
 
@@ -477,12 +552,12 @@ def test_final_output_rejects_inconsistent_envelopes():
 
 
 def test_guidance_for_a_forbidden_verdict(runs):
-    req = runs["ok_3000"]
-    forbidden = {**valid_3000(ev(req)), "verdict": "good"}
-    failed = interpret(runs, "ok_3000", [forbidden] * 3)
+    req = runs["ok_2400"]
+    forbidden = {**valid_2400(ev(req)), "verdict": "good"}
+    failed = interpret(runs, "ok_2400", [forbidden] * 3)
     assert failed.failure.failure_type == "output" and failed_check_codes(failed, req) == ["1"]
     note = guidance_for(failed, req)
-    assert note.startswith("Your verdict 'good' isn't allowed: rule V-A1 fired (9 new overvoltage(s); worst at ")
+    assert note.startswith("Your verdict 'good' isn't allowed: rule V-A1 fired (1 new undervoltage(s); worst at ")
     assert note.endswith("Choose marginal or bad, and explain why.")
     found: set = set()
     _walk_numbers(note, found)
@@ -497,15 +572,15 @@ def test_guidance_for_a_forbidden_confidence(runs):
 
 @pytest.mark.parametrize("breaks,codes,phrase", [
     (lambda s: {**s, "limiting_factor": None}, ["2"], "A bad verdict needs a limiting factor"),
-    (lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "element": "150r"}}, ["3"], "isn't in the data"),
-    (lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "x", "value": 1.0562}]}]}, ["4"], "every digit"),
-    (lambda s: {**s, "required_statements": []}, ["5"], "R-B2, R-B4, R-LIM"),
+    (lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "element": "ev_bldg_60"}}, ["3"], "isn't in the data"),
+    (lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "x", "value": 0.9491}]}]}, ["4"], "every digit"),
+    (lambda s: {**s, "required_statements": []}, ["5"], "R-B2, R-B4, R-TX, R-LIM"),
     (lambda s: {**s, "points": []}, ["6", "9"], "at least one point"),
     (lambda s: {"verdict": "bad"}, ["schema"], "required format"),
 ])
 def test_guidance_templates(breaks, codes, phrase, runs):
-    req = runs["ok_3000"]
-    failed = interpret(runs, "ok_3000", [breaks(valid_3000(ev(req)))] * 3)
+    req = runs["ok_2400"]
+    failed = interpret(runs, "ok_2400", [breaks(valid_2400(ev(req)))] * 3)
     assert failed_check_codes(failed, req) == codes
     assert phrase in guidance_for(failed, req)
 
@@ -516,9 +591,9 @@ def test_no_guidance_for_a_service_failure(runs):
 
 
 def test_fallback_with_a_violation_rule(runs):
-    a = rule_assignment(ev(runs["ok_3000"]).fired_rules)                      # V-A1 and C-1 fired
+    a = rule_assignment(ev(runs["ok_2400"]).fired_rules)                      # V-A1 and C-1 fired
     assert a == RuleAssignment(reason=a.reason) and (a.verdict, a.confidence) == ("bad", "low")
-    assert a.reason.startswith("V-A1: 9 new overvoltage(s)") and "C-1" not in a.reason
+    assert a.reason.startswith("V-A1: 1 new undervoltage(s)") and "C-1" not in a.reason
 
 
 def test_no_fallback_without_a_violation_rule(runs):
@@ -538,20 +613,21 @@ def test_multi_model_step_is_priced_per_model_and_summed():
     e = entry(input_tokens=3_000_000, output_tokens=20_000, llm_model="claude-opus-5-5+claude-sonnet-5-5",
               tokens_by_model={"claude-sonnet-5-5": ModelTokens(input_tokens=2_000_000, output_tokens=10_000),
                                "claude-opus-5-5": ModelTokens(input_tokens=1_000_000, output_tokens=10_000)})
-    assert step_cost(e, prices) == (2 * 3.0 + 0.01 * 15.0) + (1 * 15.0 + 0.01 * 75.0)
+    assert step_cost(e, prices) == (2 * 2.0 + 0.01 * 10.0) + (1 * 15.0 + 0.01 * 75.0)
     assert run_cost([e], prices) == step_cost(e, prices)
     assert step_cost(e, PRICES) is None              # claude-opus-5-5 has no price: empty, not a partial sum
 
 
 def test_guardrail_2_finds_numbers_not_in_the_run(runs):
     from agent1.escalation import note_numbers_not_in_run
-    req = runs["ok_3000"]
-    failed = interpret(runs, "ok_3000", [{**valid_3000(ev(req)), "limiting_factor": None}] * 3)
+    req = runs["ok_2400"]
+    failed = interpret(runs, "ok_2400", [{**valid_2400(ev(req)), "limiting_factor": None}] * 3)
     gr = req.grid_result
-    worst = gr.with_charger.v_max_pu
-    assert note_numbers_not_in_run(f"The worst overvoltage is {worst} pu at 150r.2; name it.", failed.failure, gr) == []
-    assert note_numbers_not_in_run("Choose the 9 new overvoltages as the reason.", failed.failure, gr) == []
-    assert note_numbers_not_in_run("The overvoltage is 1.07 pu; use 1.0562.", failed.failure, gr) == [1.0562, 1.07]
+    worst = gr.with_charger.v_min_pu
+    assert note_numbers_not_in_run(f"The worst undervoltage is {worst} pu at ev_bldg_60.1; name it.", failed.failure,
+                                   gr) == []
+    assert note_numbers_not_in_run("Choose the 1 new undervoltage as the reason.", failed.failure, gr) == []
+    assert note_numbers_not_in_run("The undervoltage is 0.9123 pu; use 0.9491.", failed.failure, gr) == [0.9123, 0.9491]
     assert note_numbers_not_in_run("Name the limiting factor.", failed.failure, gr) == []
 
 
