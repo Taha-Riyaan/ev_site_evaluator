@@ -56,6 +56,14 @@ def test_frontend_is_served_from_root():
     assert client.get("/script.js").status_code == 200
 
 
+def test_the_form_offers_only_three_phase_station_types_and_shows_the_new_fields():
+    client = TestClient(api.app)
+    page = client.get("/").text
+    assert 'value="dc_fast"' in page and 'value="level2_commercial"' in page and "level2_home" not in page
+    script = client.get("/script.js").text
+    assert "level2_power_above_208v" in script and "fo.connection_summary" in script
+
+
 def test_a_run_returns_its_final_output_unchanged_with_steps_and_cost(settings, monkeypatch):
     seen = {}
 
@@ -96,6 +104,7 @@ def test_a_missing_price_gives_empty_costs_with_notes(settings, monkeypatch):
     {"station_profile": FORM["station_profile"]},                       # no bus
     {**FORM, "mode": "developer"},                                      # the removed field
     {**FORM, "station_profile": {**FORM["station_profile"], "ports": 0}},
+    {**FORM, "station_profile": {"station_type": "level2_home", "ports": 1, "kw_per_port": 7.2}},   # removed type
 ])
 def test_invalid_forms_are_rejected_before_any_run(form, settings, monkeypatch):
     async def unexpected(*a, **kw):
