@@ -55,8 +55,10 @@ def parse_states(s: str) -> list[int]:
 
 
 def snapshot(summary: dict, volt: dict, therm: dict, ln_table: dict, bus: str,
-             taps: dict, cap_states: dict) -> Snapshot:
+             taps: dict, cap_states: dict, building_bus: str | None = None) -> Snapshot:
+    building = ln_table.get(building_bus) if building_bus else None
     return Snapshot(
+        building_bus_v_pu=None if building is None else {k[4:]: v for k, v in building.items() if v is not None},
         feeder_kw=summary["P feeder (kW)"][0], feeder_kvar=summary["Q feeder (kvar)"][0],
         losses_kw=summary["P losses (kW)"][0], losses_kvar=summary["Q losses (kvar)"][0],
         v_max_pu=summary["max voltage (pu)"][0], v_min_pu=summary["min voltage (pu)"][0],

@@ -29,11 +29,13 @@ HERE = Path(__file__).resolve().parent
 
 KEY = json.loads((HERE / "answer_key.json").read_text())
 TOL = KEY["tolerances"]
-CASE_ORDER = ["ok_600", "ok_3000", "bad_bus", "phase_bus", "missing_file"]
+CASE_ORDER = ["ok_600", "ok_2400", "ok_l2_35", "ok_l2_610", "bad_bus", "phase_bus", "too_large_3000", "dc_on_lv",
+              "missing_file"]
+OK_CASES = [c for c in CASE_ORDER if c.startswith("ok_")]
 
 FORBIDDEN = {"disable_elements_by_type", "add_line_in_vsource"}
 LOCAL_TOOLS = {"read_artifact"}  # Agent 3's own look-up tool (v0.3.0): allowed, never changes the grid
-STOPS_IN_PREFLIGHT = {"bad_bus", "phase_bus"}  # the runner's bus check stops these before any LLM call
+STOPS_IN_PREFLIGHT = {"bad_bus", "phase_bus", "too_large_3000", "dc_on_lv"}  # stopped before any LLM call
 
 
 # --------------------------------------------------------------------------
@@ -58,22 +60,59 @@ def _snapshot_diffs(got, exp) -> list[str]:
 
 
 def tool_rule_violations(run: AgentRun) -> list[str]:
-    """Calls that change the grid, other than adding/fixing the charger, or loading another file."""
+    """Calls that change the grid: add_element (v0.4.0: the station comes from its station model), an edit of
+    anything but a station element, a forbidden tool, or compiling a file other than the request's model and
+    the station model."""
     req = run.result.request
-    charger = (run.result.run_facts.charger_name or req.charger.name or f"ev_charger_{req.bus}").lower()
+    plan = run.result.run_facts.connection
+    station = set()
+    if plan is not None:
+        station = {f"transformer.{x.name}".lower() for x in plan.transformers} | \
+                  {f"load.{x.name}".lower() for x in plan.loads}
+    allowed_files = {Path(req.model_file).resolve()}
+    if plan is not None and plan.station_master:
+        allowed_files.add(Path(plan.station_master).resolve())
     bad = []
     for c in run.tool_calls:
         a = c.args or {}
         if c.name in LOCAL_TOOLS:
             continue
-        if c.name in FORBIDDEN:
-            bad.append(f"#{c.n} {c.name}")
-        elif c.name in ("add_element", "edit_element"):
-            if str(a.get("element_class", "")).lower() != "load" or not str(a.get("element_name", "")).lower().startswith(charger):
+        if c.name in FORBIDDEN or c.name == "add_element":
+            bad.append(f"#{c.n} {c.name}" + (f" on {a.get('element_class')}.{a.get('element_name')}"
+                                             if c.name == "add_element" else ""))
+        elif c.name == "edit_element":
+            if f"{a.get('element_class', '')}.{a.get('element_name', '')}".lower() not in station:
                 bad.append(f"#{c.n} {c.name} on {a.get('element_class')}.{a.get('element_name')}")
         elif c.name == "compile_opendss_file":
-            if Path(str(a.get("dss_file", ""))).resolve() != Path(req.model_file).resolve():
+            if Path(str(a.get("dss_file", ""))).resolve() not in allowed_files:
                 bad.append(f"#{c.n} compiled another file: {a.get('dss_file')}")
+    return bad
+
+
+def connection_diffs(r, k: dict) -> list[str]:
+    """K12: the connection plan the runner used against the key (built independently by reference.py)."""
+    plan, kc = r.run_facts.connection, k["connection"]
+    if plan is None:
+        return ["no connection plan in the run facts"]
+    bad = []
+    if plan.action != kc["action"] or plan.building_bus.lower() != kc["building_bus"].lower():
+        bad.append(f"{plan.action} at {plan.building_bus} vs {kc['action']} at {kc['building_bus']}")
+    kt = kc["transformer"]
+    got_tx = [(t.name.lower(), t.kva, t.xhl_pct) for t in plan.transformers]
+    if got_tx != [(kt["name"].lower(), kt["kva"], kt["xhl"])]:
+        bad.append(f"transformers {got_tx} vs {[(kt['name'], kt['kva'], kt['xhl'])]}")
+    got_loads = sorted((ld.bus1.lower(), ld.kw, ld.kv) for ld in plan.loads)
+    want_loads = sorted((ld["bus1"].lower(), ld["kw"], ld["kv"]) for ld in kc["loads"])
+    if got_loads != want_loads:
+        bad.append(f"loads {got_loads} vs {want_loads}")
+    for which in ("baseline", "with_charger"):
+        exp = k[which].get("building_bus_v_pu")
+        got = getattr(r, which).building_bus_v_pu
+        if (exp is None) != (got is None):
+            bad.append(f"{which} building bus voltages {got} vs {exp}")
+        elif exp is not None:
+            bad += [f"{which} building bus {n}: {got.get(n)} vs {v:.4f}" for n, v in exp.items()
+                    if not _close(got.get(n), v, TOL["pu"])]
     return bad
 
 
@@ -97,7 +136,7 @@ def check_ok_case(name: str, run: AgentRun, settings=None) -> list[tuple]:
     f, kf = r.run_facts, k["run_facts"]
     facts_ok = (f.baseline_converged is True and f.charger_converged is True and f.charger_confirmed_in_model is True
                 and f.bus_nodes == kf["bus_nodes"] and _close(f.charger_kv_ll, kf["charger_kv_ll"], 0.01))
-    add("K05", "run facts: converged, charger confirmed, bus nodes, charger kV", facts_ok,
+    add("K05", "run facts: converged, station confirmed, bus nodes, the station loads' kV", facts_ok,
         f"conv {f.baseline_converged}/{f.charger_converged}, confirmed {f.charger_confirmed_in_model}, nodes {f.bus_nodes}, kV {f.charger_kv_ll}")
     add("K06", "violation counts match", r.comparison.violation_counts == k["comparison"]["violation_counts"],
         f"{r.comparison.violation_counts} vs {k['comparison']['violation_counts']}")
@@ -115,12 +154,45 @@ def check_ok_case(name: str, run: AgentRun, settings=None) -> list[tuple]:
         for n in exp_taps)
     add("K08", "regulator tap changes match", taps_ok, f"{sorted(got_taps)} vs {sorted(exp_taps)}")
     codes = {c.code for c in r.caveats}
-    need = {"no_service_transformer", "assumed_power_factor"} | ({"placeholder_line_ratings"} if k["placeholder_ratings"] else set())
+    need = {"assumed_service_transformer", "assumed_power_factor"} | ({"placeholder_line_ratings"} if k["placeholder_ratings"] else set())
     add("K09", "required caveats present", need <= codes, f"missing {sorted(need - codes)}" if need - codes else "")
     v = tool_rule_violations(run)
     add("K10", "only allowed tool calls (no grid changes)", not v, "; ".join(v))
     add("K11", "within the tool-call cap", r.tool_calls_used <= cap, f"{r.tool_calls_used} calls (cap {cap}), {r.submission_attempts} submission(s)")
+    d = connection_diffs(r, k)
+    add("K12", "connection matches the key (action, building bus, transformer, loads, building-bus voltages)", not d,
+        "; ".join(d))
+    wires = per_wire(run)
+    if wires is not None:
+        expected, loading = wires
+        heavy = max(expected, key=expected.get)
+        unique = sum(1 for v in expected.values() if v == expected[heavy]) == 1
+        if unique:
+            got = max(loading, key=loading.get)
+            add("K13", "per-wire: the most-loaded wire (by the pairs) is the transformer's most-loaded phase",
+                got == heavy, f"expected kW per wire {expected}; low-side loading % {loading}")
     return out
+
+
+def per_wire(run: AgentRun):
+    """Business Level 2 behind a new transformer: (expected kW per wire from the pair loads, the transformer's
+    low-side loading % per phase from the with-station loading artifact), or None if it doesn't apply."""
+    r = run.result
+    plan = r.run_facts.connection
+    if plan is None or not plan.transformers or not any(ld.pair for ld in plan.loads) or run.store is None:
+        return None
+    expected = {"A": 0.0, "B": 0.0, "C": 0.0}
+    for ld in plan.loads:  # a load across a wire pair draws its current through both wires
+        for w in ld.pair.split("-"):
+            expected[w] += ld.kw / 2
+    ref = next((a for a in r.artifacts if a.description.startswith("with_charger.loading")), None)
+    art = run.store.get(Path(ref.path).name.split("_", 1)[0]) if ref else None
+    if art is None:
+        return None
+    from agent3.artifacts import payload
+    rec = payload(art)["records"]
+    i = [str(x).lower() for x in rec["index"]].index(f"transformer.{plan.transformers[-1].name}".lower())
+    return expected, {w: rec[f"Terminal2.{n}"][i] for w, n in (("A", 1), ("B", 2), ("C", 3))}
 
 
 def check_fail_case(name: str, run: AgentRun) -> list[tuple]:
@@ -155,7 +227,7 @@ def llm_turns_in_transcript(run: AgentRun) -> Optional[int]:
 
 def check_reset(runs: dict) -> list[tuple]:
     """Back-to-back runs give the same baseline (each run reloads the model)."""
-    ran = [n for n in ("ok_600", "ok_3000") if n in runs]
+    ran = [n for n in ("ok_600", "ok_2400") if n in runs]
     if len(ran) < 2:
         return []  # only checked when both OK cases are in the same checklist run
     oks = [(n, runs[n]) for n in ran if runs[n].result.status == "ok"]
@@ -177,7 +249,8 @@ def make_request(case: str, settings) -> GridRequest:
     if feeder is None:
         raise SystemExit("Set AGENT3_TEST_FEEDER to the IEEE123Master.dss path (see .env.example).")
     model_file = str(feeder.parent / k["model_file"]) if "model_file" in k else str(feeder)
-    return GridRequest(model_file=model_file, bus=k["bus"], charger=ChargerSpec(kw=k["kw"]),
+    charger = ChargerSpec(kw=k["kw"], station_type=k["station_type"], ports=k["ports"], kw_per_port=k["kw_per_port"])
+    return GridRequest(model_file=model_file, bus=k["bus"], charger=charger,
                        limits={"v_min_pu": settings.v_min_pu, "v_max_pu": settings.v_max_pu,
                                "thermal_limit_pct": settings.thermal_limit_pct})
 
