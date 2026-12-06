@@ -3,7 +3,7 @@
 An agentic tool that evaluates one EV charging site: it checks whether the local distribution grid can take the charger and explains the result. Built on PowerAgent; grid studies go through PowerMCP's OpenDSS tools. Six agents, orchestrated by LangGraph (see `.claude/CLAUDE.md` and `docs/design_decisions.md`).
 
 **Built so far:**
-- **Agent 3 (Grid Agent), procedure v0.3.4.** Code first checks the bus (it exists and is three-phase) in the run's PowerMCP session, before any LLM call; then an LLM-led agent runs a baseline-versus-charger study on an OpenDSS feeder through PowerMCP and returns a validated `GridResult`; code computes the comparison. The design and every decision are recorded in `docs/agent3_record.md`.
+- **Agent 3 (Grid Agent), procedure v0.4.0.** Code first checks the bus and builds the connection plan (how the station connects: directly, through an existing transformer or through a new one) in the run's PowerMCP session, before any LLM call; then an LLM-led agent runs a baseline-versus-station study on an OpenDSS feeder through PowerMCP and returns a validated `GridResult`; code computes the comparison. The design and every decision are recorded in `docs/agent3_record.md`.
 - **Agent 4 (Result Checker), v0.1.0.** Code checks plus one LLM review of whether Agent 3's numbers are believable; returns a `CheckResult` (`docs/agent_contracts/agent4_result_checker.md`). Tested offline.
 - **Agent 5 (Interpreter), v0.1.0.** Code rules out verdicts the rubric forbids; the LLM picks the verdict and confidence and explains them; code checks every answer. Returns an `InterpretationResult` (`docs/agent_contracts/agent5_interpreter.md`). Tested offline.
 - **Orchestrator (Agent 1).** Intake (the form takes the bus and, optionally, the feeder; there is no separate site resolver), the routing table, limits, history and cost, the final output and the Agent 5 escalation, wired into a LangGraph graph with SQLite checkpointing (`docs/agent_contracts/agent1_orchestrator.md`). Tested offline with stand-in agents; run it with `python -m agent1.run` (below).
@@ -12,9 +12,10 @@ An agentic tool that evaluates one EV charging site: it checks whether the local
 | File | What it is |
 |---|---|
 | `config.py` | Shared settings (`FLOW_` prefix) and `.env` loading. Nothing machine-specific is hard-coded |
+| `derived_models.py` | Where generated model files go: a `_derived` folder next to each feeder's master, reached by relative Redirects |
 | `mcp_stdio_filter.py` | Keeps OpenDSS's plain-text prints off the MCP channel (they crash the client otherwise) |
 | `station.py` | The shared `StationProfile` (used by Agents 4 and 5 and the Orchestrator); `total_kw` and `phases` are derived |
-| `fixtures/` | Shared test fixtures: frozen ok_600 / ok_3000 `GridResult`s, made by `python -m fixtures.make_grid_results` (stand-in, free) |
+| `fixtures/` | Shared test fixtures: frozen ok_600 / ok_2400 `GridResult`s, made by `python -m fixtures.make_grid_results` (stand-in, free) |
 | `pyproject.toml` | The project's Python environment: dependencies (`dev` extra adds pytest) and packaging |
 | `.env.example` | Every setting, with the `FLOW_` / `AGENT3_` names |
 | `docs/` | Read-only copies of the design records |
@@ -23,9 +24,10 @@ An agentic tool that evaluates one EV charging site: it checks whether the local
 | `agent3/models.py` | Pydantic input and output models: `GridRequest`, `AgentSubmission`, `GridResult` |
 | `agent3/settings.py` | Agent 3's own settings (`AGENT3_` prefix) on top of the shared ones |
 | `agent3/runner.py` | The plain loop: `submit_result`, the 3-attempt counter, one reminder, the 40-call cap, preflight, one stateful PowerMCP session |
+| `agent3/connection.py` | The connection plan (bus rule, transformer sizing, wire pairs) and the station model with its integrity checks |
 | `agent3/compare.py` | Computes the comparison (changes, labels, counts, worst-10 table) from the two snapshots the LLM submits |
 | `agent3/run_case.py` | Runs one case from the command line |
-| `agent3/testing/checklist.py` | The test checklist: 5 cases plus the reset check, scored against `answer_key.json` |
+| `agent3/testing/checklist.py` | The test checklist: 9 cases plus the reset check, scored against `answer_key.json` |
 | `agent3/testing/answer_key.json` | Expected results under the prototype settings, from `reference.py` |
 | `agent3/testing/reference.py` | Generates the answer key by calling PowerMCP's functions directly (no LLM) |
 | `agent3/testing/test_runner.py` | Offline tests: loop rules, preflight, Anthropic request format, and the checklist catching bad results |
@@ -44,7 +46,7 @@ An agentic tool that evaluates one EV charging site: it checks whether the local
 | `agent5/testing/` | Agent 5's offline tests and the scripted LLM stand-in |
 | `agent1/models.py` | Orchestrator models: `EvaluationRequest` (the form), `Counters`, `HistoryEntry`, `RuleAssignment`, `FinalOutput` |
 | `agent1/settings.py` | Orchestrator settings (`AGENT1_` prefix): the limits (Agent 3 reruns 1, Agent 5 reruns 2, reroutes 3) |
-| `agent1/intake.py` | Form validation, the three-phase check, the default feeder, and the requests for Agents 2 and 3 |
+| `agent1/intake.py` | Form validation, the Level 2 power warning, the default feeder, and the request for Agent 3 |
 | `agent1/routing.py` | The routing table as data (one rule per row of contract §2.4, each with an ID) and `lookup` |
 | `agent1/limits.py`, `agent1/history.py` | Counting reruns and reroutes against the limits; cost from tokens and the price table |
 | `agent1/final_output.py`, `agent1/escalation.py` | The final output envelope and its user messages; Agent 5 guidance templates and the rule-assigned fallback |
@@ -77,11 +79,11 @@ Run these **from the repo root** with the project's `.venv` active.
 | Command | What it does | Cost |
 |---|---|---|
 | `python -m pytest agent3/testing/test_runner.py -q` | Agent 3 runner and preflight offline tests (72) | free |
-| `python -m pytest -q` | All offline tests (553: Orchestrator 185, Agent 3 194, Agent 4 81, Agent 5 80, fixtures 4, web API 9) | free |
+| `python -m pytest -q` | All offline tests (710) | free |
 | `python -m agent3.testing.checklist --mode standin` | Full checklist with the scripted stand-in; tests the plumbing on your machine | free |
 | `python -m agent3.run_case --bus 60 --kw 600 --standin` | One run with the stand-in | free |
 | `python -m agent3.testing.checklist --mode live --cases ok_600` | One real run with Claude | ~$1.2–1.4 |
-| `python -m agent3.testing.checklist --mode live` | All 5 cases plus the reset check with Claude | ~$6–7 |
+| `python -m agent3.testing.checklist --mode live` | All 9 cases plus the reset check with Claude (4 stop before any LLM call) | not yet measured |
 | `python -m agent3.run_case --bus 60 --kw 600` | One run; prints a summary and the run folder | ~$1.2–1.4 |
 
 Each run writes `<run_id>/agent3/transcript.jsonl` (every model turn and tool call); `run_case` also writes `result.json` there. Where runs go:

@@ -70,7 +70,7 @@ def test_calculated_numbers_in_sentences_are_listed(tmp_path):
     loading = next(t.loading_pct for t in gr.with_charger.thermal_violations if t.element == "line.l115")
     delta_losses_kvar = build_relative_facts(gr).delta_losses_kvar
     answer = {**valid_600(rules_for("ok_600")),
-              "summary": f"line.l115 went to {round(loading, 1)}%, a rise of about 21 points; minimum 0.9706 pu.",
+              "summary": f"line.l115 went to {round(loading, 1)}%, a rise of about 21 points; minimum 0.9678 pu.",
               "relative_summary": f"Losses changed by {delta_losses_kvar} kvar."}
     r = asyncio.run(run_interpreter(req, runs_root=tmp_path, settings=load_agent5_settings(),
                                     llm=ScriptedInterpreter([answer])))
@@ -80,36 +80,36 @@ def test_calculated_numbers_in_sentences_are_listed(tmp_path):
 # ---------------------------------------------------------------- a GridResult JSON file as the source
 
 
-P3000 = ["--station-type", "dc_fast", "--ports", "20", "--kw-per-port", "150"]
+P2400 = ["--station-type", "dc_fast", "--ports", "16", "--kw-per-port", "150"]
 
 
-@pytest.mark.parametrize("path", ["fixtures/grid_results/ok_3000.json", "fixtures/grid_results/ok_3000"])
+@pytest.mark.parametrize("path", ["fixtures/grid_results/ok_2400.json", "fixtures/grid_results/ok_2400"])
 def test_recheck_a_grid_file_standin(path, tmp_path, capsys):
     settings = load_settings(runs_dir=tmp_path / "runs")
-    assert main(["--grid-file", path, *P3000, "--standin"], settings=settings) == 0
+    assert main(["--grid-file", path, *P2400, "--standin"], settings=settings) == 0
     out = capsys.readouterr().out
-    assert out.startswith("Recheck of file_ok_3000 -> ")
-    assert "Rules fired: V-A1 (rules out good): 9 new overvoltage(s)" in out and "C-1 (rules out high)" in out
+    assert out.startswith("Recheck of file_ok_2400 -> ")
+    assert "Rules fired: V-A1 (rules out good): 1 new undervoltage(s)" in out and "C-1 (rules out high)" in out
     assert "Allowed: verdict marginal, bad; confidence limited, low" in out
     assert "Verdict: bad   Confidence: limited" in out and "C10 skipped" in out
-    [new] = list((tmp_path / "runs" / "tests" / "recheck_file_ok_3000").iterdir())
+    [new] = list((tmp_path / "runs" / "tests" / "recheck_file_ok_2400").iterdir())
     assert sorted(p.name for p in new.iterdir()) == ["agent4", "agent5", "recheck.json"]
 
 
 def test_grid_file_needs_a_matching_station_profile(tmp_path):
     settings = load_settings(runs_dir=tmp_path / "runs")
     with pytest.raises(SystemExit, match="needs the station profile"):
-        main(["--grid-file", "fixtures/grid_results/ok_3000.json", "--standin"], settings=settings)
-    with pytest.raises(SystemExit, match=r"total_kw \(600.0\) doesn't match the charger kW in the GridResult \(3000.0\)"):
-        main(["--grid-file", "fixtures/grid_results/ok_3000.json", "--station-type", "dc_fast", "--ports", "4",
+        main(["--grid-file", "fixtures/grid_results/ok_2400.json", "--standin"], settings=settings)
+    with pytest.raises(SystemExit, match=r"total_kw \(600.0\) doesn't match the charger kW in the GridResult \(2400.0\)"):
+        main(["--grid-file", "fixtures/grid_results/ok_2400.json", "--station-type", "dc_fast", "--ports", "4",
               "--kw-per-port", "150", "--standin"], settings=settings)
 
 
 def test_grid_file_errors(tmp_path):
     settings = load_settings(runs_dir=tmp_path / "runs")
     with pytest.raises(SystemExit, match="not found"):
-        main(["--grid-file", "fixtures/grid_results/nope", *P3000, "--standin"], settings=settings)
+        main(["--grid-file", "fixtures/grid_results/nope", *P2400, "--standin"], settings=settings)
     with pytest.raises(SystemExit):                        # neither a run ID nor a file (argparse error)
-        main([*P3000, "--standin"], settings=settings)
+        main([*P2400, "--standin"], settings=settings)
     with pytest.raises(SystemExit):                        # both
-        main([SOURCE, "--grid-file", "fixtures/grid_results/ok_3000.json", *P3000], settings=settings)
+        main([SOURCE, "--grid-file", "fixtures/grid_results/ok_2400.json", *P2400], settings=settings)

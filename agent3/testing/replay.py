@@ -2,12 +2,14 @@
 
 `ReplayServer(folder).tools()` gives fake LangChain-style tools that answer each call with
 the recorded text for the same tool, the same element (element_class / element_name) and
-the same model phase (unsolved, baseline solved, charger added, with charger solved). So
+the same model phase (unsolved, baseline solved, station added, with the station solved). So
 the runner, the wrapper, the stand-in, the pointer checks and extraction can all run on
 real tool output with no server and no LLM.
 
-The recordings come from `python -m agent3.testing.dump_tool_outputs --kw <kW> --out ...`
-(bus 60 of the IEEE 123-bus feeder, charger ev_charger_60).
+The recordings come from `python -m agent3.testing.dump_tool_outputs --case <name> --out ... --scrub`
+(the IEEE 123-bus feeder; v0.4.0 cases: dc600, dc2400, l2_35, l2_610). Each folder also holds plan.json:
+the connection plan and the station model's text, which `station_model()` turns back into what the
+runner's preflight hands run_loop.
 """
 
 from __future__ import annotations
@@ -19,8 +21,17 @@ HERE = Path(__file__).resolve().parent
 TOOL_OUTPUTS = HERE / "fixtures" / "tool_outputs"
 
 
-def dump_folder(kw: int) -> Path:
-    return TOOL_OUTPUTS / f"kw{kw}"
+def dump_folder(name: str) -> Path:
+    return TOOL_OUTPUTS / name
+
+
+def station_model(folder: Path):
+    """The StationModel the runner would pass for this recording. Its master_text is left empty and its hashes
+    None: the station model and the feeder's files aren't on this machine, so checks (a) and (b) are skipped."""
+    from agent3.connection import StationModel
+    from agent3.models import ConnectionPlan
+    saved = json.loads((Path(folder) / "plan.json").read_text(encoding="utf-8"))
+    return StationModel(plan=ConnectionPlan.model_validate(saved["plan"]), master_text="", hashes=None)
 
 
 def _key(args: dict) -> tuple:
@@ -28,10 +39,10 @@ def _key(args: dict) -> tuple:
     return (str(a.get("element_class", "")).lower(), str(a.get("element_name", "")).lower())
 
 
-def _next_phase(phase: str, tool: str, text: str) -> str:
-    if tool == "compile_opendss_file":
-        return "unsolved"
-    if tool == "add_element":
+def _next_phase(phase: str, tool: str, text: str, args: dict | None = None) -> str:
+    if tool == "compile_opendss_file":  # the station model (v0.4.0) holds the station: the 'added' phase
+        return "added" if "__station_" in str((args or {}).get("dss_file", "")) else "unsolved"
+    if tool in ("add_element", "edit_element"):
         return "added"
     if tool == "solve_snapshot":
         return "with" if phase == "added" else "base"
@@ -60,7 +71,7 @@ class ReplayServer:
             text = next(self.folder.glob(f"{e['call']:03d}_*.txt")).read_text(encoding="utf-8")
             self.table[(e["tool"], _key(e["args"]), phase)] = text
             self.by_tool[(e["tool"], _key(e["args"]))] = text  # latest, as a fallback
-            phase = _next_phase(phase, e["tool"], text)
+            phase = _next_phase(phase, e["tool"], text, e["args"])
         self.phase = "unsolved"
         self.calls: list[tuple[str, dict]] = []
 
@@ -74,7 +85,7 @@ class ReplayServer:
                 or self.by_tool.get((tool, _key(args))))
         if text is None:
             text = json.dumps({"success": False, "error": f"replay: no recorded output for {tool} {args}"})
-        self.phase = _next_phase(self.phase, tool, text)
+        self.phase = _next_phase(self.phase, tool, text, args)
         return text
 
     def tools(self) -> list:

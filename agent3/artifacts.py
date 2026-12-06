@@ -9,21 +9,24 @@ The state machine follows what the model is in, so code can check that every rea
 was taken in the right state (baseline vs with charger) and from the right solve:
 
     start                                          -> not loaded
-    compile_opendss_file succeeds                  -> loaded, not solved (charger flag cleared)
+    compile_opendss_file succeeds, any other file  -> loaded, not solved (charger flag cleared)
+    compile_opendss_file succeeds, station model   -> charger added, not solved (v0.4.0: the station is in it)
     solve_snapshot converged, no charger added     -> baseline, solved (solve #k)
     solve_snapshot converged after a charger add   -> with charger, solved (solve #k)
     solve_snapshot not converged, or call failed   -> <baseline / with charger>, solve failed
-    add_element(load) or edit_element succeeds     -> charger added, not solved
+    add_element(load/transformer) or edit_element  -> charger added, not solved
     any other call                                 -> no change
 
-Each artifact records the state the model is in once the call has run (for a solve,
-the state that solve produced; for a reading, the state it was read in).
+"Charger" in the states means the whole station (its transformer(s) and loads). Each artifact records
+the state the model is in once the call has run (for a solve, the state that solve produced; for a
+reading, the state it was read in), and the model file of the last successful compile (`model_file`).
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,18 +85,30 @@ def payload(art: dict) -> Any:
 # --------------------------------------------------------------------------
 
 
+def same_file(a, b) -> bool:
+    """Two paths name the same file (case-insensitive on Windows, relative paths resolved)."""
+    if a is None or b is None:
+        return False
+    return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+
+
 @dataclass
 class ModelState:
+    station_master: Optional[str] = None  # the station model's path (v0.4.0): compiling it adds the station
     state: str = NOT_LOADED
     charger: bool = False                 # a charger was added since the last compile
     solves: int = 0                       # solve_snapshot calls so far in this run
     solve_no: Optional[int] = None        # the solve the current state comes from
     solve_detail: str = ""                # "converged", "not converged" or "call failed"
+    model_file: Optional[str] = None      # dss_file of the last successful compile
 
     def update(self, tool: str, args: dict, ok: bool, obj: Any) -> None:
         if tool == "compile_opendss_file":
             if ok:
-                self.state, self.charger, self.solve_no, self.solve_detail = LOADED, False, None, ""
+                self.model_file = str((args or {}).get("dss_file", ""))
+                station = same_file(self.model_file, self.station_master)
+                self.state, self.charger = (CHARGER_ADDED, True) if station else (LOADED, False)
+                self.solve_no, self.solve_detail = None, ""
         elif tool == "solve_snapshot":
             self.solves += 1
             self.solve_no = self.solves
@@ -103,7 +118,8 @@ class ModelState:
             self.state = f"{phase}, solved" if converged else f"{phase}, solve failed"
             self.solve_detail = "converged" if converged else ("not converged" if ok else "call failed")
         elif ok and (tool == "edit_element" or
-                     (tool == "add_element" and str((args or {}).get("element_class", "")).lower() == "load")):
+                     (tool == "add_element" and
+                      str((args or {}).get("element_class", "")).lower() in ("load", "transformer"))):
             self.charger, self.state, self.solve_no, self.solve_detail = True, CHARGER_ADDED, None, ""
 
     def label(self) -> str:
@@ -133,9 +149,13 @@ class ArtifactStore:
 
     run_dir: Optional[Path] = None
     ref_base: Optional[Path] = None
+    station_master: Optional[str] = None   # v0.4.0: compiling this file adds the station
     artifacts: dict[str, dict] = field(default_factory=dict)
     model: ModelState = field(default_factory=ModelState)
     labels: dict[str, str] = field(default_factory=dict)   # id -> state label at the time (for headers)
+
+    def __post_init__(self):
+        self.model.station_master = self.station_master
 
     def file_name(self, art: dict) -> str:
         return f"{art['id']}_{art['tool']}.json"
@@ -164,7 +184,7 @@ class ArtifactStore:
         art = {
             "id": artifact_id(call_no), "call_no": call_no, "tool": tool, "args": args or {},
             "ok": ok, "state": m.state, "solve_no": m.solve_no if in_solve_state else None,
-            "result_chars": len(text), "result_text": text,
+            "model_file": m.model_file, "result_chars": len(text), "result_text": text,
         }
         self.artifacts[art["id"]] = art
         self.labels[art["id"]] = m.label()

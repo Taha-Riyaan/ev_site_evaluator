@@ -9,6 +9,8 @@ const NOTICES = {
   not_reviewed: "Not checked by a reviewer agent (Agent 6 isn't built yet).",
   needs_review: "The result checker flagged these numbers for review.",
   rule_assigned_verdict: "The verdict was assigned by the rules, not by the interpreter.",
+  level2_power_above_208v: "kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = 16.64 kW). "
+    + "The study used the kW entered.",
 };
 
 function el(tag, className, ...children) {
@@ -88,9 +90,14 @@ function runBlock(run) {
   if (fo) {
     block.append(el("p", "status", `Run ${run.run_id}: ${fo.run_status.toUpperCase()}`));
     if (fo.needs_review) block.append(el("p", "warning", "The result checker flagged these numbers for review."));
+    if (fo.notices.includes("level2_power_above_208v")) {
+      block.append(el("p", "warning", NOTICES.level2_power_above_208v));
+    }
+    if (fo.connection_summary) block.append(el("p", "muted", `Connection: ${fo.connection_summary}`));
     block.append(verdictBlock(fo));
-    if (fo.notices.length) {
-      block.append(el("ul", "notices", ...fo.notices.map((n) => el("li", null, NOTICES[n] ?? n))));
+    const listed = fo.notices.filter((n) => n !== "level2_power_above_208v");  // shown as a warning above
+    if (listed.length) {
+      block.append(el("ul", "notices", ...listed.map((n) => el("li", null, NOTICES[n] ?? n))));
     }
   }
   if (run.steps.length) {

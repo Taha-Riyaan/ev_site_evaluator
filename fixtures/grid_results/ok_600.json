@@ -3,14 +3,14 @@
   "failed_stage": null,
   "reason": null,
   "run_facts": {
-    "procedure_version": "0.3.4",
+    "procedure_version": "0.4.0",
     "bus_nodes": [
       1,
       2,
       3
     ],
     "bus_kv_base_ln": 2.4017771198288433,
-    "charger_kv_ll": 4.16,
+    "charger_kv_ll": 0.48,
     "charger_name": "ev_charger_60",
     "control_mode": "Static",
     "baseline_max_iterations": 15,
@@ -20,6 +20,51 @@
     "baseline_converged": true,
     "charger_converged": true,
     "charger_confirmed_in_model": true,
+    "connection": {
+      "chosen_bus": "60",
+      "chosen_bus_kv_ll": 4.16,
+      "chosen_bus_level": "feeder",
+      "action": "new_transformer",
+      "building_bus": "ev_bldg_60",
+      "building_bus_kv_ll": 0.48,
+      "existing_transformer": null,
+      "transformers": [
+        {
+          "name": "ev_tx_60",
+          "role": "feeder_to_building",
+          "phases": 3,
+          "windings": 2,
+          "hv_bus": "60",
+          "lv_bus": "ev_bldg_60",
+          "kv_hv_ll": 4.16,
+          "kv_lv_ll": 0.48,
+          "kva": 750.0,
+          "xhl_pct": 5.75,
+          "connection": "OpenDSS default",
+          "size_basis": "Con Edison EO-6229 (Rev 8, 2023) §4.8.6.1 standard pad-mounted sizes",
+          "impedance_basis": "Con Edison EO-5015 (Rev 23, 2022) Appendix D, top of every range (5.75%)"
+        }
+      ],
+      "loads": [
+        {
+          "name": "ev_charger_60",
+          "bus1": "ev_bldg_60.1.2.3",
+          "phases": 3,
+          "kv": 0.48,
+          "kw": 600.0,
+          "pf": 1.0,
+          "model": 1,
+          "status": "fixed",
+          "pair": null,
+          "ports": 4
+        }
+      ],
+      "new_buses": {
+        "ev_bldg_60": 0.48
+      },
+      "names_changed": [],
+      "station_master": "IEEE123Master__station_93c4cad987f5.dss"
+    },
     "recovery_actions": []
   },
   "baseline": {
@@ -34,6 +79,7 @@
       "2": 1.0200337101070325,
       "3": 0.9988839974218265
     },
+    "building_bus_v_pu": null,
     "voltage_violations": [],
     "voltage_not_assessed": [],
     "thermal_violations": [
@@ -83,51 +129,56 @@
     }
   },
   "with_charger": {
-    "feeder_kw": 4238.630922048415,
-    "feeder_kvar": 1388.5112072487934,
-    "losses_kw": 131.01855227765566,
-    "losses_kvar": 265.02556463361776,
-    "v_max_pu": 1.0436216338949313,
-    "v_min_pu": 0.9705541531027979,
+    "feeder_kw": 4244.277896986727,
+    "feeder_kvar": 1411.0236493273621,
+    "losses_kw": 133.6672724901463,
+    "losses_kvar": 294.72624099537376,
+    "v_max_pu": 1.0497224087877148,
+    "v_min_pu": 0.9678007627272887,
     "charger_bus_v_pu": {
-      "1": 0.9729256117590598,
-      "2": 1.0139405535721229,
-      "3": 0.9928605693709043
+      "1": 0.9722701571467551,
+      "2": 1.0136012683457032,
+      "3": 0.9923220599361428
+    },
+    "building_bus_v_pu": {
+      "1": 0.9678007627272887,
+      "2": 1.0094062160048776,
+      "3": 0.987990983806823
     },
     "voltage_violations": [],
     "voltage_not_assessed": [],
     "thermal_violations": [
       {
         "element": "line.l115",
-        "loading_pct": 178.88875483436252
+        "loading_pct": 179.40121296345873
       },
       {
         "element": "line.l3",
-        "loading_pct": 174.3782605929775
+        "loading_pct": 174.88802387473436
       },
       {
         "element": "line.l7",
-        "loading_pct": 172.10370516130337
+        "loading_pct": 172.61182010532738
       },
       {
         "element": "line.l10",
-        "loading_pct": 160.6054877683592
+        "loading_pct": 161.10599230511977
       },
       {
         "element": "line.l52",
-        "loading_pct": 100.59058087246993
+        "loading_pct": 100.99809238884015
       },
       {
         "element": "line.l116",
-        "loading_pct": 105.09355502817857
+        "loading_pct": 105.51274374311565
       },
       {
         "element": "line.sw1",
-        "loading_pct": 178.88860154656697
+        "loading_pct": 179.4010583249222
       },
       {
         "element": "line.sw2",
-        "loading_pct": 105.09345112535762
+        "loading_pct": 105.51263768636862
       }
     ],
     "regulator_taps": {
@@ -135,9 +186,9 @@
       "reg2a": 1.0,
       "reg3a": 1.0125,
       "reg3c": 1.0,
-      "reg4a": 1.0625,
-      "reg4b": 1.025,
-      "reg4c": 1.0375
+      "reg4a": 1.06875,
+      "reg4b": 1.03125,
+      "reg4c": 1.04375
     },
     "capacitor_states": {
       "c83": [
@@ -155,9 +206,9 @@
     }
   },
   "largest_voltage_drop": {
-    "node": "83.1",
-    "baseline_pu": 1.047817713076082,
-    "with_charger_pu": 1.0384391091423202
+    "node": "63.1",
+    "baseline_pu": 0.9802197740711867,
+    "with_charger_pu": 0.9708896184382559
   },
   "caveats": [
     {
@@ -167,8 +218,8 @@
       "llm_note": null
     },
     {
-      "code": "no_service_transformer",
-      "detail": "The charger is modelled directly on bus 60 (no service transformer).",
+      "code": "assumed_service_transformer",
+      "detail": "The station connects through transformer ev_tx_60, added by the study with assumed specs (pad-mounted, from the feeder bus to a new building bus): 750.0 kVA, 4.16 kV to 0.48 kV line-to-line, 5.75% impedance (XHL; resistance at the OpenDSS default), winding connection [wye, wye, ] (OpenDSS default, read back in A025). Size: Con Edison EO-6229 (Rev 8, 2023) §4.8.6.1 standard pad-mounted sizes. Impedance: Con Edison EO-5015 (Rev 23, 2022) Appendix D, top of every range (5.75%).",
       "source": "code",
       "llm_note": null
     },
@@ -286,19 +337,19 @@
       "path": "agent3/artifacts/A023_get_current_loading_percent_records.json",
       "kind": "json",
       "description": "with_charger.loading: get_current_loading_percent_records(), state 'with charger, solved (solve #2, converged)'",
-      "rows": 138
+      "rows": 139
     },
     {
       "path": "agent3/artifacts/A024_get_voltage_mag_ln_nodes_records.json",
       "kind": "json",
       "description": "with_charger.voltages: get_voltage_mag_ln_nodes_records(), state 'with charger, solved (solve #2, converged)'",
-      "rows": 278
+      "rows": 281
     },
     {
       "path": "agent3/artifacts/A025_get_transformers_records.json",
       "kind": "json",
       "description": "with_charger.transformers: get_transformers_records(), state 'with charger, solved (solve #2, converged)'",
-      "rows": 8
+      "rows": 9
     },
     {
       "path": "agent3/artifacts/A026_get_element_data.json",
@@ -325,28 +376,54 @@
       "rows": 1
     },
     {
+      "path": "agent3/artifacts/A017_get_model_summary_records.json",
+      "kind": "json",
+      "description": "station.model_summary: get_model_summary_records(), state 'charger added, not solved'",
+      "rows": 1
+    },
+    {
+      "path": "agent3/artifacts/A018_get_buses_records.json",
+      "kind": "json",
+      "description": "station.buses: get_buses_records(), state 'charger added, not solved'",
+      "rows": 133
+    },
+    {
       "path": "agent3/artifacts/A019_get_element_data.json",
       "kind": "json",
-      "description": "charger.check: get_element_data(element_class=load, element_name=ev_charger_60), state 'charger added, not solved'",
+      "description": "station.loads[0]: get_element_data(element_class=load, element_name=ev_charger_60), state 'charger added, not solved'",
       "rows": 1
     }
   ],
   "comparison": {
-    "delta_feeder_kw": 623.3890260441194,
-    "delta_feeder_kvar": 77.00092669923333,
-    "delta_losses_kw": 35.04184493142151,
+    "delta_feeder_kw": 629.0360009824308,
+    "delta_feeder_kvar": 99.51336877780204,
+    "delta_losses_kw": 37.69056514391215,
     "charger_bus_delta_v_pu": {
-      "1": -0.008673776112935183,
-      "2": -0.006093156534909605,
-      "3": -0.006023428050922264
+      "1": -0.009329230725239834,
+      "2": -0.006432441761329288,
+      "3": -0.006561937485683789
     },
+    "building_bus_delta_v_pu": {},
     "largest_voltage_drop": {
-      "node": "83.1",
-      "baseline_pu": 1.047817713076082,
-      "with_charger_pu": 1.0384391091423202,
-      "delta_pu": -0.009378603933761775
+      "node": "63.1",
+      "baseline_pu": 0.9802197740711867,
+      "with_charger_pu": 0.9708896184382559,
+      "delta_pu": -0.009330155632930714
     },
-    "tap_changes": {},
+    "tap_changes": {
+      "reg4a": {
+        "baseline": 1.0625,
+        "with_charger": 1.06875
+      },
+      "reg4b": {
+        "baseline": 1.025,
+        "with_charger": 1.03125
+      },
+      "reg4c": {
+        "baseline": 1.0375,
+        "with_charger": 1.04375
+      }
+    },
     "capacitor_changes": {},
     "violation_counts": {
       "new": {
@@ -362,7 +439,7 @@
         "element": "line.l116",
         "kind": "thermal",
         "baseline_value": null,
-        "with_charger_value": 105.09355502817857,
+        "with_charger_value": 105.51274374311565,
         "label": "new",
         "level": null
       },
@@ -370,7 +447,7 @@
         "element": "line.sw2",
         "kind": "thermal",
         "baseline_value": null,
-        "with_charger_value": 105.09345112535762,
+        "with_charger_value": 105.51263768636862,
         "label": "new",
         "level": null
       },
@@ -378,7 +455,7 @@
         "element": "line.l52",
         "kind": "thermal",
         "baseline_value": null,
-        "with_charger_value": 100.59058087246993,
+        "with_charger_value": 100.99809238884015,
         "label": "new",
         "level": null
       },
@@ -386,7 +463,7 @@
         "element": "line.l115",
         "kind": "thermal",
         "baseline_value": 157.8598929480138,
-        "with_charger_value": 178.88875483436252,
+        "with_charger_value": 179.40121296345873,
         "label": "made_worse",
         "level": null
       },
@@ -394,7 +471,7 @@
         "element": "line.sw1",
         "kind": "thermal",
         "baseline_value": 157.85973158597375,
-        "with_charger_value": 178.88860154656697,
+        "with_charger_value": 179.4010583249222,
         "label": "made_worse",
         "level": null
       },
@@ -402,7 +479,7 @@
         "element": "line.l3",
         "kind": "thermal",
         "baseline_value": 153.3409969072237,
-        "with_charger_value": 174.3782605929775,
+        "with_charger_value": 174.88802387473436,
         "label": "made_worse",
         "level": null
       },
@@ -410,7 +487,7 @@
         "element": "line.l7",
         "kind": "thermal",
         "baseline_value": 151.0633522017086,
-        "with_charger_value": 172.10370516130337,
+        "with_charger_value": 172.61182010532738,
         "label": "made_worse",
         "level": null
       },
@@ -418,7 +495,7 @@
         "element": "line.l10",
         "kind": "thermal",
         "baseline_value": 139.51541056363135,
-        "with_charger_value": 160.6054877683592,
+        "with_charger_value": 161.10599230511977,
         "label": "made_worse",
         "level": null
       }
@@ -433,7 +510,11 @@
       "phases": 3,
       "conn": "wye",
       "load_model": 1,
-      "name": null
+      "name": null,
+      "station_type": "dc_fast",
+      "ports": 4,
+      "kw_per_port": 150.0,
+      "simultaneity": 1.0
     },
     "limits": {
       "v_min_pu": 0.95,

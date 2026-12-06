@@ -22,10 +22,16 @@ Since v0.3.0 (the wrapper) the LLM writes no facts except 8 "headline" numbers:
   phase_mismatch, stage bus_check).
 
 v0.2.0 GridResult JSON (saved runs, old fixtures) still loads: every field added in
-v0.3.0 is optional with a default.
+v0.3.0 or v0.4.0 is optional with a default.
 
-Scope: 3-phase chargers only, wye, constant power (OpenDSS model=1), power
-factor 1.0, LN voltage limits 0.95-1.05 pu, thermal limit 100% of the normal rating.
+v0.4.0 (2026-11-30): every station connects through a transformer (a new one, an existing one, or
+directly at a three-phase low-voltage bus), and business Level 2 is single-phase loads on wire pairs.
+Code builds the connection plan in the preflight (agent3/connection.py: ConnectionPlan) and writes
+the station model, a derived master holding the station's elements; the LLM compiles it for the
+with-station run. The baseline still uses the request's own model file.
+
+Scope: three-phase sites only; constant power (OpenDSS model=1), power factor 1.0, LN voltage
+limits 0.95-1.05 pu, thermal limit 100% of the normal rating.
 """
 
 from __future__ import annotations
@@ -34,7 +40,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-PROCEDURE_VERSION = "0.3.4"  # fallback only: the runner reads the version from SKILL.md's metadata
+PROCEDURE_VERSION = "0.4.0"  # fallback only: the runner reads the version from SKILL.md's metadata
 
 # Thresholds for the "made_worse" label.
 VOLTAGE_WORSE_THRESHOLD_PU = 0.001
@@ -58,10 +64,17 @@ class _Strict(BaseModel):
 # --------------------------------------------------------------------------
 
 
-class ChargerSpec(_Strict):
-    """The charger to test. Built by the orchestrator from the user's station profile."""
+StationKind = Literal["dc_fast", "level2_commercial"]
 
-    kw: float = Field(gt=0, description="Total charger power in kW (all ports, all phases).")
+
+class ChargerSpec(_Strict):
+    """The station to test. Built by the orchestrator from the user's station profile.
+
+    Since v0.4.0 it carries the station type and ports, from which code builds the connection plan
+    (agent3/connection.py). Without a station_type (results from before v0.4.0) the station was one
+    three-phase load of `kw` on the chosen bus."""
+
+    kw: float = Field(gt=0, description="Total station power in kW (ports x kw_per_port x simultaneity).")
     power_factor: float = Field(
         default=1.0, gt=0, le=1,
         description="Default 1.0. Set explicitly: the OpenDSS default is 0.88.",
@@ -71,8 +84,25 @@ class ChargerSpec(_Strict):
     load_model: Literal[1] = Field(default=1, description="OpenDSS load model 1 = constant power.")
     name: Optional[str] = Field(
         default=None,
-        description="Name for the new load element. If missing, Agent 3 uses ev_charger_<bus>.",
+        description="Name (prefix) for the station's load elements. If missing, Agent 3 uses ev_charger_<bus>.",
     )
+    station_type: Optional[StationKind] = Field(
+        default=None, description="dc_fast or level2_commercial. Empty only in results from before v0.4.0.")
+    ports: Optional[int] = Field(default=None, ge=1, description="Number of ports. Required with station_type.")
+    kw_per_port: Optional[float] = Field(default=None, gt=0, description="kW per port. Required with station_type.")
+    simultaneity: float = Field(default=1.0, gt=0, le=1,
+                                description="Share of ports at full power at once, applied per port.")
+
+    @model_validator(mode="after")
+    def _station_consistent(self) -> "ChargerSpec":
+        if self.station_type is None:
+            return self
+        if self.ports is None or self.kw_per_port is None:
+            raise ValueError("station_type needs ports and kw_per_port")
+        total = self.ports * self.kw_per_port * self.simultaneity
+        if abs(total - self.kw) > 1e-9 * max(abs(total), 1.0):
+            raise ValueError(f"kw {self.kw} disagrees with ports x kw_per_port x simultaneity = {total}")
+        return self
 
 
 class Limits(_Strict):
@@ -115,6 +145,9 @@ Status = Literal[
     "compile_failed",
     "bus_not_found",
     "phase_mismatch",
+    "multiple_service_transformers",  # v0.4.0: the bus feeds several suitable transformers; the user picks one
+    "bus_level_not_supported",        # v0.4.0: the bus's voltage doesn't suit this station type
+    "station_too_large",              # v0.4.0: above the largest standard transformer size
     "charger_add_failed",
     "base_not_converged",
     "charger_not_converged",
@@ -126,8 +159,8 @@ FailedStage = Literal[
     "compile", "bus_check", "baseline", "charger_add", "charger_run", "submission", "agent_loop"
 ]
 
-# What the LLM may submit. The bus check is code's (the runner's preflight, before any LLM call), so
-# bus_not_found, phase_mismatch and the bus_check stage are not among the LLM's options.
+# What the LLM may submit. The bus check and the connection plan are code's (the runner's preflight, before
+# any LLM call), so their statuses and the bus_check stage are not among the LLM's options.
 SubmissionStatus = Literal[
     "ok",
     "model_not_found",
@@ -155,9 +188,10 @@ CaveatCode = Literal[
     "placeholder_line_ratings",   # all lines share one rating (e.g. OpenDSS default 400 A)
     "regulator_at_tap_limit",     # a regulator sits at its max or min tap
     "controls_not_settled",       # solve converged but hit the control-iteration limit
-    "no_service_transformer",     # charger modelled directly on the primary bus
+    "no_service_transformer",     # retired in v0.4.0 (a transformer is always in the path); kept for old results
+    "assumed_service_transformer",  # v0.4.0: the study added a transformer with assumed specs
     "assumed_power_factor",       # assumed power factor (default 1.0)
-    "charger_name_changed",       # requested/default name was taken, suffix added
+    "charger_name_changed",       # a planned name was taken, suffix added (raised by code since v0.4.0)
     "value_unavailable",          # a value could not be obtained from the tools
     "losses_decreased",           # losses fell with the charger; controls changed
     "other",
@@ -167,10 +201,11 @@ CaveatCode = Literal[
 # Codes only code may raise (agent3/extract.py). The LLM may annotate them (caveat_notes), not submit them.
 CODE_ONLY_CAVEATS = (
     "placeholder_line_ratings", "regulator_at_tap_limit", "controls_not_settled",
-    "losses_decreased", "no_service_transformer", "assumed_power_factor",
+    "losses_decreased", "no_service_transformer", "assumed_service_transformer", "assumed_power_factor",
+    "charger_name_changed",
 )
-LLM_CAVEAT_CODES = ("value_unavailable", "charger_name_changed", "other")
-LLMCaveatCode = Literal["value_unavailable", "charger_name_changed", "other"]
+LLM_CAVEAT_CODES = ("value_unavailable", "other")
+LLMCaveatCode = Literal["value_unavailable", "other"]
 
 
 class Caveat(_Strict):
@@ -195,14 +230,81 @@ class RecoveryAction(_Strict):
     succeeded: bool
 
 
+# --------------------------------------------------------------------------
+# The connection plan (v0.4.0): built by code in the preflight (agent3/connection.py)
+# --------------------------------------------------------------------------
+
+BusLevel = Literal["low_voltage", "feeder"]
+ConnectionAction = Literal["direct", "existing_transformer", "new_transformer"]
+WirePair = Literal["A-B", "B-C", "C-A"]
+
+
+class PlannedTransformer(_Strict):
+    """A transformer the study adds. Every value is code's (agent3/connection.py), with its basis."""
+
+    name: str
+    role: Literal["feeder_to_building", "building_to_208v"] = Field(
+        description="feeder_to_building: pad-mounted, from the feeder bus to a new building bus. "
+                    "building_to_208v: in-building dry-type, from a low-voltage bus above 240 V to a new 208 V bus.")
+    phases: Literal[3] = 3
+    windings: Literal[2] = 2
+    hv_bus: str = Field(description="High-voltage bus (an existing bus).")
+    lv_bus: str = Field(description="Low-voltage bus (a new bus, the building bus).")
+    kv_hv_ll: float = Field(description="High-side kV line-to-line: the high-voltage bus's kv_base x sqrt(3).")
+    kv_lv_ll: float = Field(description="Low-side kV line-to-line: 0.208 or 0.48.")
+    kva: float = Field(description="Rating: the smallest standard size >= the station's full load.")
+    xhl_pct: float = Field(description="Impedance entered as XHL, % (resistance left at the OpenDSS default).")
+    connection: str = Field(default="OpenDSS default", description="Winding connection: not set, OpenDSS default.")
+    size_basis: str = Field(description="Where the standard sizes come from.")
+    impedance_basis: str = Field(description="Where the impedance comes from.")
+
+
+class PlannedLoad(_Strict):
+    """One load of the station: DC fast has one three-phase load; business Level 2 one load per wire pair."""
+
+    name: str
+    bus1: str = Field(description="'<building bus>.1.2.3' (three-phase) or '<building bus>.<a>.<b>' (a wire pair).")
+    phases: Literal[1, 3]
+    kv: float = Field(description="kV: line-to-line for the three-phase load; the actual voltage across a "
+                                  "single-phase load (line-to-line across its wire pair).")
+    kw: float
+    pf: float = 1.0
+    model: Literal[1] = 1
+    status: Literal["fixed"] = "fixed"
+    pair: Optional[WirePair] = Field(default=None, description="Business Level 2: the wire pair.")
+    ports: int = Field(ge=1, description="Number of ports this load stands for.")
+
+
+class ConnectionPlan(_Strict):
+    """Where and how the station connects. Built by code before any LLM call."""
+
+    chosen_bus: str = Field(description="The bus from the form.")
+    chosen_bus_kv_ll: float = Field(description="Its kV line-to-line (kv_base x sqrt(3)).")
+    chosen_bus_level: BusLevel = Field(description="low_voltage: <= 1 kV line-to-line; feeder: > 1 and <= 33 kV.")
+    action: ConnectionAction
+    building_bus: str = Field(description="The low-voltage bus the station's loads connect to.")
+    building_bus_kv_ll: float
+    existing_transformer: Optional[str] = Field(default=None, description="For existing_transformer: its name.")
+    transformers: list[PlannedTransformer] = Field(default_factory=list, description="New transformers, in order.")
+    loads: list[PlannedLoad]
+    new_buses: dict[str, float] = Field(default_factory=dict,
+                                        description="New bus -> its kV line-to-line (set with SetkVBase).")
+    names_changed: list[str] = Field(default_factory=list,
+                                     description="Planned names that were taken, as 'old -> new'.")
+    station_master: Optional[str] = Field(
+        default=None, description="The derived master holding the station (written by the runner).")
+
+
 class RunFacts(_Strict):
     """Facts about the run. Every value must come from a tool result."""
 
     procedure_version: str = Field(description="The `metadata.version` from SKILL.md.")
     bus_nodes: Optional[list[int]] = Field(default=None, description="'nodes' of the bus from get_buses_records.")
     bus_kv_base_ln: Optional[float] = Field(default=None, description="'kv_base' from get_buses_records (line-to-neutral).")
-    charger_kv_ll: Optional[float] = Field(default=None, description="kV used for the charger = kv_base x sqrt(3).")
-    charger_name: Optional[str] = Field(default=None, description="Name actually used for the charger load.")
+    charger_kv_ll: Optional[float] = Field(
+        default=None, description="kV of the station's loads (v0.4.0: 0.48 DC fast, 0.208 Level 2). Before v0.4.0: "
+        "the chosen bus's kv_base x sqrt(3).")
+    charger_name: Optional[str] = Field(default=None, description="Name of the station's first load.")
     control_mode: str = Field(default="Static", description="Regulator control mode used in the solves.")
     baseline_max_iterations: Optional[int] = Field(default=None, description="max_iterations of the baseline solve that was kept.")
     charger_max_iterations: Optional[int] = Field(default=None, description="max_iterations of the with-charger solve that was kept.")
@@ -215,8 +317,10 @@ class RunFacts(_Strict):
     baseline_converged: Optional[bool] = None
     charger_converged: Optional[bool] = None
     charger_confirmed_in_model: Optional[bool] = Field(
-        default=None, description="is_element_in_model after adding, and get_element_data matches the request."
-    )
+        default=None, description="v0.4.0: every station element read back from the station model matches the "
+        "connection plan. Before: the charger load read back matches the request.")
+    connection: Optional[ConnectionPlan] = Field(
+        default=None, description="v0.4.0: where and how the station connects. Empty in older results.")
     recovery_actions: list[RecoveryAction] = Field(default_factory=list)
 
 
@@ -255,8 +359,11 @@ class Snapshot(_Strict):
     v_max_pu: float = Field(description="'max voltage (pu)'. Value only, no location.")
     v_min_pu: float = Field(description="'min voltage (pu)'. Value only, no location.")
     charger_bus_v_pu: dict[str, float] = Field(
-        description="LN voltage at the charger bus per node, e.g. {'1': 0.98, '2': 1.01, '3': 0.99}."
+        description="LN voltage at the chosen bus (the form's bus) per node, e.g. {'1': 0.98, '2': 1.01, '3': 0.99}."
     )
+    building_bus_v_pu: Optional[dict[str, float]] = Field(
+        default=None, description="v0.4.0: LN voltage at the building bus per node. Empty in the baseline when the "
+        "building bus is new, and in older results.")
     voltage_violations: list[VoltageViolation] = Field(
         description="EVERY node value outside the voltage limits at the assessed levels (service, primary, unknown; "
         "not a top N). Only the out-of-limit node values: the voltage tool lists every node of a violating bus. "
@@ -346,7 +453,10 @@ class Comparison(_Strict):
     delta_feeder_kw: float = Field(description="with_charger.feeder_kw - baseline.feeder_kw (should be close to the charger kW).")
     delta_feeder_kvar: float
     delta_losses_kw: float
-    charger_bus_delta_v_pu: dict[str, float] = Field(description="Per node, with_charger - baseline.")
+    charger_bus_delta_v_pu: dict[str, float] = Field(description="Chosen bus, per node, with_charger - baseline.")
+    building_bus_delta_v_pu: dict[str, float] = Field(
+        default_factory=dict, description="Building bus, per node, with_charger - baseline. Empty when the building "
+        "bus is new (it has no baseline value).")
     largest_voltage_drop: Optional[VoltageChange] = Field(
         default=None, description="Node with the most negative change across the feeder, from the two LN voltage tables."
     )
@@ -411,7 +521,23 @@ class Comparison(_Strict):
 REQUIRED_OK_RUN_FACTS = (
     "bus_nodes", "bus_kv_base_ln", "charger_kv_ll", "charger_name", "baseline_max_iterations",
     "charger_max_iterations", "baseline_converged", "charger_converged", "charger_confirmed_in_model",
+    "connection",
 )
+CONNECTION_FROM_VERSION = (0, 4, 0)  # results from earlier procedures have no connection plan, and still load
+
+
+def _version(text: str) -> tuple:
+    try:
+        return tuple(int(x) for x in str(text).split(".")[:3])
+    except ValueError:
+        return CONNECTION_FROM_VERSION  # an unreadable version: hold it to the current rule
+
+
+def required_ok_run_facts(procedure_version: str) -> tuple[str, ...]:
+    """V5's required run facts for a result of this procedure version."""
+    if _version(procedure_version) < CONNECTION_FROM_VERSION:
+        return tuple(f for f in REQUIRED_OK_RUN_FACTS if f != "connection")
+    return REQUIRED_OK_RUN_FACTS
 
 
 def _snapshot_problems(name: str, s: Snapshot, lim: Optional[Limits]) -> list[str]:
@@ -422,11 +548,12 @@ def _snapshot_problems(name: str, s: Snapshot, lim: Optional[Limits]) -> list[st
         out.append(f"V1 {name}.feeder_kw is {s.feeder_kw}; it must be > 0 (recheck the results summary)")
     if not s.losses_kw >= 0:
         out.append(f"V1 {name}.losses_kw is {s.losses_kw}; it must be >= 0 (recheck the results summary)")
-    # V2: the charger bus lies within the feeder's own min/max
-    for node, v in s.charger_bus_v_pu.items():
-        if not s.v_min_pu <= v <= s.v_max_pu:
-            out.append(f"V2 {name}.charger_bus_v_pu['{node}'] = {v} is outside this snapshot's "
-                       f"v_min_pu {s.v_min_pu} .. v_max_pu {s.v_max_pu}; recheck both values")
+    # V2: the chosen bus and the building bus lie within the feeder's own min/max
+    for field, values in (("charger_bus_v_pu", s.charger_bus_v_pu), ("building_bus_v_pu", s.building_bus_v_pu or {})):
+        for node, v in values.items():
+            if not s.v_min_pu <= v <= s.v_max_pu:
+                out.append(f"V2 {name}.{field}['{node}'] = {v} is outside this snapshot's "
+                           f"v_min_pu {s.v_min_pu} .. v_max_pu {s.v_max_pu}; recheck both values")
     # V7: no duplicates (voltage_violations and voltage_not_assessed together)
     all_voltage = list(s.voltage_violations) + list(s.voltage_not_assessed)
     nodes = [v.node for v in all_voltage]
@@ -528,7 +655,8 @@ class GridFacts(_Strict):
 
         if self.status == "ok":
             # V5: required run facts
-            missing = [f for f in REQUIRED_OK_RUN_FACTS if getattr(self.run_facts, f) is None]
+            missing = [f for f in required_ok_run_facts(self.run_facts.procedure_version)
+                       if getattr(self.run_facts, f) is None]
             if missing:
                 problems.append(f"V5 status 'ok' requires these run_facts: {', '.join(missing)}")
             # V6: a missing largest drop must be explained
@@ -623,9 +751,13 @@ class SnapshotPointers(_Strict):
     headline: Headline
 
 
-class ChargerPointers(_Strict):
-    name: str = Field(description="Name actually used for the charger load.")
-    check: Optional[str] = Field(default=None, description="ID of get_element_data(load, <name>) after the last add/edit.")
+class StationPointers(_Strict):
+    """The station model (v0.4.0): read after compiling the station model."""
+
+    model_summary: str = Field(description="ID of get_model_summary_records after compiling the station model.")
+    buses: str = Field(description="ID of get_buses_records after compiling the station model.")
+    loads: list[str] = Field(description="IDs of get_element_data(load, <name>), one per planned load, each taken "
+                                         "after the last compile of the station model and the last edit.")
 
 
 class LLMCaveat(_Strict):
@@ -656,7 +788,7 @@ class AgentSubmission(_Strict):
     feeder: Optional[FeederPointers] = Field(default=None, description="Required for 'ok' (all four IDs).")
     baseline: Optional[SnapshotPointers] = Field(default=None, description="Include whenever the baseline solved, even on failure.")
     with_charger: Optional[SnapshotPointers] = None
-    charger: Optional[ChargerPointers] = Field(default=None, description="Required for 'ok', with check.")
+    station: Optional[StationPointers] = Field(default=None, description="Required for 'ok'.")
     recovery_actions: list[RecoveryAction] = Field(default_factory=list)
     caveats: list[LLMCaveat] = Field(default_factory=list)
     caveat_notes: list[CaveatNote] = Field(default_factory=list)
@@ -665,7 +797,7 @@ class AgentSubmission(_Strict):
     def _status_consistency(self) -> "AgentSubmission":
         if self.status == "ok":
             problems = []
-            missing = [n for n in ("feeder", "baseline", "with_charger", "charger") if getattr(self, n) is None]
+            missing = [n for n in ("feeder", "baseline", "with_charger", "station") if getattr(self, n) is None]
             if missing:
                 problems.append(f"status 'ok' requires: {', '.join(missing)}")
             if self.feeder is not None:
@@ -673,8 +805,6 @@ class AgentSubmission(_Strict):
                         if getattr(self.feeder, n) is None]
                 if gaps:
                     problems.append(f"status 'ok' requires: {', '.join(gaps)}")
-            if self.charger is not None and self.charger.check is None:
-                problems.append("status 'ok' requires charger.check")
             if self.failed_stage is not None:
                 problems.append("status 'ok' must not have failed_stage")
             if problems:

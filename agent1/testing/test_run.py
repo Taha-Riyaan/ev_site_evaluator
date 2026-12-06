@@ -19,7 +19,7 @@ from agent1.settings import load_settings
 from agent3.settings import load_settings as load_agent3_settings
 from agent4.testing.standin import ScriptedReviewer
 from agent5.testing.standin import ScriptedInterpreter
-from agent5.testing.test_interpreter import valid_3000, valid_600
+from agent5.testing.test_interpreter import valid_2400, valid_600
 from config import ModelPrice
 
 from agent1.testing.standins import FEEDER, ScriptedGrid, gr_fail, gr_ok, make_agents, rules_for
@@ -88,8 +88,8 @@ def test_invalid_arguments_stop_at_intake(settings, capsys):
 
 
 def test_rule_assigned_verdict_is_shown(settings, capsys):
-    forbidden = {**valid_3000(rules_for("ok_3000")), "verdict": "good"}
-    agents = make_agents(ScriptedGrid(gr_ok("ok_3000")), interpreter=ScriptedInterpreter([forbidden] * 9))
+    forbidden = {**valid_2400(rules_for("ok_2400")), "verdict": "good"}
+    agents = make_agents(ScriptedGrid(gr_ok("ok_2400")), interpreter=ScriptedInterpreter([forbidden] * 9))
     code = main(["--bus", "60", "--station-type", "dc_fast", "--ports", "20", "--kw-per-port", "150"],
                 agents=agents, settings=settings)
     out = capsys.readouterr().out

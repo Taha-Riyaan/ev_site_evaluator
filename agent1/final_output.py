@@ -4,14 +4,18 @@
   rule-assigned verdict (verdict_source 'rule_assigned', with Agent 5's failed result kept unchanged).
 - otherwise: a stop reason and a plain-language user_message from one fixed template per stop reason:
   what happened and what the user can do next. No cause is stated unless it is known.
-Notices: not_reviewed always (until Agent 6 exists); needs_review when Agent 4 set it; rule_assigned_verdict for a rule-assigned verdict.
+Notices: not_reviewed always (until Agent 6 exists); needs_review when Agent 4 set it; rule_assigned_verdict for a
+rule-assigned verdict; level2_power_above_208v from the intake (a warning: the run continued).
+connection_summary: one line from Agent 3's connection plan (where and how the station was connected).
 """
 
 from __future__ import annotations
 
 from typing import Optional
 
+from agent1.intake import LEVEL2_MAX_KW_PER_PORT_208V
 from agent1.models import FAILED_STOP_REASONS, FinalOutput, RuleAssignment
+from agent3.models import GridResult
 from agent4.models import CheckResult
 from agent5.models import InterpretationResult
 
@@ -19,10 +23,6 @@ from agent5.models import InterpretationResult
 USER_MESSAGES: dict[str, str] = {
     "invalid_input":
         "The request couldn't be used: {detail}. Correct the form and run it again.",
-    "not_three_phase":
-        "This tool only checks three-phase stations for now, and a {station_type} station uses a {phases}-phase "
-        "connection, so no grid study was run. You could check a three-phase station type (dc_fast or "
-        "level2_commercial) instead.",
     "setup_problem":
         "The grid model couldn't be loaded, so no study was run: {detail}. This is a setup problem: check the "
         "model file and the configuration, then try again.",
@@ -31,6 +31,14 @@ USER_MESSAGES: dict[str, str] = {
     "phase_mismatch":
         "Bus '{bus}' doesn't have all three phases, so a three-phase station can't be connected there and no "
         "verdict was given. The tool won't pick another bus for you: choose a three-phase bus and try again.",
+    "multiple_service_transformers":
+        "{detail} The tool won't choose a building for you, so no study was run.",
+    "bus_level_not_supported":
+        "The station can't be connected at bus '{bus}', so no study was run: {detail}. Choose a bus at a suitable "
+        "voltage and try again.",
+    "station_too_large":
+        "The station is too large to study as one site, so no study was run: {detail}. Sites this large are served "
+        "by several transformers or at high voltage, which this tool doesn't model; you could study a smaller station.",
     "charger_not_converged":
         "The feeder could not be solved with this charger, so no verdict could be given. You could try a smaller "
         "station.",
@@ -64,6 +72,40 @@ LAST_FAILURE_TEXT: dict[tuple[str, str], str] = {
 }
 
 
+# Plain-language text for each notice (the CLI prints it; the web form has its own copy in front_end/script.js).
+NOTICE_TEXT: dict[str, str] = {
+    "not_reviewed": "Not checked by a reviewer agent (Agent 6 isn't built yet).",
+    "needs_review": "The result checker flagged these numbers for review.",
+    "rule_assigned_verdict": "The verdict was assigned by the rules, not by the interpreter.",
+    "level2_power_above_208v": (f"kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = "
+                                f"{LEVEL2_MAX_KW_PER_PORT_208V} kW). The study used the kW entered."),
+}
+
+
+def connection_summary(gr: Optional[GridResult]) -> Optional[str]:
+    """One line from Agent 3's connection plan, or None if there is none."""
+    plan = gr.run_facts.connection if gr is not None else None
+    if plan is None:
+        return None
+    level = "feeder bus" if plan.chosen_bus_level == "feeder" else "low-voltage bus"
+    head = f"Bus {plan.chosen_bus} ({level}, {plan.chosen_bus_kv_ll:.4g} kV): "
+    if plan.action == "direct":
+        how = f"connected directly (it is the building bus, {plan.building_bus_kv_ll:.4g} kV)"
+    elif plan.action == "existing_transformer":
+        how = (f"through existing transformer {plan.existing_transformer} to building bus {plan.building_bus} "
+               f"({plan.building_bus_kv_ll:.4g} kV)")
+    else:
+        txs = "; ".join(f"new {t.kva:g} kVA transformer {t.name} ({t.kv_hv_ll:.4g} to {t.kv_lv_ll:g} kV, "
+                        f"{t.xhl_pct:g}% impedance)" for t in plan.transformers)
+        how = f"{txs} to new building bus {plan.building_bus}"
+    if any(ld.pair for ld in plan.loads):
+        loads = "loads on wire pairs " + ", ".join(
+            f"{ld.pair} {ld.kw:g} kW ({ld.ports} port{'s' if ld.ports != 1 else ''})" for ld in plan.loads)
+    else:
+        loads = ", ".join(f"one three-phase {ld.kw:g} kW load" for ld in plan.loads)
+    return f"{head}{how}; {loads}."
+
+
 class _Blank(dict):
     def __missing__(self, key):
         return "unknown"
@@ -79,12 +121,13 @@ def user_message(stop_reason: str, **context) -> str:
     return USER_MESSAGES[stop_reason].format_map(_Blank({k: v for k, v in context.items() if v is not None}))
 
 
-def notices(needs_review: bool, rule_assigned: bool) -> list[str]:
+def notices(needs_review: bool, rule_assigned: bool, extra: tuple = ()) -> list[str]:
     out = ["not_reviewed"]
     if needs_review:
         out.append("needs_review")
     if rule_assigned:
         out.append("rule_assigned_verdict")
+    out += [n for n in extra if n not in out]
     return out
 
 
@@ -92,22 +135,26 @@ def build_final_output(*, run_id: str, steps: int,
                        interpretation: Optional[InterpretationResult] = None,
                        check_result: Optional[CheckResult] = None,
                        assignment: Optional[RuleAssignment] = None,
+                       extra_notices: tuple = (), connection_summary: Optional[str] = None,
                        stop_reason: Optional[str] = None, **message_context) -> FinalOutput:
-    """The envelope for one run. Exactly one of: an ok interpretation, a rule assignment, or a stop reason."""
+    """The envelope for one run. Exactly one of: an ok interpretation, a rule assignment, or a stop reason.
+    `extra_notices`: the intake's warnings; `connection_summary`: one line from Agent 3's connection plan."""
     needs_review = bool(check_result and check_result.needs_review)
-    common = dict(run_id=run_id, needs_review=needs_review, run_folder=f"{run_id}/", steps=steps)
+    common = dict(run_id=run_id, needs_review=needs_review, run_folder=f"{run_id}/", steps=steps,
+                  connection_summary=connection_summary)
+    extra = tuple(extra_notices)
 
     if stop_reason is None and interpretation is not None and interpretation.status == "ok":
         return FinalOutput(run_status="completed", interpretation=interpretation, verdict_source="agent5",
-                           notices=notices(needs_review, False), **common)
+                           notices=notices(needs_review, False, extra), **common)
     if stop_reason is None and assignment is not None:
         return FinalOutput(run_status="completed", interpretation=interpretation, verdict_source="rule_assigned",
                            assigned_verdict=assignment.verdict, assigned_reason=assignment.reason,
                            assigned_confidence=assignment.confidence,
-                           notices=notices(needs_review, True), **common)
+                           notices=notices(needs_review, True, extra), **common)
     if stop_reason is None:
         raise ValueError("a run without an ok interpretation or a rule assignment needs a stop_reason")
     return FinalOutput(run_status="failed" if stop_reason in FAILED_STOP_REASONS else "stopped",
                        interpretation=interpretation, stop_reason=stop_reason,
                        user_message=user_message(stop_reason, **message_context),
-                       notices=notices(needs_review, False), **common)
+                       notices=notices(needs_review, False, extra), **common)

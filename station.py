@@ -2,14 +2,15 @@
 
 Defined by the Orchestrator contract §4.1. `total_kw` and `phases` are derived, not entered:
 - total_kw = ports x kw_per_port x simultaneity
-- phases from station_type: dc_fast -> 3, level2_commercial -> 3, level2_home -> 1
-  (basis: the station-type phase notes in the Agent 3 record §6.1)
+- phases from station_type: dc_fast -> 3, level2_commercial -> 3
+  (basis: the station-type phase notes in the Agent 3 record §6.1; both need a three-phase site.
+  level2_home was removed on 2026-11-30: an unknown station type is rejected)
 
 They are ordinary fields filled in by a validator (not computed fields), so a dumped profile
 validates again under extra="forbid": model_validate(m.model_dump(mode="json")) == m.
 A value that is given must agree with the derived one; otherwise validation fails.
 
-The three-phase check is the Orchestrator's, not this model's: a level2_home profile is valid here.
+Every station type is three-phase; there is no single-phase type (level2_home was removed on 2026-11-30).
 """
 
 from __future__ import annotations
@@ -18,9 +19,9 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-StationType = Literal["dc_fast", "level2_commercial", "level2_home"]
+StationType = Literal["dc_fast", "level2_commercial"]
 
-PHASES_BY_STATION_TYPE: dict[str, int] = {"dc_fast": 3, "level2_commercial": 3, "level2_home": 1}
+PHASES_BY_STATION_TYPE: dict[str, int] = {"dc_fast": 3, "level2_commercial": 3}
 
 
 class StationProfile(BaseModel):
@@ -41,7 +42,7 @@ class StationProfile(BaseModel):
     )
     phases: Optional[Literal[1, 3]] = Field(
         default=None,
-        description="Set from station_type (dc_fast 3, level2_commercial 3, level2_home 1). "
+        description="Set from station_type (dc_fast 3, level2_commercial 3). "
         "Not entered; if given it must match.",
     )
 

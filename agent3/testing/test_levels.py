@@ -26,7 +26,7 @@ from agent3.models import (
 )
 from agent3.settings import load_settings
 from agent3.testing.test_runner import _snap, _sub
-from agent3.testing.test_wrapper import Recording, raw, replay_run, tool_messages
+from agent3.testing.test_wrapper import STATION, WITH, Recording, raw, replay_run, tool_messages
 from fixtures import GRID_DIR
 
 SQRT3 = math.sqrt(3)
@@ -211,7 +211,7 @@ def test_v8_checks_the_not_assessed_list_too():
 
 
 def test_old_grid_result_json_without_levels_still_loads():
-    path = GRID_DIR / "ok_3000.json"
+    path = GRID_DIR / "ok_2400.json"
     d = json.loads(path.read_text(encoding="utf-8"))
     for snap_name in ("baseline", "with_charger"):
         d[snap_name].pop("voltage_not_assessed", None)
@@ -237,10 +237,10 @@ def test_voltage_violation_level_defaults_to_primary():
 # ---------------------------------------------------------------- routing and caveat on recorded outputs
 
 
-def edited_buses(kv_ll_by_bus: dict) -> str:
-    """The recorded buses table of the 3000 kW dump with these buses set to this line-to-line kV
-    (0 = kv_base 0)."""
-    data = json.loads(raw(3000, 3))
+def edited_buses(kv_ll_by_bus: dict, call: int = 3) -> str:
+    """A recorded buses table of the 2,400 kW dump (the feeder's, call 3, or the station model's) with these buses
+    set to this line-to-line kV (0 = kv_base 0)."""
+    data = json.loads(raw("dc2400", call))
     p = data["payload"]
     names = [str(n).lower() for n in p["name"]]
     for bus, kv in kv_ll_by_bus.items():
@@ -248,11 +248,33 @@ def edited_buses(kv_ll_by_bus: dict) -> str:
     return json.dumps(data)
 
 
+# The with-station overvoltages of the 3 MW case before v0.4.0 (record §5): 150r.1-3, 149.1-3, 83.2, 1.2, 2.2.
+# v0.4.0's 2,400 kW case has none (its only violation is the new building bus's undervoltage), so these tests
+# inject that table into its with-station voltage-violation reading. The tool lists whole buses; the other node
+# values of 83, 1 and 2 are within the limits.
+OVER = {"150r": (1.056, 1.0562, 1.0551), "149": (1.0558, 1.056, 1.0549), "83": (1.04, 1.051, 1.04),
+        "1": (1.04, 1.0505, 1.04), "2": (1.04, 1.0505, 1.04)}
+
+
+def injected_violations() -> str:
+    data = json.loads(raw("dc2400", WITH["vv"]))
+    data["payload"]["records"]["overvoltage"] = {"index": list(OVER), **{
+        f"node{k + 1}": [vals[k] for vals in OVER.values()] for k in range(3)}}
+    return json.dumps(data)
+
+
+def levels_override(kv_ll_by_bus: dict) -> dict:
+    """Both buses tables (the feeder's and the station model's, which code merges) edited the same way, and the
+    injected with-station violations."""
+    return {("get_buses_records", "unsolved"): edited_buses(kv_ll_by_bus),
+            ("get_buses_records", "added"): edited_buses(kv_ll_by_bus, STATION["buses"]),
+            ("get_violation_voltage_ln_nodes_records", "with"): injected_violations()}
+
+
 def test_levels_route_violations_on_recorded_outputs():
-    """3 MW case: 150r.1-3, 149.1-3, 83.2, 1.2, 2.2 are over 1.05 with the charger. Make 150r a 115 kV bus
-    (not assessed), 149 a bus with no kV (unknown) and 83 a 0.208 kV bus (service)."""
-    override = {("get_buses_records", "unsolved"): edited_buses({"150r": 115.0, "149": 0, "83": 0.208})}
-    run, _ = replay_run(3000, override=override)
+    """With the injected overvoltages: make 150r a 115 kV bus (not assessed), 149 a bus with no kV (unknown) and
+    83 a 0.208 kV bus (service). The new building bus's undervoltage stays at the service level."""
+    run, _ = replay_run("dc2400", override=levels_override({"150r": 115.0, "149": 0, "83": 0.208}))
     r = run.result
     assert r.status == "ok", r.reason
     c = r.with_charger
@@ -260,10 +282,10 @@ def test_levels_route_violations_on_recorded_outputs():
     assert {v.level for v in c.voltage_not_assessed} == {"not_assessed"}
     levels = {v.node: v.level for v in c.voltage_violations}
     assert levels == {"149.1": "unknown", "149.2": "unknown", "149.3": "unknown", "83.2": "service",
-                      "1.2": "primary", "2.2": "primary"}
+                      "1.2": "primary", "2.2": "primary", "ev_bldg_60.1": "service"}
     assert r.baseline.voltage_violations == [] and r.baseline.voltage_not_assessed == []
     assert r.comparison.violation_counts_by_level == {
-        "service": {"new": {"overvoltage": 1}}, "primary": {"new": {"overvoltage": 2}},
+        "service": {"new": {"overvoltage": 1, "undervoltage": 1}}, "primary": {"new": {"overvoltage": 2}},
         "unknown": {"new": {"overvoltage": 3}}}
     assert r.comparison.violation_counts["new"]["overvoltage"] == 6      # the not-assessed 3 are not counted
     assert not any(row.element.startswith("150r") for row in r.comparison.violation_table)
@@ -274,26 +296,31 @@ def test_levels_route_violations_on_recorded_outputs():
 
 
 def test_no_unknown_caveat_when_every_level_is_known():
-    run, _ = replay_run(3000, override={("get_buses_records", "unsolved"): edited_buses({"150r": 115.0})})
+    run, _ = replay_run("dc2400", override=levels_override({"150r": 115.0}))
     assert run.result.status == "ok"
     assert not [cv for cv in run.result.caveats if "level is unknown" in cv.detail]
     assert len(run.result.with_charger.voltage_not_assessed) == 3
 
 
-def test_every_123_bus_node_is_primary():
-    run, _ = replay_run(3000)
+def test_feeder_nodes_are_primary_and_the_building_bus_is_service():
+    """Unedited 2,400 kW run: the 123-bus feeder's nodes are primary (4.16 kV); the new 480 V building bus, whose kV
+    base the station model sets, is service."""
+    run, _ = replay_run("dc2400", override={("get_violation_voltage_ln_nodes_records", "with"): injected_violations()})
     r = run.result
     assert r.status == "ok"
     assert r.with_charger.voltage_not_assessed == []
-    assert {v.level for v in r.with_charger.voltage_violations} == {"primary"}
-    assert r.comparison.violation_counts_by_level == {"primary": {"new": {"overvoltage": 9}}}
-    assert {row.level for row in r.comparison.violation_table if row.kind != "thermal"} == {"primary"}
+    assert {v.node: v.level for v in r.with_charger.voltage_violations if v.node.startswith("ev_bldg")} == \
+        {"ev_bldg_60.1": "service"}
+    assert {v.level for v in r.with_charger.voltage_violations if not v.node.startswith("ev_bldg")} == {"primary"}
+    assert r.comparison.violation_counts_by_level == {"service": {"new": {"undervoltage": 1}},
+                                                      "primary": {"new": {"overvoltage": 9}}}
+    plain, _ = replay_run("dc2400")
+    assert plain.result.comparison.violation_counts_by_level == {"service": {"new": {"undervoltage": 1}}}
 
 
 def test_the_voltage_view_shows_counts_and_worst_per_kind_and_level():
     llm = Recording()
-    override = {("get_buses_records", "unsolved"): edited_buses({"150r": 115.0, "149": 0, "83": 0.208})}
-    replay_run(3000, llm=llm, override=override)
+    replay_run("dc2400", llm=llm, override=levels_override({"150r": 115.0, "149": 0, "83": 0.208}))
     texts = [t for t in tool_messages(llm).values() if "Study limits" in t and "Overvoltage: 6 node values" in t]
     assert len(texts) == 1
     text = texts[0]
@@ -301,13 +328,13 @@ def test_the_voltage_view_shows_counts_and_worst_per_kind_and_level():
     for level in ("service", "primary", "unknown"):
         assert f"  Overvoltage, {level}: worst 10: " in text
     assert "Not assessed (>= 100.0 kV line-to-line, outside a distribution study): 3 node values." in text
-    assert "Undervoltage: 0 node values below 0.95." in text
+    assert "Undervoltage: 1 node values below 0.95 (service 1)." in text
     assert "150r" not in text                                       # not listed anywhere: only counted
 
 
 def test_the_baseline_view_has_a_not_assessed_line_even_when_empty():
     llm = Recording()
-    replay_run(3000, llm=llm)
+    replay_run("dc2400", llm=llm)
     texts = [t for t in tool_messages(llm).values() if "Study limits" in t]
     assert len(texts) == 2 and all("Not assessed (>= 100.0 kV line-to-line, outside a distribution study): 0 node values." in t
                                    for t in texts)

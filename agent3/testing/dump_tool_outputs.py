@@ -2,22 +2,30 @@
 
 No LLM, no API calls. Same server command, stdio filter and ONE stateful session as
 `agent3.runner.run_grid_agent`; tools are called with `tool.ainvoke` and the text is taken with
-`runner._content_text`, exactly as the runner does.
+`runner._content_text`, exactly as the runner does. The connection plan and the station model are built
+by Agent 3's own code (agent3/connection.py), as the runner's preflight does.
 
-Output: runs/tests/tool_dumps/<UTC stamp>/NNN_<tool>.txt (raw text) plus index.json,
-or the folder given with --out.
+Output: runs/tests/tool_dumps/<UTC stamp>/NNN_<tool>.txt (raw text), index.json and plan.json (the
+connection plan, with the station model's text), or the folder given with --out.
 
 Run from the project root:
-    python -m agent3.testing.dump_tool_outputs                     # 3000 kW (the default)
-    python -m agent3.testing.dump_tool_outputs --kw 600 --out agent3/testing/fixtures/tool_outputs/kw600 --scrub
-    python -m agent3.testing.dump_tool_outputs --feeder C:/path/to/Master.dss --bus m1047325 --kw 600
+    python -m agent3.testing.dump_tool_outputs --case dc600 --out agent3/testing/fixtures/tool_outputs/dc600 --scrub
+    python -m agent3.testing.dump_tool_outputs --station-type level2_commercial --ports 5 --kw-per-port 7 --bus 60
+    python -m agent3.testing.dump_tool_outputs --feeder C:/path/to/Master.dss --bus m1047325 --ports 4 --kw-per-port 150
 
---scrub replaces the feeder's folder with <FEEDER_DIR> in the saved text and index (use it for anything
-committed, e.g. the test fixtures). Without it the text is saved exactly as the runner receives it.
---feeder (default AGENT3_TEST_FEEDER) and --bus (default 60) pick another feeder and charger bus.
-A solve that doesn't converge is retried with max_iterations 50, then 100 (SKILL.md's rule); a feeder
-whose first solve converges (the 123-bus) gives exactly the same calls as before. Every solve passes
-max_control_iter=AGENT3_MAX_CONTROL_ITER (default 100), as SKILL.md v0.3.3 does.
+--case picks a named recording (CASES below). --scrub replaces the feeder's folder with <FEEDER_DIR> in the saved
+text and index (use it for the test fixtures); the station model is in <FEEDER_DIR>/_derived/.
+A solve that doesn't converge is retried with max_iterations 50, then 100 (SKILL.md's rule). Every solve
+passes max_control_iter=AGENT3_MAX_CONTROL_ITER (default 100), as SKILL.md does.
+
+The call sequence (v0.4.0; the test fixtures rely on it):
+  a. compile the model, model summary, buses, regcontrols, pd_elements, transformers, loads
+  b. readings BEFORE any solve (summary, LN voltages: both fail)
+  c. baseline solve, then summary, voltage violations, thermal violations, loading, LN voltages, transformers,
+     one get_element_data per capacitor
+  d. compile the station model, model summary, buses
+  e. readings after that compile, BEFORE solving (summary, LN voltages: stale-state behaviour)
+  f. one get_element_data per station load, the with-station solve and the same readings as c
 """
 
 from __future__ import annotations
@@ -25,30 +33,37 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import math
 import sys
 from pathlib import Path
 
 from config import FILTER_SCRIPT
+from agent3.connection import Stop, plan_connection, write_station_master
+from agent3.models import ChargerSpec, GridRequest
 from agent3.runner import _content_text, server_command_problem, utc_stamp
 from agent3.settings import load_settings
 
-BUS = "60"
-KW = 3000.0  # default; --kw overrides
-CHARGER = "ev_charger_60"
 V_MIN, V_MAX = 0.95, 1.05
 
+# name -> (bus, station type, ports, kW per port) on AGENT3_TEST_FEEDER (the IEEE 123-bus)
+CASES = {
+    "dc600": ("60", "dc_fast", 4, 150.0),
+    "dc2400": ("60", "dc_fast", 16, 150.0),
+    "l2_35": ("60", "level2_commercial", 5, 7.0),
+    "l2_610": ("610", "level2_commercial", 5, 7.0),
+}
 
-def _scrub(text: str, feeder: Path) -> str:
-    """The feeder's folder -> <FEEDER_DIR>, as plain text and JSON-escaped (once and twice)."""
-    folder = str(feeder.parent)
-    for form in (json.dumps(json.dumps(folder)[1:-1])[1:-1], json.dumps(folder)[1:-1], folder):
-        text = text.replace(form, "<FEEDER_DIR>")
+
+def _scrub(text: str, folders: dict[str, Path]) -> str:
+    """Each folder -> its placeholder, as plain text and JSON-escaped (once and twice)."""
+    for placeholder, folder in folders.items():
+        f = str(folder)
+        for form in (json.dumps(json.dumps(f)[1:-1])[1:-1], json.dumps(f)[1:-1], f):
+            text = text.replace(form, placeholder)
     return text
 
 
-async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
-               feeder: Path | None = None, bus: str = BUS) -> Path:
+async def main(bus: str, station_type: str, ports: int, kw_per_port: float, out: Path | None = None,
+               scrub: bool = False, feeder: Path | None = None) -> Path:
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools
 
@@ -58,10 +73,12 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
             raise SystemExit("Set AGENT3_TEST_FEEDER to the IEEE123Master.dss path (see .env.example), or give --feeder.")
         feeder = Path(settings.test_feeder)
     feeder = Path(feeder)
-    charger = CHARGER if bus == BUS else f"ev_charger_{bus}"
     bad = server_command_problem(settings)
     if bad:
         raise SystemExit(bad)
+    request = GridRequest(model_file=str(feeder), bus=bus, charger=ChargerSpec(
+        kw=ports * kw_per_port, station_type=station_type, ports=ports, kw_per_port=kw_per_port))
+    folders = {"<FEEDER_DIR>": feeder.resolve().parent}
 
     out_dir = Path(out) if out is not None else Path(settings.runs_dir) / "tests" / "tool_dumps" / utc_stamp()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -88,7 +105,8 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
                     text = _content_text(getattr(res, "content", res))
                 except Exception as e:
                     text = f"Tool error: {e}"
-            saved, saved_args = (_scrub(text, feeder), json.loads(_scrub(json.dumps(kwargs), feeder))) if scrub                 else (text, kwargs)
+            saved, saved_args = (_scrub(text, folders), json.loads(_scrub(json.dumps(kwargs), folders))) if scrub \
+                else (text, kwargs)
             (out_dir / f"{n:03d}_{name}.txt").write_text(saved, encoding="utf-8")
             index.append({"call": n, "tool": name, "args": saved_args, "chars": len(saved), "first_200": saved[:200]})
             (out_dir / "index.json").write_text(json.dumps(index, indent=2), encoding="utf-8")
@@ -105,22 +123,9 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
             for c in cap_names:
                 await call("get_element_data", element_class="capacitor", element_name=c)
 
-        # a. load and inspect
-        await call("compile_opendss_file", dss_file=str(feeder), force_recompile=True)
-        await call("get_model_summary_records")
-        buses = json.loads(await call("get_buses_records"))["payload"]  # tools wrap results in {"success", "payload"}
-        await call("get_regcontrols_records")
-        pd = json.loads(await call("get_pd_elements_records"))["payload"]
-
-        names = [n.lower() for n in buses["name"]]
-        kv_ln = buses["kv_base"][names.index(bus.lower())]
-        kv_ll = kv_ln * math.sqrt(3)
-        caps = [n.split(".", 1)[1] for n in pd["name"] if n.lower().startswith("capacitor.")]
-        print(f"bus {bus}: kv_base(LN)={kv_ln} -> charger kV={kv_ll}; capacitors={caps}", flush=True)
-
         async def solve() -> None:
             """solve_snapshot, then SKILL.md's retries (50, 100) only if it didn't converge; every call with
-            max_control_iter=AGENT3_MAX_CONTROL_ITER, as SKILL.md (v0.3.3) says."""
+            max_control_iter=AGENT3_MAX_CONTROL_ITER."""
             mci = settings.max_control_iter
             text = await call("solve_snapshot", max_control_iter=mci)
             for max_it in (50, 100):
@@ -131,6 +136,27 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
                     return  # not a normal solve result: keep it as is, no retry
                 text = await call("solve_snapshot", max_iterations=max_it, max_control_iter=mci)
 
+        # a. load and inspect (and the tables the connection plan needs)
+        await call("compile_opendss_file", dss_file=str(feeder), force_recompile=True)
+        await call("get_model_summary_records")
+        buses = json.loads(await call("get_buses_records"))["payload"]  # tools wrap results in {"success", "payload"}
+        await call("get_regcontrols_records")
+        pd = json.loads(await call("get_pd_elements_records"))["payload"]
+        transformers = json.loads(await call("get_transformers_records"))["payload"]
+        loads = json.loads(await call("get_loads_records"))["payload"]
+        caps = [n.split(".", 1)[1] for n in pd["name"] if n.lower().startswith("capacitor.")]
+
+        plan = plan_connection(request, buses, transformers, (loads or {}).get("name") or [],
+                               settings.service_max_kv_ll)
+        if isinstance(plan, Stop):
+            raise SystemExit(f"the connection plan stops this case: {plan.status}: {plan.reason}")
+        path, text = write_station_master(feeder, plan, settings.allowed_roots)
+        plan = plan.model_copy(update={"station_master": str(path)})
+        saved_plan = {"plan": plan.model_dump(mode="json"), "master_text": text}
+        (out_dir / "plan.json").write_text(_scrub(json.dumps(saved_plan, indent=2), folders) if scrub
+                                           else json.dumps(saved_plan, indent=2), encoding="utf-8")
+        print(f"bus {bus}: {plan.action}, building bus {plan.building_bus}; capacitors={caps}", flush=True)
+
         # b. readings BEFORE any solve
         await call("get_results_summary_records")
         await call("get_voltage_mag_ln_nodes_records")
@@ -139,19 +165,18 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
         await solve()
         await readings(caps)
 
-        # d. add the charger
-        await call("is_element_in_model", element_class="load", element_name=charger)
-        await call("add_element", element_class="load", element_name=charger,
-                   properties={"bus1": f"{bus}.1.2.3", "phases": 3, "kV": kv_ll, "kW": kw,
-                               "pf": 1.0, "model": 1, "conn": "wye", "status": "fixed"})
+        # d. compile the station model
+        await call("compile_opendss_file", dss_file=str(path), force_recompile=True)
+        await call("get_model_summary_records")
+        await call("get_buses_records")
 
-        # e. readings AFTER add_element, BEFORE solving (stale-state behaviour)
+        # e. readings after that compile, BEFORE solving (stale-state behaviour)
         await call("get_results_summary_records")
         await call("get_voltage_mag_ln_nodes_records")
 
-        # f. confirm, solve, readings
-        await call("is_element_in_model", element_class="load", element_name=charger)
-        await call("get_element_data", element_class="load", element_name=charger)
+        # f. confirm the loads, solve, readings
+        for ld in plan.loads:
+            await call("get_element_data", element_class="load", element_name=ld.name)
         await solve()
         await readings(caps)
 
@@ -161,10 +186,15 @@ async def main(kw: float = KW, out: Path | None = None, scrub: bool = False,
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kw", type=float, default=KW, help="Charger kW (default 3000)")
+    ap.add_argument("--case", choices=sorted(CASES), help="A named recording (bus, station, ports, kW per port)")
+    ap.add_argument("--bus", default="60")
+    ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial"], default="dc_fast")
+    ap.add_argument("--ports", type=int, default=4)
+    ap.add_argument("--kw-per-port", type=float, default=150.0)
     ap.add_argument("--out", type=Path, help="Output folder (default runs/tests/tool_dumps/<stamp>/)")
-    ap.add_argument("--scrub", action="store_true", help="Replace the feeder folder with <FEEDER_DIR>")
+    ap.add_argument("--scrub", action="store_true", help="Replace machine folders with placeholders")
     ap.add_argument("--feeder", type=Path, help="Master .dss file (default AGENT3_TEST_FEEDER)")
-    ap.add_argument("--bus", default=BUS, help=f"Charger bus (default {BUS})")
     a = ap.parse_args()
-    asyncio.run(main(a.kw, a.out, a.scrub, a.feeder, a.bus))
+    if a.case:
+        a.bus, a.station_type, a.ports, a.kw_per_port = CASES[a.case]
+    asyncio.run(main(a.bus, a.station_type, a.ports, a.kw_per_port, a.out, a.scrub, a.feeder))

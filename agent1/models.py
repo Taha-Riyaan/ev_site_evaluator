@@ -16,7 +16,8 @@ from station import StationProfile
 AgentName = Literal["orchestrator", "agent3", "agent4", "agent5", "agent6"]
 
 StopReason = Literal[
-    "invalid_input", "not_three_phase", "setup_problem", "bus_not_found", "phase_mismatch",
+    "invalid_input", "setup_problem", "bus_not_found", "phase_mismatch",
+    "multiple_service_transformers", "bus_level_not_supported", "station_too_large",
     "charger_not_converged", "base_not_converged", "blocked_by_checker", "limit_reached", "service_unavailable",
     "interpretation_failed", "grid_study_failed",
 ]
@@ -24,7 +25,7 @@ StopReason = Literal[
 FAILED_STOP_REASONS: frozenset[str] = frozenset(
     {"setup_problem", "service_unavailable", "interpretation_failed", "grid_study_failed"})
 
-Notice = Literal["not_reviewed", "needs_review", "rule_assigned_verdict"]
+Notice = Literal["not_reviewed", "needs_review", "rule_assigned_verdict", "level2_power_above_208v"]
 
 
 class _Strict(BaseModel):
@@ -120,6 +121,9 @@ class FinalOutput(_Strict):
     notices: list[Notice]
     stop_reason: Optional[StopReason] = None
     user_message: Optional[str] = Field(default=None, description="Plain language: what happened and what to do next.")
+    connection_summary: Optional[str] = Field(
+        default=None, description="One line, built by code from Agent 3's connection plan: where and how the station "
+                                  "was connected. Empty when no plan was built (e.g. the run stopped at the bus check).")
     run_folder: str = Field(description="Relative to the runs folder.")
     steps: int = Field(ge=0, description="The number of history entries.")
 

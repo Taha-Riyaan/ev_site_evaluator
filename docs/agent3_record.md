@@ -1,6 +1,6 @@
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · last edited 2026-11-23
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · **v0.4.0 (2026-11-30 to 2026-12-06): business Level 2 per wire pair and service transformers; section 17** · last edited 2026-12-06
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -8,7 +8,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 
 ## 1. What Agent 3 is
 
-- **Role:** given a feeder model, a bus and a charger, it solves the feeder **without** the charger (baseline), adds the charger, solves **again**, and compares the two. It reports **facts only**.
+- **Role:** given a feeder model, a bus and a charger, it solves the feeder **without** the charger (baseline), adds the charger, solves **again**, and compares the two. It reports **facts only**. *(Since v0.4.0, section 17: code plans how the station connects, through a transformer to a building bus, and writes a station model; the LLM compiles that model instead of adding a charger.)*
 - **Checking the bus** (it exists, it has three phases): **Agent 3's code preflight, since v0.3.4 (2026-11-22; section 15)**, before any LLM call. This was Agent 2's job in the design; Agent 2 has been removed (Orchestrator contract §2.2).
 - **Not its job:**
   - Whether the results are believable: Agent 4 (Result Checker).
@@ -755,7 +755,7 @@ Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). B
 
 ### D4: load levels
 - **Request:** `load_levels` = `as_modelled` (the default) or `standard`. CLI: `--load-levels standard`.
-- **How a level is applied:** there's no PowerMCP tool for the load multiplier. Code writes `<model stem>__loadmult_<m>.dss` (`Redirect "<model>"` and `Set loadmult=<m>`) into `FLOW_DERIVED_MODELS_DIR`, which must be under the allowed roots. It's never written next to the model's files. `as_modelled` uses the model unchanged.
+- **How a level is applied:** there's no PowerMCP tool for the load multiplier. Code writes `<model stem>__loadmult_<m>.dss` (`Redirect "<model>"` and `Set loadmult=<m>`) into `FLOW_DERIVED_MODELS_DIR`, which must be under the allowed roots. It's never written next to the model's files. *(Changed 2026-12-06, section 17: into `<feeder folder>/_derived/` with a relative Redirect; `FLOW_DERIVED_MODELS_DIR` removed.)* `as_modelled` uses the model unchanged.
 - **The charger is added with `status=fixed`;** the read-back shows `status` → `['fixed']`, and code checks it.
 - **Each level is a full child run** (`<run_id>_L100`, `_L070`, `_L040`) with its own folder and checkpoint. `runs/<run_id>/levels.json` and a code-built summary line combine them, with no extra LLM call. A failure at one level doesn't stop the others.
 - **Agent 3's request carries `load_level`,** echoed in its result, and Agent 5's R-LIM names it ("the model's own load level" / "the model's loads scaled by 0.4").
@@ -898,3 +898,76 @@ Each turn resent the same fixed start of the request (the 55 PowerMCP tool schem
 - **The "a price field is needed only if those tokens were used" rule also covers input and output:** a model with no output price but 0 output tokens is now priced (before, its cost was empty).
 - **The existing test prices** in `agent1/testing/test_parts.py` use $3 / $15 for `claude-sonnet-5-5`. Test data only; worth correcting to $2 / $10 so it isn't copied.
 - **`run_case` still logs no tokens** (section 6.6).
+
+## 17. v0.4.0: business Level 2 per wire pair, and service transformers (built 2026-11-30 to 2026-12-06)
+
+Planned in `docs/businesss_l2_and_service_transformer_build_plan.md` (all decisions approved by Taha), built by Claude Code on branch `business-l2-and-transformer`. Procedure 0.4.0.
+
+### What changed
+- **Station types:** `dc_fast`, `level2_commercial`. `level2_home` removed.
+- **Every station connects through a transformer**, or directly at a three-wire ≤ 240 V bus. **The connection plan is built by code in the preflight** (`agent3/connection.py`), before any LLM call:
+
+| Chosen bus | DC fast | Business Level 2 |
+|---|---|---|
+| Above 33 kV | stop `bus_level_not_supported` | same |
+| Feeder bus (> 1, ≤ 33 kV), not 3 wires | `phase_mismatch` | `phase_mismatch` |
+| Feeder bus, 3 wires | new pad-mount to a new 480 V building bus | 1 suitable existing transformer (3-phase, high side on the bus, 208 V wye low side): use its building bus · several: stop `multiple_service_transformers` (lists the building buses) · none: new pad-mount to a new 208 V building bus |
+| Low voltage (≤ 1 kV) | stop `bus_level_not_supported` | ≤ 240 V, 3 wires: direct · > 240 V and ≤ 600 V, 3 wires: new dry-type step-down to a new 208 V bus · > 600 V: stop `bus_level_not_supported` · not 3 wires: `phase_mismatch` |
+
+- **New transformers:** the smallest standard size ≥ the full load (ports × kW per port, simultaneity not applied, kVA = kW at pf 1.0). Pad-mount sizes from Con Edison EO-6229 §4.8.6.1 (208 V: 150–1,000 kVA; 480 V: 500–2,500 kVA); dry-type from US DOE 10 CFR 431.196 (15–1,000 kVA). Above the largest: stop `station_too_large`. Impedance 5.75% as `XHL` (EO-5015 Appendix D, top of every range; DOE 431.192 Table 2). Resistance and winding connection left at the OpenDSS defaults.
+- **Loads:** DC fast is one three-phase load at 0.48 kV. Business Level 2 is one single-phase load per wire pair, ports rotating A-B, B-C, C-A (`phases=1 bus1=<bus>.1.2 kV=0.208`); kW per pair = ports on it × kW per port × simultaneity. All `model=1`, pf 1.0, `status=fixed`.
+- **Names:** `ev_tx_<bus>`, `ev_tx208_<bus>`, `ev_bldg_<bus>`, `ev_bldg208_<bus>`, loads `ev_charger_<bus>` (`_ab`, `_bc`, `_ca`); a taken name gets `_2`, `_3` and the code caveat `charger_name_changed`.
+
+### The two-file study
+- **The baseline** compiles and solves the request's own model file, as before.
+- **The with-station run** compiles a **station model** that code writes in `<feeder folder>/_derived/`: a relative Redirect to the model (e.g. `Redirect "../IEEE123Master.dss"`), the planned elements, then for new buses **`MakeBusList` and `SetkVBase`**. Load-level masters go in the same folder (`<stem>__loadmult_<m>.dss`), and a level's station model redirects to that level's master. The file name is `<stem>__station_<hash of its text>.dss`, the same on any machine.
+- **Why two files:** PowerMCP has no tool to set a bus's voltage base. A bus added with `add_element` gets `kv_base` 0, and OpenDSS then reports its voltages in volts as if they were per unit (117.9 "pu"; the feeder max read 122.36). **`MakeBusList` is needed:** without it `SetkVBase` silently does nothing, because the new bus isn't in the bus list yet.
+- **Why `_derived` next to the feeder** (2026-12-06): one shared `FLOW_DERIVED_MODELS_DIR` let feeders with the same file name (`Master.dss`) overwrite each other's generated files, and absolute Redirects made the files machine-specific. No reason for the old "never next to the model" rule was recorded; the feeder's own files are still never changed. `FLOW_DERIVED_MODELS_DIR` removed. Checked at use: `FLOW_ALLOWED_ROOTS` is set and holds the folder, and the folder is writable.
+
+### Procedure 0.4.0 (`SKILL.md`)
+- Steps 1–4 unchanged, except the LLM no longer computes a kV.
+- **Step 5:** compile the station model (path in the first message, with the connection plan); `get_model_summary_records` → `station.model_summary`; `get_buses_records` → `station.buses`.
+- **Step 6:** one `get_element_data(load)` per planned load → `station.loads`.
+- **New transformers are confirmed from the with-station `get_transformers_records`** (step 8): `get_element_data` on a new transformer before a solve stops the PowerMCP server.
+- The LLM never calls `add_element` (checklist K10 flags it); `edit_element` only on the station's own elements.
+
+### Checks
+- **Pointer checks (back to the LLM):** the station pointers (after the last station-model compile and edit, one per load), each load read back against the plan (`bus1`, `phases`, `kv`, `kw`, `pf`, `model`, `conn` wye, `status` fixed), each new transformer read back from the with-station table (`phases`, `windings`, `buses`, `kvs` to 1e-3, `kvas`, `xhl`). **(d)** the baseline is solved on the request's model file and the with-station run on the station model.
+- **Integrity checks (code; a failure is `unexpected_error`):** **(a)** the station model is exactly what code wrote, holding only a Redirect to the model, the planned elements, `MakeBusList` and `SetkVBase`; **(b)** the model's files are unchanged since the preflight (SHA-256); **(c)** every model-summary count = the original's + exactly the station's elements; the new buses carry their planned kV base.
+
+### Output changes
+- `ChargerSpec`: `station_type`, `ports`, `kw_per_port`, `simultaneity`.
+- New statuses `multiple_service_transformers`, `bus_level_not_supported`, `station_too_large` (stage `bus_check`).
+- `RunFacts.connection` (the plan; required for `ok` from procedure 0.4.0; older results still load). `charger_kv_ll` and `charger_name` now describe the station's loads.
+- `Snapshot.building_bus_v_pu`; `Comparison.building_bus_delta_v_pu` (empty when the building bus is new). `charger_bus_v_pu` is still the chosen bus.
+- Submission: `station` pointers replace `charger`.
+- **Caveats:** `assumed_service_transformer` (code; specs and sources) for each new transformer. `no_service_transformer` retired (kept for old results). `charger_name_changed` is now code's; the LLM may submit only `value_unavailable` and `other`.
+
+### Found (free probes, 2026-11-30)
+- **OpenDSS defaults:** winding connection wye–wye (`conns=[wye, wye, ]`); with `XHL=5.75`, `%Rs=[0.2, 0.2]` (0.4% total, `%loadloss` 0.4), `%noloadloss` 0, `%imag` 0, normal rating 1.1 × kVA.
+- **A one-phase load across two nodes:** `phases=1 bus1=<bus>.1.2 kV=0.208`, connection left at the default (reads back `wye`).
+- **`get_transformers_records`:** text columns per transformer (`buses` like `'[61s, 610, ]'`, `conns`, `kvs`, `kvas`, `xhl`, `%rs`, `phases`, `windings`, `tap` and about 60 more).
+- **123-bus:** one three-phase 480 V bus (`610`), fed by `xfm1` (4.16→0.48 kV, delta–delta, 150 kVA); no suitable 208 V transformer.
+- **8500:** 647 three-phase 12.47 kV buses; 2,354 secondaries at kv_base 0.12, never three-wire; 1,177 single-phase centre-tap transformers; no suitable transformer. **Its high-voltage buses are 115 kV** (the build plan said 66 kV).
+
+### Results (stand-in, real PowerMCP, free)
+
+| Case | Connection | Feeder kW change | Calls | Notes |
+|---|---|---|---|---|
+| 123-bus DC fast 4×150 | 750 kVA, 4.16→0.48 kV | +629.0 | 30 | 3 regulators tap |
+| 123-bus DC fast 16×150 | 2,500 kVA | +2,591.9 | 30 | new undervoltage `ev_bldg_60.1` 0.9491 pu (service); `reg1a` 135% (real rating) |
+| 123-bus Level 2 5×7, bus 60 | 150 kVA, 4.16→0.208 kV | +36.2 | 32 | wire B 25.5% vs A 19.5%, C 19.4% |
+| 123-bus Level 2 5×7, bus 610 | 45 kVA dry-type, 0.48→0.208 kV | +36.3 | 32 | wire B 85.5% vs A/C 65.3% |
+| 8500 DC fast 4×150, `m1047325` | 750 kVA, 12.47→0.48 kV | +752.0 | 44 | budget 70 |
+| 8500 Level 2 5×7, `m1047325` | 150 kVA | +42.4 | 46 | wire B 25.2% vs 19.3% |
+
+- **Load levels** with the station (2026-12-06): as modelled 3,615 → 3,651 kW; 0.7: 2,502 → 2,538; 0.4: 1,420 → 1,455.
+
+### Tests
+- **Answer key** (regenerated with Taha's OK): cases `ok_600`, `ok_2400` (replaces `ok_3000`: 3 MW is above 2,500 kVA and stops), `ok_l2_35`, `ok_l2_610`; stop cases `bad_bus`, `phase_bus`, `too_large_3000`, `dc_on_lv`, `missing_file`. `reference.py` builds the same connection with its own copy of the rules.
+- **Checklist:** new **K12** (connection matches the key) and **K13** (per-wire: the most-loaded wire is the transformer's most-loaded phase). Stand-in **75/75**.
+- **Offline:** 710 pass, including the new `agent3/testing/test_connection.py` (every row of the rule, sizing, pairs for 1–6 ports, the station model and its checks).
+
+### Still open
+- **No live LLM run on procedure 0.4.0 yet.**
+- **The direct, existing-transformer and multiple-transformer paths** are tested only on synthetic tables: neither feeder has them. A tiny synthetic feeder would test them through PowerMCP for free.

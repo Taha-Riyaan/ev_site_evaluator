@@ -75,6 +75,8 @@ class RunState(BaseModel):
     pending_choice: Optional[PendingChoice] = None
     agent5_guidance: Optional[str] = None
     agent5_model: Optional[str] = None
+    intake_notices: list[str] = Field(default_factory=list, description="Warnings from the intake (e.g. the "
+                                                                        "Level 2 power warning) for the final output.")
 
     # --- load level (D4): set for each level's run by agent1/graph.py run_evaluation_levels; empty otherwise ---
     load_level: Optional[str] = Field(default=None, description="'as_modelled' or the multiplier, e.g. '0.7'. "

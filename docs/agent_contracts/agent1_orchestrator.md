@@ -1,10 +1,11 @@
 # Agent 1 (Orchestrator): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12) · **Agent 2 and demo mode removed 2026-11-22 (§2.2)**; live load-level run added (§6) · **2026-11-23: cache-aware cost logging (§4.5); live runs with Agent 3 prompt caching (§6, item 8)**
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12) · **Agent 2 and demo mode removed 2026-11-22 (§2.2)**; live load-level run added (§6) · **2026-11-23: cache-aware cost logging (§4.5); live runs with Agent 3 prompt caching (§6, item 8)** · **2026-11-29: the HTTP API recorded as a second entry point (§2.13)** · **2026-12-06: business Level 2 and service transformers (§7)**
 
 This contract records what the Orchestrator takes in, how it routes the run and what it returns.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
 - **The agents it calls:** Agent 3 (`claude/Agent3_Grid_Agent_Record.md`), Agent 4 (`claude/agent_contracts/agent4_result_checker.md`), Agent 5 (`claude/agent_contracts/agent5_interpreter.md`).
+- **The web form and HTTP API around it:** `claude/UI_Record.md` (summary in §2.13).
 
 **Format.** Field tables use the same layout as the Agent 4 and 5 contracts: name, type, whether it's required, meaning, example. Every field is meant to map one-to-one onto a Pydantic model.
 
@@ -21,11 +22,10 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 ### 2.1 Intake: form input for now
 - **A structured form** with fixed fields is the input for now (section 4.1).
 - **A free-text front end was wanted, but is benched** (2026-11-22; a working UI exists). Had it been built: an LLM turns the text into the form's fields and shows them back to the user for confirmation before anything runs (2.10).
-- **The Orchestrator builds Agent 3's `ChargerSpec`** from the station profile. Agents 4 and 5 also take the profile.
+- **The Orchestrator builds Agent 3's `ChargerSpec`** from the station profile *(since 2026-11-30 with `station_type`, `ports`, `kw_per_port` and `simultaneity` as well as `kw`: Agent 3 builds the connection from them, §7)*. Agents 4 and 5 also take the profile.
 - **Presets per station type** (typical kW per port) are possible later (low priority). They must be **sourced**, e.g. the AFDC ranges, and shown as editable, never applied silently.
-- **The three-phase check before the grid run: "is this a three-phase connection?"**
+- ~~**The three-phase check before the grid run: "is this a three-phase connection?"**~~ **Removed 2026-12-06 (§7):** both station types (`dc_fast`, `level2_commercial`) are three-phase, and `level2_home` (the only single-phase one) was removed, so the check could never fire. An unknown station type fails form validation (`invalid_input`).
   - Only three-phase stations are supported for now.
-  - A station type that needs any other connection (single-phase, e.g. `level2_home`; or two-phase) is rejected **before** Agent 3 runs, with a clear reason.
   - Separately, a bus that isn't three-phase is caught by **Agent 3's code preflight** (`phase_mismatch`), before any LLM call *(since 2026-11-22; previously by Agent 3's LLM)*.
 
 ### 2.2 Agent 2 (Site Resolver): removed (2026-11-22)
@@ -45,10 +45,13 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 
 | Outcome | Route |
 |---|---|
-| Intake fails the three-phase check, or a field is invalid (including a blank `bus` or `model_file`) | Stop before any agent runs. Tell the user why |
+| A field is invalid (including a blank `bus` or `model_file`, or an unknown station type) | Stop before any agent runs. Tell the user why *(the three-phase intake check was removed 2026-12-06, §7)* |
 | Agent 3 `model_not_found`, `compile_failed` | Stop: a setup problem. Tell the user |
 | Agent 3 `bus_not_found` | **Stop with `bus_not_found`.** Since 2026-11-22 Agent 3's code preflight finds it before any LLM call ($0) |
 | Agent 3 `phase_mismatch` | Back to the user, with the reason. **Never pick another bus automatically:** that would silently change the user's site. (Suggesting a nearby three-phase bus was an Agent 2 idea; out of scope.) Since 2026-11-22 found in Agent 3's code preflight ($0) |
+| Agent 3 `multiple_service_transformers` *(2026-11-30)* | **Stop** (`R-A3-MULTIPLE-TRANSFORMERS`): the bus feeds several buildings; the message lists their building buses. Never pick one automatically. Found in Agent 3's code preflight ($0) |
+| Agent 3 `bus_level_not_supported` *(2026-11-30)* | **Stop** (`R-A3-BUS-LEVEL`): the bus's voltage doesn't suit the station (DC fast on a low-voltage bus, any bus above 33 kV, a Level 2 step-down above 600 V). Preflight, $0 |
+| Agent 3 `station_too_large` *(2026-11-30)* | **Stop** (`R-A3-STATION-TOO-LARGE`): above the largest standard transformer. Preflight, $0 |
 | Agent 3 `charger_add_failed`, `step_limit_reached` | Rerun Agent 3 **once**, then stop |
 | Agent 3 `base_not_converged` | Stop: the feeder itself doesn't solve, and Agent 3 already retried |
 | Agent 3 `charger_not_converged` | **Report to the user that the feeder couldn't be solved with this charger, with no verdict and no stated cause.** The cause is unknown until it's investigated: it could be a real "load too large" result or purely numerical. A natural case for follow-up studies (D) later |
@@ -134,7 +137,7 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **Off by default.** `load_levels = "as_modelled"` runs one study at the model's own load, so behaviour and cost are unchanged.
 - **Opt-in: `load_levels = "standard"`,** or `--load-levels standard` on the CLI. It runs **three independent studies:** as modelled, load multiplier **0.7** and **0.4**. The levels are the user's choice, not a planning standard. They're defined in one place (`LEVEL_SETS` in `agent1/load_levels.py`).
 - **How a level is applied:**
-  - code writes a two-line master (`Redirect "<model>"` and `Set loadmult=<m>`) into **`FLOW_DERIVED_MODELS_DIR`**, which must be under the allowed roots, or the run stops with `invalid_input`;
+  - code writes a two-line master (`Redirect "<model>"` and `Set loadmult=<m>`) into ~~**`FLOW_DERIVED_MODELS_DIR`**~~ **`<feeder folder>/_derived/`, with a relative Redirect (since 2026-12-06, §7)**, which must be under the allowed roots, or the run stops with `invalid_input`;
   - it's never written next to the model's files, and it's rewritten only if its content differs;
   - Agent 3 adds the charger with `status=fixed`, so the multiplier doesn't scale it.
 - **Each level is a complete normal run** (Agents 3–5) with its own run ID (`<run_id>_L100`, `_L070`, `_L040`), folder and checkpoint, so each stays resumable. They run one after another.
@@ -143,6 +146,23 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **Agent 3's request carries `load_level`** (`as_modelled`, `0.7`, `0.4`), echoed in its result. Agent 5's R-LIM names it.
 - **Cost:** about 3× a single run. Estimated about $2.30 on the 8500; **measured $1.96** (§6, item 6), before Agent 3's prompt caching.
 - **Tested** with stand-ins on the 8500 (Agent 3 record §14), and **live on the 8500 on 2026-11-22** (§6, item 6).
+
+### 2.13 Entry points: the CLI and the HTTP API (built 2026-11-22; recorded here 2026-11-29)
+- **Two entry points call the same graph:** the CLI, `python -m agent1.run` (§6, item 3), and an **HTTP API** (FastAPI, `back_end/main.py`) with a web form (`front_end/`). Start: `python -m uvicorn back_end.main:app` from the repo root. Full detail: `claude/UI_Record.md` §2–3.
+- **Endpoint: `POST /api/evaluations`** takes `EvaluationRequest` (4.1) **unchanged** and answers when the run has finished.
+  - **Test mode:** `?standin=true` runs the free scripted stand-ins (the CLI's `--standin`). The response carries `test_mode: true`, and the page shows "Test mode: scripted results, not a real study".
+  - **Load levels in one request:** `load_levels: "standard"` runs all three levels (`run_evaluation_levels`, 2.12); otherwise one run (`run_evaluation`).
+- **Response: `EvaluationResponse`,** a wrapper defined in `back_end/`; **no agent's models changed** and the `FinalOutput` (4.6) is passed through unchanged.
+  - `run_id`; `test_mode`;
+  - `runs`: one per run, or per load level, each with `run_id`, `level`, the `FinalOutput`, `error`, `steps` (each history entry with tokens, its cost and `cost_notes`), `cost_usd`, `cost_notes`, `run_folder`;
+  - `levels_summary` (the code-built summary line, 2.12); `total_cost_usd`; `total_cost_notes`.
+  - Cost is worked out as in 4.5; a missing price leaves the cost empty, with a note, never zero.
+- **Status codes:**
+  - **422:** an invalid form, rejected before anything runs (including the removed `mode` field);
+  - **200:** the run finished, including a normal stop (e.g. `phase_mismatch`, `bus_not_found`) with its stop reason in the `FinalOutput`;
+  - **500:** an error during the run, as JSON with the message, run ID and run folder.
+- **Each evaluation runs on its own worker thread with a fresh event loop.** Why: on Windows, uvicorn 0.54's `--reload` mode uses an event loop that can't start subprocesses, and Agent 3 starts the PowerMCP server as one; without this, every run under `--reload` failed. It also keeps the server responsive during long runs.
+- **Scope (decided 2026-11-22, Taha):** single user, local machine; no login, no job queue, no time limit, one evaluation per request. **No resume over the API** (the CLI's `--resume` covers it). If the connection drops, the run carries on on the server; its run ID is printed to the uvicorn console at the start and its results are saved under `runs/` as usual.
 
 ## 3. Reserved for later: follow-up studies (option D)
 - **A route Interpreter → Orchestrator → grid study,** allowed but unused for now. Agent 5's output has a reserved `followup_request` field, always empty for now.
@@ -165,19 +185,19 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 
 | Field | Type | Required | Meaning | Example |
 |---|---|---|---|---|
-| `station_type` | one of `dc_fast` / `level2_commercial` / `level2_home` | yes | The kind of station (confirmed 2026-11-09) | `dc_fast` |
+| `station_type` | one of `dc_fast` / `level2_commercial` *(`level2_home` removed 2026-11-30)* | yes | The kind of station (confirmed 2026-11-09) | `dc_fast` |
 | `ports` | whole number ≥ 1 | yes | The number of ports | `4` |
 | `kw_per_port` | number > 0 | yes | The power per port, in kW | `150` |
 | `simultaneity` | number, above 0 and up to 1 | no (default 1.0) | The share of ports drawing full power at once. 1.0 is the worst case | `1.0` |
 | `total_kw` | number | **computed by the Orchestrator, not entered** | `ports × kw_per_port × simultaneity`. Computed so it can never disagree with the other fields | `600` |
-| `phases` | 3 or 1 | **set by the Orchestrator from `station_type`, not entered** | `dc_fast` → 3, `level2_commercial` → 3, `level2_home` → 1. **Basis:** the station-type phase notes in the Agent 3 record §6.1, an assumption from earlier work. Anything other than 3 fails the three-phase check | `3` |
+| `phases` | 3 | **set by the Orchestrator from `station_type`, not entered** | `dc_fast` → 3, `level2_commercial` → 3. **Basis:** the station-type phase notes in the Agent 3 record §6.1, an assumption from earlier work | `3` |
 
 **Settings** *(phase 3)*:
 - **The default feeder:** `FLOW_DEFAULT_MODEL_FILE`, used when the form gives no `model_file`. A form without `model_file` when this isn't set fails with `invalid_input`.
 
 **Validation is strict:** unknown fields are rejected (e.g. the removed `mode` field; a request that still sends it gets an error).
 
-**Setting for load levels** *(2026-11-16)*: `FLOW_DERIVED_MODELS_DIR`, the folder for the generated load-level masters. It must be under the allowed roots, and it's required only for `standard`.
+~~**Setting for load levels** *(2026-11-16)*: `FLOW_DERIVED_MODELS_DIR`, the folder for the generated load-level masters. It must be under the allowed roots, and it's required only for `standard`.~~ **Removed 2026-12-06 (§7):** generated files go in `<feeder folder>/_derived/`.
 
 ### 4.2 Agent 2 (Site Resolver): removed 2026-11-22
 `SiteRequest` and `SiteResult` no longer exist. Their last definitions are at tag `agent2-stub-v0.1` (2.2).
@@ -237,7 +257,7 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
   - A price field is needed only if the step used those tokens (this applies to input and output too: a model with no output price but 0 output tokens is still priced).
   - If a needed field is missing, or the model has no entry, **that step's cost is left empty** (not a partial number), with a note: `No <field> in FLOW_LLM_PRICES for <model>.` or `No entry in FLOW_LLM_PRICES for <model>.`
   - **The run total is then also empty,** with the same note(s).
-  - **Where the notes appear:** the CLI (`Cost note:` lines under the totals, and under the all-levels total), `agent1.recheck` ("Tokens and cost"), `levels.json` (`cost_notes` per row, `total_cost_notes`), and the HTTP API and web form (UI record §2–3).
+  - **Where the notes appear:** the CLI (`Cost note:` lines under the totals, and under the all-levels total), `agent1.recheck` ("Tokens and cost"), `levels.json` (`cost_notes` per row, `total_cost_notes`), and the HTTP API and web form (2.13; UI record §2–3).
   - In code: `agent1/history.py` (`_price`, `step_cost_detail`, `run_cost_detail`; `step_cost` and `run_cost` keep their old signatures).
 - **Claude Sonnet 5.5 list prices,** per million tokens: input $2, output $10 (Claude API pricing page: https://platform.claude.com/docs/en/about-claude/pricing; confirmed again 2026-11-09); **cache read $0.10, 5-minute cache write $2.50** (Sonnet 5.5 model page: https://platform.claude.com/docs/en/models/sonnet-5-5/overview; confirmed by Taha 2026-11-23). Prices change, so check before relying on them.
 - **The cache read and write counts are not shown** in the CLI or web steps tables (total in/out only); they're in `history.json`.
@@ -254,8 +274,9 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 | `assigned_reason` | text, or empty | when `rule_assigned` | One line naming the violation rule(s) and the numbers | `V-A1: new overvoltage at 150r (1.0562 pu > 1.05)` |
 | `assigned_confidence` | `low`, or empty | when `rule_assigned` | Always `low` | `low` |
 | `needs_review` | true / false | yes | From Agent 4 | `false` |
-| `notices` | list of `not_reviewed` / `needs_review` / `rule_assigned_verdict` *(`illustrative_mapping` removed 2026-11-22)* | yes | Fixed notices to show. `not_reviewed` is always present until Agent 6 exists | `["not_reviewed"]` |
-| `stop_reason` | one of `invalid_input` / `not_three_phase` / `setup_problem` / `bus_not_found` / `phase_mismatch` / `charger_not_converged` / `base_not_converged` / `blocked_by_checker` / `limit_reached` / `service_unavailable` / `interpretation_failed` / `grid_study_failed` *(`site_not_resolved` removed 2026-11-22)* | when not `completed` | Why there's no verdict | `charger_not_converged` |
+| `notices` | list of `not_reviewed` / `needs_review` / `rule_assigned_verdict` / `level2_power_above_208v` *(`illustrative_mapping` removed 2026-11-22; `level2_power_above_208v` added 2026-11-30, §7)* | yes | Fixed notices to show. `not_reviewed` is always present until Agent 6 exists | `["not_reviewed"]` |
+| `connection_summary` *(2026-11-30)* | text, or empty | no | One line from Agent 3's connection plan: the bus, what was done there, the building bus, any new transformer, the loads (wire pairs for Level 2). Empty when no plan was built (e.g. a stop at the bus check) | `Bus 60 (feeder bus, 4.16 kV): new 750 kVA transformer ev_tx_60 (4.16 to 0.48 kV, 5.75% impedance) to new building bus ev_bldg_60; one three-phase 600 kW load.` |
+| `stop_reason` | one of `invalid_input` / `setup_problem` / `bus_not_found` / `phase_mismatch` / `multiple_service_transformers` / `bus_level_not_supported` / `station_too_large` / `charger_not_converged` / `base_not_converged` / `blocked_by_checker` / `limit_reached` / `service_unavailable` / `interpretation_failed` / `grid_study_failed` *(`site_not_resolved` removed 2026-11-22)* | when not `completed` | Why there's no verdict | `charger_not_converged` |
 | `user_message` | text | when not `completed` | **Plain language:** what happened and what the user can do next. **No cause is stated** unless one is known | `The feeder could not be solved with this charger, so no verdict could be given. You could try a smaller station.` |
 | `run_folder` | text | yes | Relative to the runs folder | `20261109T090000Z_1a2b3c/` |
 | `steps` | whole number | yes | The number of history entries | `5` |
@@ -267,9 +288,10 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
   - `state.py`: `RunState`
   - `agent1/`: the Orchestrator
   - `agent3/`, `agent4/`, `agent5/`
-  - `fixtures/`: shared frozen `GridResult`s for ok_600 and ok_3000, plus a freshness test
+  - `fixtures/`: shared frozen `GridResult`s for ok_600 and ok_2400 *(ok_3000 replaced 2026-11-30: 3 MW is now above the largest 480 V pad-mount and stops)*, plus a freshness test
+  - `back_end/`, `front_end/`: the HTTP API and web form (2.13) *(merged into `main` 2026-11-22)*
   - *(`agent2/`, the Agent 2 stub, was removed 2026-11-22; kept at tag `agent2-stub-v0.1`)*
-- **Dependencies** (in `pyproject.toml`, which replaced `requirements.txt`): `langgraph >=1.2.20,<2`, `langgraph-checkpoint-sqlite >=3.1.3,<4`.
+- **Dependencies** (in `pyproject.toml`, which replaced `requirements.txt`): `langgraph >=1.2.20,<2`, `langgraph-checkpoint-sqlite >=3.1.3,<4`; for the HTTP API, `fastapi` and `uvicorn`.
 - **Every agent entry point** takes optional `settings` and `llm` arguments for stand-ins, as Agent 3 does.
 - **Token use** is logged with LangChain's usage-metadata callback, around every agent call, without changing any agent. Stand-in runs log empty token fields.
 - **Phase 3** built the plain-code parts of `agent1/` (`models`, `settings`, `intake`, `routing`, `limits`, `history`, `final_output`, `escalation`) and the `agent2/` stub (since removed).
@@ -284,7 +306,7 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 ## 6. Still to do, and live runs
 1. ~~**The routing table as code**~~ **Done** (phases 3–4; 2.4).
 2. ~~**The test plan**~~ **Done offline** (phase 4): every route in 2.4 run through the graph with stand-in agents, plus the limits, clearing, escalation, the bounded LLM and resuming from a checkpoint.
-3. ~~**Phase 5**~~ **Done.** The entry point is `python -m agent1.run` (`--bus`, `--model-file`, the station options e.g. `--station-type dc_fast --ports 4 --kw-per-port 150`, `--form`, `--resume`, `--load-levels standard`, `--standin` for a free full run; exit codes 0 completed, 2 stopped, 1 failed). *(`--demo` removed 2026-11-22.)* 368 offline tests passed at the time.
+3. ~~**Phase 5**~~ **Done.** The entry point is `python -m agent1.run` (`--bus`, `--model-file`, the station options e.g. `--station-type dc_fast --ports 4 --kw-per-port 150`, `--form`, `--resume`, `--load-levels standard`, `--standin` for a free full run; exit codes 0 completed, 2 stopped, 1 failed). *(`--demo` removed 2026-11-22.)* 368 offline tests passed at the time. *(The second entry point, the HTTP API, came 2026-11-22: 2.13.)*
    - **First live run** (2026-11-09, run `20261109T111420Z_46a68d`, `demo_site_a`, 4 × 150 kW `dc_fast`): `completed` on the first attempt, no reruns. **Marginal, limited confidence** (only C-1 fired). Notices `not_reviewed`, `illustrative_mapping`.
    - **Tokens and cost** (at $2 / $10 per million): Agent 3 634,432 in / 4,992 out, $1.32; Agent 4 $0.02; Agent 5 $0.04; **total $1.38**.
    - **Fixed after that run** (Agent 5 contract §15): placeholder thermal results no longer drive the verdict; Agent 5's check 7 (rule IDs must have fired); no calculated numbers in sentences; `method="json_schema"` everywhere, with `Point.values` as a list. **Live recheck of Agents 4–5** (`python -m agent1.recheck`, run `20261109T112913Z_aecbe6`): good, limited confidence, no warnings, $0.056. 389 offline tests pass.
@@ -332,3 +354,24 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
    - **Agent 3 cost −70% on both feeders** (123-bus $0.4053 → $0.1202, Agent 3 alone, v0.3.0; 8500 $0.5536 → $0.1639). The 8500 run total fell from $0.8151 to $0.4187 (−49%). `input_tokens` is the total including cached tokens, so the token counts are similar to before; the cost is lower because most of them were billed at the cache rates.
    - **Results unchanged:** the 8500 run matches `_L100` (139 new undervoltages, 70 service and 69 primary; 188 worse; 21 lines newly over 100%, 61 worse; `line.ln6291242-1` 138.58% → 148.42%; 7 new primary overvoltages, 5 resolved; `vreg3_a` at maxtap). The 123-bus run matches the earlier ones (0.9706–1.0436 pu; placeholder thermal results as context).
    - **On the 8500, Agents 4 and 5 now cost more than Agent 3** ($0.25 of $0.42), because they receive the full violation lists (overview §7.3: counts plus worst-10 tables).
+
+## 7. Changes 2026-11-30 to 2026-12-06: business Level 2 and service transformers (approved by Taha)
+
+Built on branch `business-l2-and-transformer`. Agent 3's side is in the Agent 3 record §17.
+
+- **Station types:** `dc_fast`, `level2_commercial`. **`level2_home` removed** everywhere: an unknown type, so the form fails validation (`invalid_input`).
+- **The three-phase intake check is removed** (2026-12-06): no station type can fail it. Removed with it: the stop reason `not_three_phase`, the rule `R-INTAKE-NOT-THREE-PHASE` and its user message.
+- **The Level 2 power warning** (intake, code): `LEVEL2_MAX_KW_PER_PORT_208V = 16.64` kW (80 A Level 2 maximum, SAE J1772 per NREL, × 208 V three-phase business service, Con Edison and NREL). Above it, for `level2_commercial`, the notice `level2_power_above_208v` is added; **the run continues** with the kW entered. Text: "kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = 16.64 kW). The study used the kW entered."
+- **Agent 3's request:** `ChargerSpec` carries `station_type`, `ports`, `kw_per_port` and `simultaneity` as well as `kw`. Agent 3 builds the connection plan from them in its code preflight.
+- **Three new stops**, all found in Agent 3's preflight before any LLM call ($0), each routed to a stop:
+
+| Stop reason | Rule | User message |
+|---|---|---|
+| `multiple_service_transformers` | `R-A3-MULTIPLE-TRANSFORMERS` | "{detail} The tool won't choose a building for you, so no study was run." (the detail lists the building buses to pick from) |
+| `bus_level_not_supported` | `R-A3-BUS-LEVEL` | "The station can't be connected at bus '{bus}', so no study was run: {detail}. Choose a bus at a suitable voltage and try again." |
+| `station_too_large` | `R-A3-STATION-TOO-LARGE` | "The station is too large to study as one site, so no study was run: {detail}. Sites this large are served by several transformers or at high voltage, which this tool doesn't model; you could study a smaller station." |
+
+- **`FinalOutput.connection_summary`** (new): one line, built by code from Agent 3's connection plan.
+- **Generated model files** (2026-12-06): load-level masters and Agent 3's station models go in a `_derived` folder next to each feeder's master (`derived_models.py`), created automatically and reached by a **relative** Redirect (e.g. `Redirect "../Master.dss"`). Checked: `FLOW_ALLOWED_ROOTS` is set and holds the folder, and the folder is writable. **`FLOW_DERIVED_MODELS_DIR` was removed.** Why: feeders with the same file name (`Master.dss`) shared one folder and overwrote each other's files; and absolute paths made the files machine-specific. No reason for the old "never next to the model" rule was recorded; the feeder's own files are still never changed.
+- **Fixtures:** `ok_600` regenerated; `ok_3000` replaced by `ok_2400` (2,400 kW DC fast, 16 × 150 kW).
+- **Tests (free, 2026-12-06):** 710 offline tests pass; the stand-in checklist 75/75; a full pipeline run and a three-level load-level run (Level 2) complete with the stand-ins.

@@ -16,7 +16,7 @@ from agent1.graph import build_graph, resume_evaluation, run_evaluation, sqlite_
 from agent1.settings import load_settings
 from agent4.testing.standin import ScriptedReviewer
 from agent5.testing.standin import ScriptedInterpreter
-from agent5.testing.test_interpreter import valid_3000, valid_600
+from agent5.testing.test_interpreter import valid_2400, valid_600
 from state import RunState
 
 from agent1.testing.standins import (
@@ -40,7 +40,7 @@ def steps(state: RunState) -> list[tuple[str, int, str]]:
 
 def good_interpreter(case="ok_600", reviewer=None) -> ScriptedInterpreter:
     ev = rules_for(case, reviewer)
-    return ScriptedInterpreter([(valid_600 if case == "ok_600" else valid_3000)(ev)])
+    return ScriptedInterpreter([(valid_600 if case == "ok_600" else valid_2400)(ev)])
 
 
 # ---------------------------------------------------------------- the normal path
@@ -82,7 +82,7 @@ def test_needs_review_reaches_the_final_output(settings):
     ({"station_profile": dev_form()["station_profile"]}, "invalid_input", "stopped"),   # no bus
     (dev_form(bus="   "), "invalid_input", "stopped"),
     ({"bus": "60", "station_profile": {"station_type": "level2_home", "ports": 1, "kw_per_port": 7.2}},
-     "not_three_phase", "stopped"),
+     "invalid_input", "stopped"),   # level2_home was removed (2026-11-30): an unknown station type
 ])
 def test_intake_stops_before_any_agent(form, stop_reason, status, settings):
     grid = ScriptedGrid()
@@ -96,6 +96,12 @@ AGENT3_STOPS = [
     (gr_fail("compile_failed", "compile", "compile error"), "setup_problem", "failed"),
     (gr_fail("bus_not_found", "bus_check", "bus '999' not found"), "bus_not_found", "stopped"),
     (gr_fail("phase_mismatch", "bus_check", "bus '26' has nodes [1, 3]"), "phase_mismatch", "stopped"),
+    (gr_fail("multiple_service_transformers", "bus_check", "Bus 60 feeds several buildings. Rerun with one of these "
+             "building buses: b1, b2"), "multiple_service_transformers", "stopped"),
+    (gr_fail("bus_level_not_supported", "bus_check", "bus '610' is a low-voltage bus"), "bus_level_not_supported",
+     "stopped"),
+    (gr_fail("station_too_large", "bus_check", "above the largest standard pad-mounted transformer"),
+     "station_too_large", "stopped"),
     (gr_fail("base_not_converged", "baseline", "baseline did not converge"), "base_not_converged", "stopped"),
     (gr_fail("charger_not_converged", "charger_run", "did not converge"), "charger_not_converged", "stopped"),
     (gr_fail("unexpected_error", "submission", "submission failed validation 3 times"), "grid_study_failed", "failed"),
@@ -179,7 +185,7 @@ def test_agent5_reruns_stop_at_2(settings):
 def test_total_reroutes_stop_at_3(settings):
     settings = settings.model_copy(update={"max_agent5_reruns": 10})
     interpreter = ScriptedInterpreter([RuntimeError("429")] * 12)
-    s = run(dev_form("ok_3000"), settings, make_agents(ScriptedGrid(gr_ok("ok_3000")), interpreter=interpreter))
+    s = run(dev_form("ok_2400"), settings, make_agents(ScriptedGrid(gr_ok("ok_2400")), interpreter=interpreter))
     assert s.counters.reroutes == 3 and [a for a, _, _ in steps(s)].count("agent5") == 4
     assert "limit reached: total reroutes (3)" in s.history[-1].route
     assert s.final_output.verdict_source == "rule_assigned"         # V-A1 fired, so the last resort applies
@@ -227,9 +233,9 @@ def test_service_failure_then_success(settings):
 
 
 def test_output_failure_with_guidance_then_success(settings):
-    good = valid_3000(rules_for("ok_3000"))
+    good = valid_2400(rules_for("ok_2400"))
     interpreter = ScriptedInterpreter([{**good, "verdict": "good"}] * 3 + [good])
-    s = run(dev_form("ok_3000"), settings, make_agents(ScriptedGrid(gr_ok("ok_3000")), interpreter=interpreter))
+    s = run(dev_form("ok_2400"), settings, make_agents(ScriptedGrid(gr_ok("ok_2400")), interpreter=interpreter))
     assert s.final_output.run_status == "completed" and s.interpretation.verdict == "bad"
     assert s.interpretation.guidance_used.startswith("Your verdict 'good' isn't allowed: rule V-A1 fired")
     assert s.interpretation.guidance_used in interpreter.prompts[3][1].content   # the rerun's prompt carries it
@@ -239,20 +245,20 @@ def test_output_failure_with_guidance_then_success(settings):
 
 def test_escalation_model_override(settings):
     settings = settings.model_copy(update={"escalation_model": "openai:bigger-model"})
-    good = valid_3000(rules_for("ok_3000"))
+    good = valid_2400(rules_for("ok_2400"))
     interpreter = ScriptedInterpreter([{**good, "verdict": "good"}] * 3 + [good], model_label=None)
-    s = run(dev_form("ok_3000"), settings, make_agents(ScriptedGrid(gr_ok("ok_3000")), interpreter=interpreter))
+    s = run(dev_form("ok_2400"), settings, make_agents(ScriptedGrid(gr_ok("ok_2400")), interpreter=interpreter))
     assert s.interpretation.llm_model == "openai:bigger-model" and "model override" in s.history[-1].note
 
 
 def test_all_failing_with_a_violation_rule_is_rule_assigned(settings):
-    forbidden = {**valid_3000(rules_for("ok_3000")), "verdict": "good"}
-    s = run(dev_form("ok_3000"), settings, make_agents(ScriptedGrid(gr_ok("ok_3000")),
+    forbidden = {**valid_2400(rules_for("ok_2400")), "verdict": "good"}
+    s = run(dev_form("ok_2400"), settings, make_agents(ScriptedGrid(gr_ok("ok_2400")),
                                                        interpreter=ScriptedInterpreter([forbidden] * 9)))
     fo = s.final_output
     assert (fo.run_status, fo.verdict_source, fo.assigned_verdict, fo.assigned_confidence) == (
         "completed", "rule_assigned", "bad", "low")
-    assert fo.assigned_reason.startswith("V-A1: 9 new overvoltage(s)") and "rule_assigned_verdict" in fo.notices
+    assert fo.assigned_reason.startswith("V-A1: 1 new undervoltage(s)") and "rule_assigned_verdict" in fo.notices
     assert fo.interpretation == s.interpretation and fo.interpretation.status == "failed"   # kept unchanged
 
 

@@ -29,6 +29,7 @@ agent3/testing/fixtures/
 **/.claude/settings.local.json
 **/.claude/agent-memory-local/
 **/CLAUDE.local.md
+.claude/user_works.md
 
 # --- Editors / OS ---
 .vscode/

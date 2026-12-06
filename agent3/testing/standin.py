@@ -1,6 +1,7 @@
 """Scripted stand-ins for the LLM, so the runner can be tested without an API key.
 
-- ProcedureStandIn follows SKILL.md (v0.3.0) step by step through the REAL PowerMCP tools
+- ProcedureStandIn follows SKILL.md (v0.4.0: the station model and the connection plan from the
+  first message) step by step through the REAL PowerMCP tools
   (via the runner's stateful MCP session), or through recorded outputs (testing/replay.py).
   It reads what an LLM would read: the artifact ID from each header and the views, and
   submits pointers plus the 8 headline numbers. It tests the plumbing end to end: server
@@ -14,7 +15,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import math
 import re
 from typing import Generator
 
@@ -25,6 +25,7 @@ from agent3.models import Limits
 _ids = itertools.count(1)
 _HEADER = re.compile(r"^\[(A\d+) · (\S+) · state: (.*)\]$")
 _MAX_CONTROL_ITER = re.compile(r"max_control_iter=(\d+)")
+_PLAN_HEAD = "Connection plan (built by code; the station model holds exactly these elements):\n"
 
 
 def _call(name: str, **args) -> dict:
@@ -72,6 +73,7 @@ class _GeneratorStandIn:
         self.gen = None
         self.tools = []
         self.max_control_iter = None  # from the first message; None: not stated, solve_snapshot's default
+        self.plan = None              # the connection plan from the first message (v0.4.0)
 
     def bind_tools(self, tools):
         self.tools = tools
@@ -85,7 +87,10 @@ class _GeneratorStandIn:
             from agent3.models import GridRequest
             m = _MAX_CONTROL_ITER.search(messages[1].content)  # the solver setting, read as an LLM would
             self.max_control_iter = int(m.group(1)) if m else None
-            req_json = messages[1].content.split("GridRequest:\n", 1)[1]
+            first = messages[1].content
+            if _PLAN_HEAD in first:  # v0.4.0: the connection plan, as an LLM reads it
+                self.plan = json.loads(first.split(_PLAN_HEAD, 1)[1].split("\n\nGridRequest:\n", 1)[0])
+            req_json = first.split("GridRequest:\n", 1)[1]
             self.gen = self.script(GridRequest.model_validate_json(req_json))
             call = next(self.gen)
         else:
@@ -119,11 +124,9 @@ class ProcedureStandIn(_GeneratorStandIn):
             yield fail("model_not_found", "compile", "model summary shows 0 buses")
             return
 
-        # 2. Read the bus (from the buses view; code's preflight already checked it)
+        # 2. Read the bus (code's preflight already checked it and built the connection plan)
         buses = yield _call("get_buses_records")
         feeder["buses"] = buses["id"]
-        m = re.search(r"kv_base=(\S+)$", buses["body"])
-        kv = float(m.group(1)) * math.sqrt(3)  # unrounded
         feeder["regcontrols"] = (yield _call("get_regcontrols_records"))["id"]
         pd = yield _call("get_pd_elements_records")
         feeder["pd_elements"] = pd["id"]
@@ -137,29 +140,34 @@ class ProcedureStandIn(_GeneratorStandIn):
             return
         b0 = yield from self._record(s["id"], caps, lim)
 
-        # 5-6. Add and confirm the charger
-        name = req.charger.name or f"ev_charger_{req.bus}"
-        exists = yield _call("is_element_in_model", element_class="load", element_name=name)
-        if exists["payload"]["in_model"]:
-            name += "_2"
-            caveats.append({"code": "charger_name_changed", "detail": f"name taken; used {name}"})
-        yield _call("add_element", element_class="load", element_name=name,
-                    properties={"bus1": f"{req.bus}.1.2.3", "phases": 3, "kV": kv, "kW": req.charger.kw,
-                                "pf": req.charger.power_factor, "model": 1, "conn": "wye", "status": "fixed"})
-        yield _call("is_element_in_model", element_class="load", element_name=name)
-        check = yield _call("get_element_data", element_class="load", element_name=name)
+        # 5. Load the station model (its path and the plan are in the first message)
+        plan = self.plan or {}
+        comp = yield _call("compile_opendss_file", dss_file=plan.get("station_master"), force_recompile=True)
+        try:
+            compiled = json.loads(comp["body"]).get("success") is True
+        except (TypeError, ValueError, AttributeError):
+            compiled = False
+        if not compiled:
+            yield fail("charger_add_failed", "charger_add", "the station model did not compile", baseline=b0)
+            return
+        station = {"model_summary": (yield _call("get_model_summary_records"))["id"],
+                   "buses": (yield _call("get_buses_records"))["id"], "loads": []}
 
-        # 7-8. With charger
+        # 6. Confirm the station's loads
+        for ld in plan.get("loads", []):
+            station["loads"].append((yield _call("get_element_data", element_class="load",
+                                                 element_name=ld["name"]))["id"])
+
+        # 7-8. With the station
         s = yield from self._solve("charger_run", recovery)
         if not (s["payload"] or {}).get("converged"):
-            yield fail("charger_not_converged", "charger_run", "with-charger solve did not converge", baseline=b0,
-                       charger={"name": name, "check": check["id"]})
+            yield fail("charger_not_converged", "charger_run", "with-charger solve did not converge", baseline=b0)
             return
         b1 = yield from self._record(s["id"], caps, lim)
 
         # 9. Submit: pointers and headline numbers; code does the rest
         yield _call("submit_result", status="ok", feeder=feeder, baseline=b0, with_charger=b1,
-                    charger={"name": name, "check": check["id"]}, caveats=caveats, recovery_actions=recovery)
+                    station=station, caveats=caveats, recovery_actions=recovery)
 
     def _solve(self, stage, recovery):
         """solve_snapshot with SKILL.md's retry rule: defaults, then max_iterations 50, then 100; every call

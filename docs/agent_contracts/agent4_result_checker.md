@@ -2,7 +2,7 @@
 
 # Agent 4 (Result Checker): Contract
 
-2026-11-08 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built and live-tested 2026-11-09; build notes in section 15) · changes 2026-11-16 in section 16 (C04 range, C09)
+2026-11-08 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built and live-tested 2026-11-09; build notes in section 15) · changes 2026-11-16 in section 16 (C04 range, C09) · **changes 2026-11-30 in section 17 (v0.2.0: the building bus in C04 and C10; the connection in the review)**
 
 This contract defines what Agent 4 receives, what it checks and what it returns, so it can be built without knowing how Agent 3 works inside. System-wide rules are in `claude/EV_Siting_Design_Decisions.md` (protected, authoritative). Agent 3's output is described in `claude/Agent3_Grid_Agent_Record.md`.
 
@@ -73,9 +73,9 @@ Each check gives one of:
 |---|---|---|---|---|
 | C01 | Baseline exists | `baseline` | Snapshot present. Agent 3's model already requires this for `ok`; it's kept because this check was assigned to the checker | fail |
 | C02 | With-charger run exists | `with_charger` | Snapshot present | fail |
-| C04 | Voltages possible | `v_min_pu`, `v_max_pu`, `charger_bus_v_pu` in both snapshots | **Fail** if any value isn't a finite number or is ≤ 0. **Warn** if any value is outside the plausibility range (**0.8–1.2 pu**, placeholder; section 16) | fail / warn |
+| C04 | Voltages possible | `v_min_pu`, `v_max_pu`, `charger_bus_v_pu` and *(since 2026-11-30)* `building_bus_v_pu` in both snapshots | **Fail** if any value isn't a finite number or is ≤ 0. **Warn** if any value is outside the plausibility range (**0.8–1.2 pu**, placeholder; section 16) | fail / warn |
 | C09 | Limits agree with the violation lists | `v_max_pu`, `v_min_pu`, the voltage violation lists, `request.limits` | In each snapshot: `v_max_pu > v_max` **if and only if** there's at least one overvoltage, and `v_min_pu < v_min` **if and only if** there's at least one undervoltage. A value exactly at a limit isn't a violation. **Since 2026-11-16, the lists counted are `voltage_violations` plus `voltage_not_assessed`** (section 16) | fail |
-| C10 | Charger-bus voltage didn't rise | `charger_bus_v_pu`, `comparison.tap_changes`, `comparison.capacitor_changes` | **Only when no regulator tap or capacitor changed:** every charger-bus node has a with-charger V ≤ its baseline V + 0.001 pu. Skipped when taps or capacitors changed (a rise is then legitimate) | warn |
+| C10 | Charger-bus voltage didn't rise | `charger_bus_v_pu`, *(since 2026-11-30)* `comparison.building_bus_delta_v_pu`, `comparison.tap_changes`, `comparison.capacitor_changes` | **Only when no regulator tap or capacitor changed:** every charger-bus node (and every building-bus node that existed before the station) has a with-charger V ≤ its baseline V + 0.001 pu. Skipped when taps or capacitors changed (a rise is then legitimate) | warn |
 
 **About C04's range** *(superseded 2026-11-16, kept for the record)*: it was ANSI C84.1 Range B for 120–600 V service voltage (110–127 V on a 120 V base). With real 120 V secondaries (the 8500), real but severe service voltages fell outside it, so the warning lowered confidence (Agent 5's C-2) for a result that wasn't doubtful. It's now a plausibility range; severity is judged by Agent 5 (F-A7).
 
@@ -88,6 +88,7 @@ Each check gives one of:
 - **One call, fresh context.**
 - **Gets:**
   - the station profile and charger kW
+  - *(since 2026-11-30)* the connection: Agent 3's connection plan, without the station model's path
   - both snapshots
   - the computed comparison (including the worst-10 table)
   - the caveats
@@ -131,7 +132,7 @@ Each check gives one of:
 | `llm_review` | `LLMReview`, or empty | no | Empty if the LLM call failed | — |
 | `warnings` | list of `Warning` | yes (may be empty) | Everything the Interpreter must mention | — |
 | `block` | `BlockInfo`, or empty | only when `blocked` | Why it was blocked, and the suggested next step | — |
-| `checker_version` | text | yes | The contract and code version | `0.1.0` |
+| `checker_version` | text | yes | The contract and code version | `0.2.0` *(was `0.1.0` until 2026-11-30)* |
 | `settings_used` | settings | yes | The settings values in force for this check (section 4) | — |
 
 **`CheckItem`**
@@ -192,7 +193,7 @@ Each check gives one of:
 ## 12. Testing plan
 
 - **Fixtures:**
-  - the `ok_600` and `ok_3000` results, built the same way Agent 3's stand-in builds them
+  - the `ok_600` and `ok_2400` results *(`ok_3000` until 2026-11-30)*, built the same way Agent 3's stand-in builds them
   - **one deliberately broken copy per check,** e.g. a max V of 1.06 with no overvoltages listed (C09), or a charger-bus V rising with no tap changes (C10)
 - **The LLM layer:** a scripted stand-in, the same approach as Agent 3, covering plausible, unsure, implausible and a failed call. Each must lead to the right outcome and `needs_review`.
 - **Cost:** everything above is free. One optional live LLM call costs cents.
@@ -241,3 +242,14 @@ Background: the first full run on the IEEE 8500-node (Agent 3 record §13–14).
 2. **C09 counts not-assessed violations too.** Agent 3 now labels each voltage violation with a level (ANSI C84.1 classes) and moves nodes ≥ 100 kV to `voltage_not_assessed`. The summary's min and max still cover every node, so C09 counts `voltage_violations` plus `voltage_not_assessed`. Otherwise a run whose only violation is not assessed would be wrongly blocked.
 3. **What the LLM review sees:** the caveats can carry `source` and `llm_note` (Agent 3 v0.3.0), and voltage rows carry a `level`. The review prompt is unchanged; it sees these as plain data.
 4. **Tests:** Agent 4's tests updated and extended. The full suite passes (555), with the stand-in checklist at 37/37.
+
+## 17. Changes 2026-11-30: v0.2.0 (business Level 2 and service transformers; approved by Taha)
+
+Agent 3 v0.4.0 connects every station through a transformer to a low-voltage **building bus**, with one or more loads (Agent 3 record §17).
+
+1. **C04** also checks every building-bus node voltage (`building_bus_v_pu`; a new building bus has none in the baseline).
+2. **C10** also covers the building bus when it existed before the station (`comparison.building_bus_delta_v_pu`; empty for a new building bus). "Charger bus" still means the chosen bus.
+3. **No check compares the feeder kW change with the station's kW,** so the new transformer's small losses need no allowance.
+4. **The review gets `connection`** (the plan, without the station model's path). `REVIEW_PROMPT.md` v0.2.0: the station's loads sit on a building bus, usually behind a transformer the study added; a DC fast station is one three-phase load; business Level 2 is one single-phase load per wire pair (A-B, B-C, C-A), so the wires can be unevenly loaded; the feeder kW change includes the transformer's losses.
+5. **`checker_version` 0.2.0.**
+6. **Fixtures:** `ok_3000` replaced by `ok_2400`. On both fixtures C10 is now skipped (the regulators tap: 3 on `ok_600`, 5 on `ok_2400`); `ok_2400`'s C09 finds 1 listed undervoltage (the new building bus, `ev_bldg_60.1`, 0.9491 pu).

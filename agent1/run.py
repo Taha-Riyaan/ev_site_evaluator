@@ -10,7 +10,7 @@
     python -m agent1.run --resume 20261109T090000Z_1a2b3c
 
     # load levels: 'standard' runs the whole pipeline three times, as modelled and with the
-    # model's loads scaled by 0.7 and 0.4 (needs FLOW_DERIVED_MODELS_DIR); default 'as_modelled' (one run)
+    # model's loads scaled by 0.7 and 0.4 (generated in the feeder's _derived folder); default 'as_modelled' (one run)
     python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 --load-levels standard
     # each level is its own run (<run_id>_L100, _L070, _L040) and is resumed by that ID
 
@@ -37,6 +37,7 @@ from typing import Optional
 
 from agent1.agents import Agents
 from agent1.graph import LevelsOutcome, resume_evaluation, run_evaluation, run_evaluation_levels, wants_levels
+from agent1.final_output import NOTICE_TEXT
 from agent1.history import run_cost_detail, step_cost
 from agent1.load_levels import level_name
 from agent1.models import FinalOutput, HistoryEntry
@@ -76,8 +77,12 @@ def _usd(x: Optional[float]) -> str:
 def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Settings) -> str:
     """The final output in readable form, then the history with tokens and cost."""
     out = [f"Run {final.run_id}: {final.run_status.upper()}"]
+    if final.connection_summary:
+        out.append(_wrap("Connection: " + final.connection_summary, ""))
     if final.notices:
         out.append("Notices: " + ", ".join(final.notices))
+        out += [_wrap(f"- {NOTICE_TEXT[n]}") for n in final.notices if n not in ("not_reviewed", "needs_review",
+                                                                                  "rule_assigned_verdict")]
     ir = final.interpretation
     if final.verdict_source == "agent5":
         out.append(f"\nVerdict: {ir.verdict.upper()}   Confidence: {ir.confidence}")
@@ -164,7 +169,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     where.add_argument("--form", metavar="FILE", help="the form as a JSON file")
     where.add_argument("--resume", metavar="RUN_ID", help="resume an interrupted run from its checkpoint")
     ap.add_argument("--model-file", help="the feeder's master .dss (default FLOW_DEFAULT_MODEL_FILE)")
-    ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial", "level2_home"])
+    ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial"])
     ap.add_argument("--ports", type=int)
     ap.add_argument("--kw-per-port", type=float)
     ap.add_argument("--simultaneity", type=float, help="0 < x <= 1 (default 1.0, the worst case)")
