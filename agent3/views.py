@@ -38,6 +38,8 @@ class ViewContext:
     buses: Optional[dict] = None         # the latest successful get_buses_records artifact (for voltage levels)
     service_max_kv_ll: float = DEFAULT_SERVICE_MAX_KV_LL   # AGENT3_SERVICE_MAX_KV_LL
     primary_max_kv_ll: float = DEFAULT_PRIMARY_MAX_KV_LL   # AGENT3_PRIMARY_MAX_KV_LL
+    building_bus: Optional[str] = None   # v0.4.0: the station's building bus (from the connection plan)
+    station_transformers: tuple = ()     # v0.4.0: the names of the transformers the study adds
 
 
 def header(art: dict, state_label: str, caveats: list[Caveat] = ()) -> str:
@@ -55,7 +57,12 @@ def view_buses(art: dict, ctx: ViewContext) -> str:
     p = payload(art)
     n = len(p["name"])
     row = bus_row(p, ctx.bus)  # the runner's preflight already checked the bus is there
-    return f"{n} buses. Bus {ctx.bus}: name={row['name']}, nodes={row['nodes']}, kv_base={row['kv_base']!r}"
+    out = f"{n} buses. Bus {ctx.bus}: name={row['name']}, nodes={row['nodes']}, kv_base={row['kv_base']!r}"
+    if ctx.building_bus and ctx.building_bus.lower() != ctx.bus.lower():
+        b = bus_row(p, ctx.building_bus)
+        out += (f"\nBuilding bus {ctx.building_bus}: " + ("not in this table" if b is None else
+                f"name={b['name']}, nodes={b['nodes']}, kv_base={b['kv_base']!r}"))
+    return out
 
 
 def view_pd_elements(art: dict, ctx: ViewContext) -> str:
@@ -78,6 +85,14 @@ def view_transformers(art: dict, ctx: ViewContext) -> str:
             continue
         lines.append(f"{row['name']}: tap={row.get('tap')}, mintap={row.get('mintap')}, "
                      f"maxtap={row.get('maxtap')}, kvs={row.get('kvs')}")
+    for name in ctx.station_transformers:
+        row = table.get(str(name).lower())
+        if row is None:
+            lines.append(f"Station transformer {name}: not in this table")
+            continue
+        lines.append(f"Station transformer {row['name']}: phases={row.get('phases')}, windings={row.get('windings')}, "
+                     f"buses={row.get('buses')}, kvs={row.get('kvs')}, kvas={row.get('kvas')}, xhl={row.get('xhl')}, "
+                     f"conns={row.get('conns')}, %rs={row.get('%rs')}")
     return "\n".join(lines)
 
 
@@ -135,11 +150,15 @@ def view_loading(art: dict, ctx: ViewContext) -> str:
 def view_voltages(art: dict, ctx: ViewContext) -> str:
     p = payload(art)
     vals = ln_node_values(p)
-    key = next((k for k in p if str(k).lower() == ctx.bus.lower()), None)
-    if key is None:
-        bus = f"Bus {ctx.bus}: not in this table."
-    else:
-        bus = f"Bus {ctx.bus}: " + ", ".join(f"{key}.{c[4:]}={v!r}" for c, v in p[key].items() if v is not None) + "."
+
+    def one(name: str, label: str) -> str:
+        k = next((x for x in p if str(x).lower() == name.lower()), None)
+        if k is None:
+            return f"{label} {name}: not in this table."
+        return f"{label} {name}: " + ", ".join(f"{k}.{c[4:]}={v!r}" for c, v in p[k].items() if v is not None) + "."
+    bus = one(ctx.bus, "Bus")
+    if ctx.building_bus and ctx.building_bus.lower() != ctx.bus.lower():
+        bus += " " + one(ctx.building_bus, "Building bus")
     if not vals:
         return f"LN voltages: 0 nodes. {bus}"
     lo = min(vals, key=lambda n: (vals[n], n))

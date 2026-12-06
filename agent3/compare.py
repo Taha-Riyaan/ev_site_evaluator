@@ -116,6 +116,8 @@ def build_comparison(baseline: Snapshot, with_charger: Snapshot,
         delta_losses_kw=c.losses_kw - b.losses_kw,
         charger_bus_delta_v_pu={n: c.charger_bus_v_pu[n] - b.charger_bus_v_pu[n]
                                 for n in b.charger_bus_v_pu if n in c.charger_bus_v_pu},
+        building_bus_delta_v_pu={n: c.building_bus_v_pu[n] - b.building_bus_v_pu[n]
+                                 for n in (b.building_bus_v_pu or {}) if n in (c.building_bus_v_pu or {})},
         largest_voltage_drop=drop,
         tap_changes={r: TapChange(baseline=b.regulator_taps[r], with_charger=c.regulator_taps[r])
                      for r in b.regulator_taps

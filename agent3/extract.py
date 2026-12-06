@@ -3,12 +3,18 @@
 When `submit_result` arrives (already schema-valid as an AgentSubmission), the runner calls:
 
 1. `check_pointers`: is every ID real, from the right tool, successful, taken in the right
-   state, and do the headline numbers and the charger read-back match? Errors go back to the
-   LLM, all in one message (they count against the attempt limit).
+   state and on the right model file (baseline: the request's model; with the station: the
+   station model), and do the headline numbers and the station read-backs (each load, each new
+   transformer) match the connection plan? Errors go back to the LLM, all in one message (they
+   count against the attempt limit).
 2. `extract`: code builds GridFacts from the pointed artifacts, with no rounding: both
-   snapshots, the run facts, the largest voltage drop and the code caveats. A note on a code
-   caveat that isn't present goes back to the LLM; a parse error or a V1-V8 failure here is a
-   code or physics problem, so it ends the run as `unexpected_error` with partial results.
+   snapshots, the run facts (with the connection plan), the largest voltage drop and the code
+   caveats. It also runs the station model's integrity checks (v0.4.0): (a) the station model is
+   what code wrote, (b) the request's model files didn't change, (c) the model counts rose by
+   exactly the station's elements, and the new buses carry their planned kV base. A note on a
+   code caveat that isn't present goes back to the LLM; a parse error, an integrity failure or a
+   V1-V8 failure here is a code or physics problem, so it ends the run as `unexpected_error` with
+   partial results.
 
 The parsers below are also used by the views (agent3/views.py) and the headers.
 """
@@ -23,12 +29,13 @@ from typing import Any, Optional
 from pydantic import ValidationError
 
 from agent3.artifacts import (
-    BASELINE_SOLVED, WITH_CHARGER_SOLVED, ArtifactStore, payload, row_count,
+    BASELINE_SOLVED, WITH_CHARGER_SOLVED, ArtifactStore, payload, row_count, same_file,
 )
+from agent3.connection import StationModel, count_problems, master_problems, model_hashes
 from agent3.models import (
     DEFAULT_PRIMARY_MAX_KV_LL, DEFAULT_SERVICE_MAX_KV_LL,
-    AgentSubmission, ArtifactRef, Caveat, GridFacts, GridRequest, LargestDropInput, Level, Limits, RunFacts,
-    SnapshotPointers,
+    AgentSubmission, ArtifactRef, Caveat, ConnectionPlan, GridFacts, GridRequest, LargestDropInput, Level, Limits,
+    PlannedLoad, PlannedTransformer, RunFacts, SnapshotPointers,
 )
 
 SOLVE_DEFAULT_MAX_ITERATIONS = 15  # solve_snapshot's own default, used when no argument was passed
@@ -325,11 +332,25 @@ def _rel_close(a: float, b: float, tol: float = KV_REL_TOL) -> bool:
     return abs(a - b) <= tol * max(abs(a), abs(b), 1e-12)
 
 
+def _station_compile(a: dict, store: ArtifactStore) -> bool:
+    return a["tool"] == "compile_opendss_file" and same_file(a["args"].get("dss_file"), store.station_master)
+
+
 def _last_charger_change(store: ArtifactStore) -> Optional[dict]:
+    """The last successful change that put the station (or a fix to it) in the model: compiling the station model,
+    edit_element, or add_element of a load or transformer."""
     found = [a for a in store.artifacts.values() if a["ok"] and (
-        a["tool"] == "edit_element" or
-        (a["tool"] == "add_element" and str(a["args"].get("element_class", "")).lower() == "load"))]
+        a["tool"] == "edit_element" or _station_compile(a, store) or
+        (a["tool"] == "add_element" and str(a["args"].get("element_class", "")).lower() in ("load", "transformer")))]
     return max(found, key=lambda a: a["call_no"]) if found else None
+
+
+def _last_station_compile(store: ArtifactStore) -> Optional[dict]:
+    found = [a for a in store.artifacts.values() if a["ok"] and _station_compile(a, store)]
+    return max(found, key=lambda a: a["call_no"]) if found else None
+
+
+KV_READBACK_REL_TOL = 1e-3  # the transformers table prints winding kVs with about 4 significant digits ('4.16')
 
 
 def _first(v: Any) -> Any:
@@ -375,11 +396,14 @@ def limit_mismatches(a: dict, lim: Limits) -> list[str]:
     return out
 
 
-def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, max_control_iter: int) -> list[str]:
+def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, max_control_iter: int,
+                   station: Optional[StationModel] = None) -> list[str]:
     """Every problem with the pointers, as messages for the LLM. Empty list = all good.
     `max_control_iter` is the configured solver setting (AGENT3_MAX_CONTROL_ITER): every solve pointed to
-    must have been called with exactly that value."""
+    must have been called with exactly that value. `station` (v0.4.0): the connection plan and the station
+    model; the with-station pointers are checked against it."""
     errs: list[str] = []
+    plan = station.plan if station is not None else None
 
     def art(where: str, art_id: str, tool: str, cls: Optional[str] = None) -> Optional[dict]:
         a = store.get(art_id)
@@ -435,6 +459,17 @@ def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest,
             errs.append(f"{which}.solve: {sp.solve} gave the state '{store.labels.get(sp.solve, solve['state'])}', "
                         f"not '{want}'; point to the converged {which.replace('_', ' ')} solve")
             solve = None
+        # check (d): the baseline is solved on the request's model file, the with-station run on the station model
+        if solve is not None and which == "baseline" and not same_file(solve.get("model_file"), req.model_file):
+            errs.append(f"baseline.solve: {solve['id']} was solved on the model {solve.get('model_file')!r}, not the "
+                        f"request's model file {req.model_file!r}; compile that file, solve, and record the baseline")
+            solve = None
+        if (solve is not None and which == "with_charger" and store.station_master is not None
+                and not same_file(solve.get("model_file"), store.station_master)):
+            errs.append(f"with_charger.solve: {solve['id']} was solved on the model {solve.get('model_file')!r}, not "
+                        f"the station model {store.station_master!r}; compile the station model, solve, and record "
+                        "the run with the station")
+            solve = None
         if solve is not None and which == "with_charger":
             last = _last_charger_change(store)
             if last is not None and solve["call_no"] < last["call_no"]:
@@ -482,70 +517,148 @@ def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest,
             except Exception:
                 pass  # a summary code can't parse is reported by extraction
 
-    if sub.charger is not None and sub.charger.check is not None:
-        a = art("charger.check", sub.charger.check, "get_element_data", "load")
-        if a is not None:
-            if str(a["args"].get("element_name", "")).lower() != sub.charger.name.lower():
-                errs.append(f"charger.check: {a['id']} reads load {a['args'].get('element_name')!r}, "
-                            f"not the charger {sub.charger.name!r}")
-            last = _last_charger_change(store)
-            if last is None:
-                errs.append("charger.check: no add_element(load) or edit_element succeeded in this run")
-            elif a["call_no"] < last["call_no"]:
-                errs.append(f"charger.check: {a['id']} was read before the last add/edit ({last['id']}); "
-                            "read the charger again with get_element_data and point to that")
-            errs += _charger_mismatches(a, req, feeder.get("buses"))
+    if sub.station is not None:
+        if station is None:
+            errs.append("station: this run has no station model (internal: no connection plan was passed)")
+        else:
+            errs += _station_pointer_errors(sub, store, station, art)
+            if sub.with_charger is not None:
+                tr = store.get(sub.with_charger.transformers)
+                if tr is not None and tr["tool"] == SNAPSHOT_TOOLS["transformers"] and tr["ok"]:
+                    errs += _transformer_mismatches(tr, plan)
     return errs
 
 
-def _charger_mismatches(a: dict, req: GridRequest, buses_art: Optional[dict]) -> list[str]:
-    """Read the charger back and compare with the request. Messages name what to fix."""
+def _station_pointer_errors(sub: AgentSubmission, store: ArtifactStore, station: StationModel, art) -> list[str]:
+    """station.model_summary, station.buses and station.loads: taken on the station model, after its last compile
+    (and the loads after the last edit), one read-back per planned load, each matching the plan."""
+    errs: list[str] = []
+    sp = sub.station
+    plan = station.plan
+    compiled = _last_station_compile(store)
+    last = _last_charger_change(store)
+    if compiled is None:
+        return [f"station: the station model {station.master_path!r} was never compiled successfully; compile it "
+                "with compile_opendss_file(dss_file=<station model>, force_recompile=true)"]
+
+    def after_compile(where: str, a: dict) -> bool:
+        if not same_file(a.get("model_file"), store.station_master) or a["call_no"] < compiled["call_no"]:
+            errs.append(f"{where}: {a['id']} was read before the last compile of the station model "
+                        f"({compiled['id']}); read it again after that compile and point to that")
+            return False
+        return True
+
+    for slot, tool in (("model_summary", "get_model_summary_records"), ("buses", "get_buses_records")):
+        a = art(f"station.{slot}", getattr(sp, slot), tool)
+        if a is not None:
+            after_compile(f"station.{slot}", a)
+
+    planned = {ld.name.lower(): ld for ld in plan.loads}
+    seen: dict[str, list[str]] = {}
+    for i, art_id in enumerate(sp.loads):
+        a = art(f"station.loads[{i}]", art_id, "get_element_data", "load")
+        if a is None:
+            continue
+        name = str(a["args"].get("element_name", "")).lower()
+        seen.setdefault(name, []).append(a["id"])
+        if name not in planned:
+            errs.append(f"station.loads[{i}]: {a['id']} reads load {a['args'].get('element_name')!r}, which isn't one "
+                        f"of the station's loads {[ld.name for ld in plan.loads]}")
+            continue
+        if not after_compile(f"station.loads[{i}]", a):
+            continue
+        if last is not None and a["call_no"] < last["call_no"]:
+            errs.append(f"station.loads[{i}]: {a['id']} was read before the last change to the station ({last['id']}); "
+                        "read the load again with get_element_data and point to that")
+            continue
+        errs += _load_mismatches(a, planned[name])
+    missing = [ld.name for k, ld in planned.items() if k not in seen]
+    if missing:
+        errs.append(f"station.loads: no pointer for {missing}; give exactly one get_element_data(load) per station load")
+    dups = {k: ids for k, ids in seen.items() if len(ids) > 1}
+    if dups:
+        errs.append(f"station.loads: more than one pointer for {sorted(dups)} ({dups}); give exactly one each")
+    return errs
+
+
+def _num_close(raw: Any, want: float, tol: float = KV_REL_TOL) -> bool:
+    try:
+        return _rel_close(float(raw), float(want), tol)
+    except (TypeError, ValueError):
+        return False
+
+
+def _load_mismatches(a: dict, ld: PlannedLoad) -> list[str]:
+    """One station load read back against the plan. Messages name what to fix."""
     try:
         p = payload(a)
     except Exception:
         return []
     out = []
-    pre = f"charger: {a['id']} says"
+    pre = f"station load {ld.name}: {a['id']} says"
+    fix = "fix the load with edit_element"
     bus1 = str(_first(p.get("bus1", "")))
-    want_bus1 = f"{req.bus}.1.2.3"
-    if bus1.lower() != want_bus1.lower():
-        out.append(f"{pre} bus1 {bus1!r}, but it must be {want_bus1!r}; fix the charger with edit_element")
-    if buses_art is not None:
-        try:
-            row = bus_row(payload(buses_art), req.bus)
-            kv_ll = float(row["kv_base"]) * math.sqrt(3) if row else None
-        except Exception:
-            kv_ll = None
-        if kv_ll is not None:
-            try:
-                kv = float(_first(p.get("kv")))
-                if not _rel_close(kv, kv_ll):
-                    out.append(f"{pre} kv {_first(p.get('kv'))!r}, but kv_base x sqrt(3) = {kv_ll!r}; "
-                               "fix the charger with edit_element")
-            except (TypeError, ValueError):
-                out.append(f"{pre} kv {_first(p.get('kv'))!r}, which is not a number")
-    for prop, want in (("kw", req.charger.kw), ("pf", req.charger.power_factor)):
+    if bus1.lower() != ld.bus1.lower():
+        out.append(f"{pre} bus1 {bus1!r}, but the plan is {ld.bus1!r}; {fix}")
+    for prop, want in (("phases", ld.phases), ("kv", ld.kv), ("kw", ld.kw), ("pf", ld.pf)):
         raw = _first(p.get(prop))
-        try:
-            ok = _rel_close(float(raw), float(want))
-        except (TypeError, ValueError):
-            ok = False
-        if not ok:
-            out.append(f"{pre} {prop} {raw!r}, but the request is {want!r}; fix the charger with edit_element")
+        if not _num_close(raw, want):
+            out.append(f"{pre} {prop} {raw!r}, but the plan is {want!r}; {fix}")
     raw = _first(p.get("model"))
     try:
-        ok = int(float(raw)) == 1
+        ok = int(float(raw)) == ld.model
     except (TypeError, ValueError):
         ok = False
     if not ok:
-        out.append(f"{pre} model {raw!r}, but it must be 1 (constant power); fix the charger with edit_element")
-    raw = _first(p.get("conn"))
+        out.append(f"{pre} model {raw!r}, but it must be {ld.model} (constant power); {fix}")
+    raw = _first(p.get("conn"))  # not set: the OpenDSS default, wye (a 1-phase wye load on .a.b sits across a-b)
     if str(raw).lower() != "wye":
-        out.append(f"{pre} conn {raw!r}, but it must be 'wye'; fix the charger with edit_element")
+        out.append(f"{pre} conn {raw!r}, but it must be 'wye' (the OpenDSS default); {fix}")
     raw = _first(p.get("status"))   # read back as ['fixed'] (an existing load reads ['variable'])
     if str(raw).lower() != "fixed":
-        out.append(f"{pre} status {raw!r}, but it must be 'fixed' (not scaled by the load multiplier); "
-                   "fix the charger with edit_element")
+        out.append(f"{pre} status {raw!r}, but it must be 'fixed' (not scaled by the load multiplier); {fix}")
+    return out
+
+
+def _bus_nodes(text: str) -> tuple[str, str]:
+    name, _, nodes = str(text).partition(".")
+    return name.lower(), nodes
+
+
+def _transformer_mismatches(tr_art: dict, plan: Optional[ConnectionPlan]) -> list[str]:
+    """Each new transformer read back from the with-station transformers table (its row) against the plan.
+    The transformer can only be read after a solve (get_element_data on a new transformer before a solve stops
+    the PowerMCP server), so the with-station table is its read-back."""
+    if plan is None or not plan.transformers:
+        return []
+    try:
+        table = transformer_table(payload(tr_art))
+    except Exception:
+        return []  # a table code can't parse is reported by extraction
+    out = []
+    for t in plan.transformers:
+        pre = f"station transformer {t.name}: {tr_art['id']} says"
+        fix = "fix the transformer with edit_element, solve again, and record the run with the station again"
+        row = table.get(t.name.lower())
+        if row is None:
+            out.append(f"station transformer {t.name}: not in the with-station transformers table {tr_art['id']}; "
+                       "compile the station model and record the run with the station again")
+            continue
+        for prop, want in (("phases", t.phases), ("windings", t.windings), ("xhl", t.xhl_pct)):
+            if not _num_close(row.get(prop), want):
+                out.append(f"{pre} {prop} {row.get(prop)!r}, but the plan is {want!r}; {fix}")
+        buses = [_bus_nodes(b) for b in (parse_bracket_list(row.get("buses")) or [])]
+        want_buses = [(t.hv_bus.lower(), "1.2.3"), (t.lv_bus.lower(), "1.2.3")]
+        if buses != want_buses:
+            out.append(f"{pre} buses {row.get('buses')!r}, but the plan is "
+                       f"[{t.hv_bus}.1.2.3, {t.lv_bus}.1.2.3]; {fix}")
+        kvs = parse_kvs(row.get("kvs"))
+        if kvs is None or len(kvs) != 2 or not all(
+                _rel_close(g, w, KV_READBACK_REL_TOL) for g, w in zip(kvs, (t.kv_hv_ll, t.kv_lv_ll))):
+            out.append(f"{pre} kvs {row.get('kvs')!r}, but the plan is [{t.kv_hv_ll!r}, {t.kv_lv_ll!r}]; {fix}")
+        kvas = parse_kvs(row.get("kvas"))
+        if kvas is None or len(kvas) != 2 or not all(_rel_close(g, t.kva) for g in kvas):
+            out.append(f"{pre} kvas {row.get('kvas')!r}, but the plan is [{t.kva!r}, {t.kva!r}]; {fix}")
     return out
 
 
@@ -568,11 +681,13 @@ class Extraction:
 
 def _snapshot(sp: SnapshotPointers, store: ArtifactStore, req: GridRequest, regs: list[str],
               caps: list[str], which: str, kv_by_bus: dict[str, Optional[float]],
-              service_max_kv_ll: float, primary_max_kv_ll: float) -> tuple[dict, list[str]]:
+              service_max_kv_ll: float, primary_max_kv_ll: float,
+              plan: Optional[ConnectionPlan] = None) -> tuple[dict, list[str]]:
     """One Snapshot (as a dict) from its pointers, plus the transformers whose secondary isn't trusted.
 
     Each voltage-violation node gets the level of its bus (from kv_by_bus); nodes at 'not_assessed' buses go
-    to voltage_not_assessed, the rest to voltage_violations."""
+    to voltage_not_assessed, the rest to voltage_violations. With a plan, the building bus's voltages too: required
+    with the station, and in the baseline unless the building bus is new."""
     lim = req.limits
     summ = summary_values(payload(store.get(sp.summary)))
     loading = payload(store.get(sp.loading))["records"]
@@ -580,9 +695,16 @@ def _snapshot(sp: SnapshotPointers, store: ArtifactStore, req: GridRequest, regs
     untrusted = untrusted_transformers(loading, transformers)
     volt = voltage_violation_values(payload(store.get(sp.voltage_violations)), lim)
     therm = thermal_violation_values(loading, lim, frozenset(untrusted))
-    v_bus = bus_voltages(payload(store.get(sp.voltages)), req.bus)
+    ln = payload(store.get(sp.voltages))
+    v_bus = bus_voltages(ln, req.bus)
     if v_bus is None:
         raise ValueError(f"{which}: bus {req.bus} is not in the LN voltage table {sp.voltages}")
+    v_building = None
+    if plan is not None:
+        v_building = bus_voltages(ln, plan.building_bus)
+        needed = which == "with_charger" or plan.building_bus not in plan.new_buses
+        if v_building is None and needed:
+            raise ValueError(f"{which}: building bus {plan.building_bus} is not in the LN voltage table {sp.voltages}")
     table = transformer_table(transformers)
     taps = {}
     for r in regs:
@@ -597,7 +719,7 @@ def _snapshot(sp: SnapshotPointers, store: ArtifactStore, req: GridRequest, regs
     cap_states = {c: parse_states(_first(payload(by_name[c.lower()])["states"])) for c in caps}
     leveled = [{"node": n, "kind": k, "value_pu": v,
                 "level": node_level(n, kv_by_bus, service_max_kv_ll, primary_max_kv_ll)} for n, k, v in volt]
-    snap = dict(summ, charger_bus_v_pu=v_bus,
+    snap = dict(summ, charger_bus_v_pu=v_bus, building_bus_v_pu=v_building,
                 voltage_violations=[x for x in leveled if x["level"] != "not_assessed"],
                 voltage_not_assessed=[x for x in leveled if x["level"] == "not_assessed"],
                 thermal_violations=[{"element": e, "loading_pct": v} for e, v in therm.items()],
@@ -624,8 +746,9 @@ def _refs(sub: AgentSubmission, store: ArtifactStore) -> list[ArtifactRef]:
         if sp is not None:
             slots += [(f"{which}.{s}", getattr(sp, s)) for s in SNAPSHOT_TOOLS]
             slots += [(f"{which}.capacitors[{i}]", c) for i, c in enumerate(sp.capacitors)]
-    if sub.charger is not None and sub.charger.check:
-        slots.append(("charger.check", sub.charger.check))
+    if sub.station is not None:
+        slots += [("station.model_summary", sub.station.model_summary), ("station.buses", sub.station.buses)]
+        slots += [(f"station.loads[{i}]", x) for i, x in enumerate(sub.station.loads)]
     out, seen = [], set()
     for slot, art_id in slots:
         a = store.get(art_id)
@@ -643,17 +766,67 @@ def _one_line(s: str, n: int = 600) -> str:
     return " ".join(str(s).split())[:n]
 
 
+def station_integrity(sub: AgentSubmission, store: ArtifactStore, station: StationModel) -> list[str]:
+    """The station model's free code checks (v0.4.0), run at extraction. Any problem is code's or the model's,
+    not the LLM's, so it ends the run (unexpected_error):
+    (a) the station model is exactly what code wrote, holding only the allowed lines;
+    (b) the request's model files are unchanged since the preflight (SHA-256);
+    (c) the model summary's counts with the station = the original's + exactly the station's elements;
+    and the new buses carry their planned kV base, so OpenDSS reports true per-unit values at them."""
+    plan = station.plan
+    out: list[str] = []
+    if station.master_path and station.master_text:  # empty text: an offline replay with no station model on disk
+        out += [f"(a) {m}" for m in master_problems(station.master_path, station.master_text, plan,
+                                                    station.model_file)]
+    if station.hashes is not None:
+        now = model_hashes(station.hashes)
+        changed = [f for f, h in station.hashes.items() if now.get(f) != h]
+        if changed:
+            out.append(f"(b) the model's files changed during the run: {changed}")
+    if sub.station is not None and sub.feeder is not None and sub.feeder.model_summary:
+        try:
+            out += [f"(c) {m}" for m in count_problems(payload(store.get(sub.feeder.model_summary)),
+                                                       payload(store.get(sub.station.model_summary)), plan)]
+        except Exception as e:
+            out.append(f"(c) the model summaries couldn't be read: {type(e).__name__}: {e}")
+    if sub.station is not None and plan.new_buses:
+        try:
+            kv_map = bus_kv_base_map(payload(store.get(sub.station.buses)))
+            for bus, kv_ll in plan.new_buses.items():
+                got = kv_map.get(bus.lower())
+                if got is None or not _rel_close(got * math.sqrt(3), kv_ll):
+                    out.append(f"new bus {bus}: kv_base {got!r} in {sub.station.buses}, but the plan's "
+                               f"{kv_ll!r} kV line-to-line needs {kv_ll / math.sqrt(3)!r}: its per-unit values "
+                               "wouldn't be true")
+        except Exception as e:
+            out.append(f"the station's buses table couldn't be read: {type(e).__name__}: {e}")
+    return out
+
+
+def _tx_caveat(t: PlannedTransformer, conns: Optional[str], art_id: str) -> Caveat:
+    role = ("pad-mounted, from the feeder bus to a new building bus" if t.role == "feeder_to_building"
+            else "in-building dry-type, from the low-voltage bus to a new 208 V bus")
+    return _cv("assumed_service_transformer",
+               f"The station connects through transformer {t.name}, added by the study with assumed specs "
+               f"({role}): {t.kva!r} kVA, {t.kv_hv_ll!r} kV to {t.kv_lv_ll!r} kV line-to-line, {t.xhl_pct!r}% "
+               f"impedance (XHL; resistance at the OpenDSS default), winding connection {conns or 'unknown'} "
+               f"(OpenDSS default, read back in {art_id}). Size: {t.size_basis}. Impedance: {t.impedance_basis}.")
+
+
 def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, procedure_version: str,
             service_max_kv_ll: float = DEFAULT_SERVICE_MAX_KV_LL,
-            primary_max_kv_ll: float = DEFAULT_PRIMARY_MAX_KV_LL) -> Extraction:
+            primary_max_kv_ll: float = DEFAULT_PRIMARY_MAX_KV_LL,
+            station: Optional[StationModel] = None) -> Extraction:
     """Build GridFacts from the pointed artifacts (call after check_pointers found nothing).
 
     The two kV boundaries (line-to-line) classify each voltage-violation node's bus into a level
-    (AGENT3_SERVICE_MAX_KV_LL, AGENT3_PRIMARY_MAX_KV_LL; the runner passes the settings)."""
+    (AGENT3_SERVICE_MAX_KV_LL, AGENT3_PRIMARY_MAX_KV_LL; the runner passes the settings). `station`: the
+    connection plan and the station model (v0.4.0)."""
     out = Extraction(refs=_refs(sub, store))
     lim = req.limits
     problems: list[str] = []
     get = store.get
+    plan = station.plan if station is not None else None
 
     # --- feeder look-ups and run facts ---
     regs: list[str] = []
@@ -676,14 +849,18 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
             kv_by_bus = bus_kv_base_map(payload(get(f.buses)))
             row = bus_row(payload(get(f.buses)), req.bus)
             if row is not None:
-                rf.update(bus_nodes=[int(n) for n in row["nodes"]], bus_kv_base_ln=float(row["kv_base"]),
-                          charger_kv_ll=float(row["kv_base"]) * math.sqrt(3))
-        if sub.charger is not None:
-            rf["charger_name"] = sub.charger.name
-            if sub.charger.check:
-                rf["charger_confirmed_in_model"] = True  # check_pointers passed: read back and matching
+                rf.update(bus_nodes=[int(n) for n in row["nodes"]], bus_kv_base_ln=float(row["kv_base"]))
+        if sub.station is not None:
+            # the station model's buses table also holds the new buses, with their kV bases
+            kv_by_bus.update(bus_kv_base_map(payload(get(sub.station.buses))))
+        if plan is not None:
+            rf.update(connection=plan.model_dump(), charger_kv_ll=plan.loads[0].kv, charger_name=plan.loads[0].name)
+            if sub.station is not None:
+                rf["charger_confirmed_in_model"] = True  # check_pointers passed: every element read back, matching
     except Exception as e:
         problems.append(f"feeder look-ups: {type(e).__name__}: {e}")
+    if station is not None and sub.status == "ok":
+        problems += station_integrity(sub, store, station)
 
     # --- snapshots ---
     snaps: dict[str, dict] = {}
@@ -707,7 +884,7 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
                 code_cavs.append(c)
             code_cavs += tap_limit_caveats(get(sp.transformers), regs, word)
             snaps[which], untrusted[which] = _snapshot(sp, store, req, regs, caps, which, kv_by_bus,
-                                                       service_max_kv_ll, primary_max_kv_ll)
+                                                       service_max_kv_ll, primary_max_kv_ll, plan)
         except Exception as e:
             problems.append(f"{which}: {type(e).__name__}: {e}")
 
@@ -722,8 +899,20 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
             code_cavs.append(_cv("losses_decreased",
                                  f"Losses fell or stayed the same with the charger ({b['losses_kw']!r} kW baseline, "
                                  f"{c['losses_kw']!r} kW with the charger) while controls changed: {'; '.join(changed)}."))
-    code_cavs.append(_cv("no_service_transformer",
-                         f"The charger is modelled directly on bus {req.bus} (no service transformer)."))
+    if plan is not None:
+        tr_art = get(sub.with_charger.transformers) if sub.with_charger is not None else None
+        tr_table: dict = {}
+        if tr_art is not None and tr_art["ok"]:
+            try:
+                tr_table = transformer_table(payload(tr_art))
+            except Exception:
+                tr_table = {}
+        for t in plan.transformers:
+            conns = (tr_table.get(t.name.lower()) or {}).get("conns")
+            code_cavs.append(_tx_caveat(t, conns, tr_art["id"] if tr_art else "no reading"))
+        if plan.names_changed:
+            code_cavs.append(_cv("charger_name_changed", "Planned names were taken in the model, so a suffix was "
+                                                         f"added: {'; '.join(plan.names_changed)}."))
     if req.charger.power_factor == 1.0:
         code_cavs.append(_cv("assumed_power_factor",
                              f"Charger power factor assumed {req.charger.power_factor}."))
