@@ -1,6 +1,6 @@
 # Agent 5 (Interpreter): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.2.0 (two-section output; additive legacy loading) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)** · two-section output (v0.2.0) 2026-11-23, section 18
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.2.0 (two-section output; additive legacy loading) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)** · two-section output (v0.2.0) 2026-11-23, section 18 · **2026-11-30: the connection (R-TX, R-LIM wording, building bus), section 19**
 
 This contract defines what Agent 5 receives, how its verdict is constrained and what it returns, so it can be built without knowing how the other agents work inside.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -134,7 +134,8 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | R-C1 | Agent 4 warnings exist | Each warning, by check ID |
 | R-C2 | `needs_review` | A prominent notice that the numbers were flagged for review |
 | R-C6 | `value_unavailable` or `losses_decreased` | What's missing, or why losses fell |
-| R-LIM | Always | **The standard limitations:** one snapshot **at the stated load level** *(changed 2026-11-16; was "not peak load")*; a test feeder; the charger placed on the primary feeder with no service transformer; the assumed power factor; distance to existing stations was not evaluated |
+| R-TX *(2026-11-30)* | The study added a transformer | The station connects through a transformer added by the study, with its assumed specs (size, voltages, 5.75% impedance, winding connection) and their sources; a real site's transformer could differ |
+| R-LIM | Always | **The standard limitations:** one snapshot **at the stated load level** *(changed 2026-11-16; was "not peak load")*; a test feeder; **how the station was connected** *(changed 2026-11-30; was "the charger placed on the primary feeder with no service transformer", still used for results without a connection plan)*; the assumed power factor; distance to existing stations was not evaluated |
 
 ### 4.6 Mechanics
 
@@ -193,6 +194,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `violation_counts_by_level` | level → label → kind → whole number | yes | Assessed voltage violation counts by level, label and kind. Reused from the comparison | `{}` |
 | `worst_new_rows` | kind → `ViolationRow` | yes (may be empty) | The worst `new` row per kind, with its before/after values. A kind with no rows is left out | `{"thermal": {"element": "line.l116", "kind": "thermal", "baseline_value": null, "with_charger_value": 105.09355502817857, "label": "new", "level": null}}` |
 | `worst_made_worse_rows` | kind → `ViolationRow` | yes (may be empty) | The worst `made_worse` row per kind, same rule | `{"thermal": {"element": "line.l115", "kind": "thermal", "baseline_value": 157.8598929480138, "with_charger_value": 178.88875483436252, "label": "made_worse", "level": null}}` |
+| `building_bus_delta_v_pu` *(2026-11-30)* | node → number | no (default empty) | The building-bus voltage change per node, when the building bus existed before the station. Reused from the comparison | `{}` |
 | `charger_bus_delta_v_pu` | node → number | yes | The charger-bus voltage change per node. Reused from the comparison | `{"1": -0.008673776112935183, "2": -0.006093156534909605, "3": -0.006023428050922264}` |
 | `largest_voltage_drop` | `VoltageChange`, or empty | yes (may be empty) | The largest voltage drop, with baseline and with-charger values. Reused from the comparison | `{"node": "83.1", "baseline_pu": 1.047817713076082, "with_charger_pu": 1.0384391091423202, "delta_pu": -0.009378603933761775}` |
 | `tap_changes` | regulator → `TapChange` (`{baseline, with_charger}`) | yes (may be empty) | Regulator tap changes. Reused from the comparison | `{}` |
@@ -221,7 +223,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 |---|---|---|---|---|
 | `statement_id` | text | yes | The ID from 4.5 | `R-LIM` |
 | `template` | text | yes | Code's wording. The LLM may adjust it | `This is a single snapshot study (one loading condition: the model's own load level) on a test feeder...` |
-| `must_cover` | list of text | yes | The items the statement must keep | `["one snapshot at the stated load level", "a test feeder", "no service transformer", "assumed power factor", "distance not evaluated"]` |
+| `must_cover` | list of text | yes | The items the statement must keep | `["one snapshot at the stated load level", "a test feeder", "how the station was connected", "assumed power factor", "distance not evaluated"]` |
 
 ## 7. Step 2, the LLM: `InterpretationSubmission` (its structured output)
 
@@ -259,7 +261,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 
 1. **`verdict` is in `allowed_verdicts`,** and **`confidence` is in `allowed_confidence`.**
 2. **`limiting_factor` is present** when the verdict is marginal or bad.
-3. **`limiting_factor.element` exists in the input data.** Accepted *(decided in phase 0)*: a node or element in either snapshot's violation lists; a charger-bus node in `<bus>.<node>` form (e.g. `60.1`); the largest-drop node; a regulator or capacitor name (since a regulator at its limit can be the limiting factor, F-A9). For marginal and bad verdicts, check 10 narrows this further: a charger-bus node or the largest-drop node passes check 3 but fails check 10 unless it is a `new` or `made_worse` row.
+3. **`limiting_factor.element` exists in the input data.** Accepted *(decided in phase 0)*: a node or element in either snapshot's violation lists; a charger-bus node in `<bus>.<node>` form (e.g. `60.1`); *(since 2026-11-30)* a building-bus node (e.g. `ev_bldg_60.1`); the largest-drop node; a regulator or capacitor name (since a regulator at its limit can be the limiting factor, F-A9). For marginal and bad verdicts, check 10 narrows this further: a charger-bus node or the largest-drop node passes check 3 but fails check 10 unless it is a `new` or `made_worse` row.
 4. **Every number in `values` and `limiting_factor.value` appears in the input, including code-built `RelativeFacts`.** This is how "no invented numbers" is checked. *(Confirmed 2026-11-09; RelativeFacts added in v0.2.0.)*
 5. **Every `statement_id` in `RuleEvaluation.required_statements` appears in `required_statements`,** with non-empty text.
 6. **At least one `Point` is present,** and `summary` isn't empty.
@@ -357,7 +359,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 ## 12. Testing plan
 
 - **The rules module (free, exact):**
-  - fixtures from the `ok_600` and `ok_3000` results
+  - fixtures from the `ok_600` and `ok_2400` results *(`ok_3000` until 2026-11-30)*
   - **one case per rule** (V-A1 to V-C3, C-1 to C-5)
   - the two invariants (bad and low always allowed)
   - the required statements per case
@@ -465,3 +467,14 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 - `RelativeFacts` is built from `GridResult`, sent to the LLM, and logged alongside `RuleEvaluation`. Check 4 accepts its values. R-B5 supplies baseline assessed-voltage counts and says those violations existed before the charger and were not caused by the site.
 - The CLI, recheck report, and web output identify both sections; recheck scans `relative_summary` against the data and code-built facts.
 - **Contract version:** `0.2.0`.
+
+## 19. Changes 2026-11-30: the connection (business Level 2 and service transformers; approved by Taha)
+
+Agent 3 v0.4.0 connects every station through a transformer (or directly, at a three-wire ≤ 240 V bus) to a **building bus**; its plan is in `grid_result.run_facts.connection` (Agent 3 record §17).
+
+1. **R-TX (new required statement):** whenever the study added a transformer. Template: "The station connects through a transformer added by the study, with assumed specs: <name>: <kVA> kVA, <kV> kV to <kV> kV line-to-line, 5.75% impedance, winding connection OpenDSS default (sizes: <source>; impedance: <source>). A real site's transformer could differ." Must cover: the transformer was added by the study; its assumed size, voltages, impedance and connection; the sources of those specs. **Wording drafted by Claude Code, not sourced; for Taha's review.**
+2. **R-LIM:** "the charger placed on the primary feeder with no service transformer" is replaced by a code-built sentence from the plan, e.g. "The station is connected at bus 60 (a feeder bus) through a new transformer added by the study (ev_tx_60), with its loads on the new building bus ev_bldg_60, as one three-phase load". For business Level 2 it lists the wire pairs and their kW. Must-cover item: "how the station was connected". A result without a plan (before Agent 3 v0.4.0) keeps the old wording.
+3. **`RelativeFacts.building_bus_delta_v_pu`** (new, reused from the comparison).
+4. **Check 3** also accepts building-bus nodes as a limiting factor.
+5. **`INTERPRET_PROMPT.md` v0.3.0:** the explanation names the bus picked, what was done there, the building bus and, for business Level 2, the wire pairs; the building bus's voltages are in `building_bus_v_pu`.
+6. **Worked examples now use `ok_600` and `ok_2400`** (fixtures regenerated): `ok_600` fires only C-1 (required statements R-B2, R-B4, R-TX, R-LIM); `ok_2400` fires V-A1 ("1 new undervoltage(s); worst at ev_bldg_60.1: 0.9491399551275245 pu < 0.95 pu", service level) and C-1. The `ok_3000` examples above (sections 10 and 15) are kept for the record.

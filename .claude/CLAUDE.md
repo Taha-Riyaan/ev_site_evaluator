@@ -9,8 +9,8 @@ An agentic tool that evaluates **one EV charging site** a user enters. It checks
 |---|---|---|---|
 | 1 | Orchestrator | Takes the user's input, routes, can send the run back to any agent | built and tested (graph, checkpointing, CLI `python -m agent1.run`, web UI) |
 | 2 | Site Resolver | Removed (2026-11-22): the form gives the bus; Agent 3's code preflight checks it | removed (tag agent2-stub-v0.1) |
-| 3 | Grid Agent | Baseline vs with-charger power flow through PowerMCP; reports facts | **prototype built and tested** |
-| 4 | Result Checker | Plausibility checks (code rules plus LLM) | built and tested offline (v0.1.0) |
+| 3 | Grid Agent | Baseline vs with-station power flow through PowerMCP; reports facts | **prototype built and tested (v0.4.0: station through a transformer; business Level 2 on wire pairs)** |
+| 4 | Result Checker | Plausibility checks (code rules plus LLM) | built and tested offline (v0.2.0) |
 | 5 | Interpreter | Verdict, reasoning, risks, caveats | built and tested (v0.1.0) |
 | 6 | Reviewer | Checks the interpretation against the data | not built |
 
@@ -28,14 +28,15 @@ These are **copies**; the originals live in the user's claude.ai project. **Neve
 ev_site_evaluator/
   .env  .env.example  pyproject.toml  README.md
   config.py              shared settings (FLOW_ prefix) and .env loading
+  derived_models.py      where generated model files go: <feeder folder>/_derived/, relative Redirects
   mcp_stdio_filter.py    keeps OpenDSS's stray text off the MCP channel
   state.py               LangGraph run state (RunState): one slot per agent, counters, history, final output
   runs/                  one folder per run: runs/<run_id>/<agent>/...
   docs/                  design record copies (read-only)
-  agent3/                Grid Agent: SKILL.md, models.py, settings.py, runner.py, run_case.py, testing/
+  agent3/                Grid Agent: SKILL.md, models.py, settings.py, runner.py, connection.py (connection plan, transformer sizing, station model), run_case.py, testing/
   agentN/                one folder per agent, same pattern
   station.py             shared StationProfile (Agents 4, 5 and the Orchestrator)
-  fixtures/              shared test fixtures: frozen ok_600 / ok_3000 GridResults (make_grid_results.py)
+  fixtures/              shared test fixtures: frozen ok_600 / ok_2400 GridResults (make_grid_results.py)
   agent4/                Result Checker: models.py, settings.py, checks.py, review.py, REVIEW_PROMPT.md, runner.py, testing/
   rubric.py              the interpretation rules (verdict, confidence, required statements); shared with Agent 6
   agent5/                Interpreter: models.py, settings.py, checks.py, runner.py, INTERPRET_PROMPT.md, testing/
@@ -63,7 +64,9 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 
 ## Grid modelling conventions (current)
 - Voltage limits 0.95–1.05 pu line-to-neutral (ANSI C84.1 Range A); thermal limit 100% of the normal rating. Always pass limits to PowerMCP explicitly.
-- Charger: new 3-phase wye load, constant power (`model=1`), pf 1.0, kV read from the bus (`kv_base` is line-to-neutral, so a 3-phase load takes kv_base × √3).
+- Station types: `dc_fast`, `level2_commercial` (both three-phase sites).
+- Station: connects through a transformer (new: pad-mount feeder→208 V or 480 V, or dry-type 480→208 V; or an existing 208Y/120 one; or directly at a three-wire ≤240 V bus). Sizes EO-6229 §4.8.6.1 / DOE 431.196; 5.75% XHL; OpenDSS default resistance and connection. DC fast: one three-phase load at 0.48 kV. Business Level 2: one single-phase load per wire pair (A-B, B-C, C-A rotating) at 0.208 kV. Loads model=1, pf 1.0, status=fixed.
+- Two-file study: baseline on the model file; with-station run on a derived station model (relative Redirect + elements + MakeBusList + SetkVBase) in `<feeder folder>/_derived/`. Load-level masters go there too. The feeder's own files are never changed.
 - Regulators: Static (taps move). Solver: OpenDSS snapshot defaults.
 - The IEEE 123-bus feeder is the main test feeder. Its line ratings are placeholders (400 A), so thermal results are flagged, not trusted.
 
@@ -82,8 +85,10 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 | Command | Checks |
 |---|---|
 | `python -m pytest agent3/testing/test_runner.py -q` | Agent 3 offline tests |
+| `python -m pytest agent3/testing/test_connection.py -q` | The connection rule, sizing, wire pairs, station model (offline) |
 | `python -m agent3.testing.checklist --mode standin` | Agent 3 full checklist with the scripted stand-in (real PowerMCP, no LLM) |
-| `python -m agent3.run_case --bus 60 --kw 600 --standin` | One Agent 3 run with the stand-in |
+| `python -m agent3.run_case --bus 60 --kw 600 --standin` | One Agent 3 run with the stand-in (DC fast, one 600 kW port) |
+| `python -m agent3.run_case --bus 60 --station-type level2_commercial --ports 5 --kw-per-port 7 --standin` | One business Level 2 run with the stand-in |
 | `python -m pytest -q` | All offline tests, including the web API's |
 | `python -m fixtures.make_grid_results` | Regenerate the shared GridResult fixtures (stand-in, real PowerMCP, no LLM) |
 | `python -m uvicorn back_end.main:app` then tick Test mode | The web form with the stand-ins (free) |

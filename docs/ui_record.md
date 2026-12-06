@@ -1,6 +1,6 @@
 # Web UI and HTTP API: Record
 
-2026-11-22 · Taha Riyaan (with John Lopes) · from Claude Code's UI report (2026-11-22). Updated the same day after the merge: tests confirmed, `ui` merged into `main`. **Updated 2026-11-23: cost notes and cache-aware pricing (§2, §3, §5).** 2026-11-29: the docs to update (§8) are all done.
+2026-11-22 · Taha Riyaan (with John Lopes) · from Claude Code's UI report (2026-11-22). Updated the same day after the merge: tests confirmed, `ui` merged into `main`. **Updated 2026-11-23: cost notes and cache-aware pricing (§2, §3, §5).** 2026-11-29: the docs to update (§8) are all done. **2026-12-06: business Level 2 and service transformers (§9).**
 
 The user-facing entry point next to the CLI: a web form plus an HTTP API around the Orchestrator. System-wide rules: `claude/EV_Siting_Design_Decisions.md` (protected). The form it sends is the Orchestrator's `EvaluationRequest` (Orchestrator contract §4.1); the API is summarised in the Orchestrator contract §2.13.
 
@@ -32,7 +32,7 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
 - **Long runs:** no time limit on the server or the page; standard load levels are three studies in one request. If the connection drops, the run carries on on the server; each run ID is printed to the uvicorn console at the start, and results are saved under `runs/` as usual. Deliberately no job queue for now.
 
 ## 3. The form and results page (`front_end/`)
-- **Fields:** bus (a text box, so names like `150r` work); station type (`dc_fast`, `level2_commercial`, or `level2_home`, labelled as not evaluated yet and stopping with `not_three_phase`); ports (whole number ≥ 1); kW per port (decimals allowed).
+- **Fields:** bus (a text box, so names like `150r` work); station type (`dc_fast` or `level2_commercial`; `level2_home` was removed on 2026-11-30, §9); ports (whole number ≥ 1); kW per port (decimals allowed).
 - **"More options":** simultaneity (0–1; blank = 1.0, the worst case); feeder file (a server path; blank = the default feeder); load levels (as modelled, or standard: three studies).
 - **Test mode checkbox:** runs the stand-ins. Results carry the banner **"Test mode: scripted results, not a real study"**, so stand-in output can't be mistaken for a real verdict.
 - **Results, kept deliberately simple** until the Agent 5 change (more weight on change relative to the baseline; overview §7.2):
@@ -73,7 +73,7 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
    - **Picking a feeder:** a list of feeders found under `FLOW_ALLOWED_ROOTS`, a fixed list in configuration, or an upload (which must stay inside the allowed folders and keep the preflight's path checks).
    - **Picking a bus without knowing its names:** e.g. an API call listing a feeder's buses, or only its three-phase buses (the preflight's `get_buses_records` already reads them).
    - **Large feeders (e.g. the 8500):** run time and cost per run, and how the page shows progress.
-   - **Load levels on other feeders:** need `FLOW_DERIVED_MODELS_DIR` set, with the generated masters outside the feeder's own folder.
+   - ~~**Load levels on other feeders:** need `FLOW_DERIVED_MODELS_DIR` set, with the generated masters outside the feeder's own folder.~~ **Done 2026-12-06 (§9):** generated files go in a `_derived` folder next to each feeder; no setting.
    - **What a feeder must provide** for a valid study (e.g. the 123-bus line ratings are placeholders, so its thermal results are flagged).
 2. ~~**Merge `ui` into `main`**~~ **Done** (2026-11-22).
 3. **Rework the results display** after the Agent 5 change.
@@ -84,3 +84,14 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
 - ~~**Orchestrator contract**~~ **Done 2026-11-29:** the HTTP API as a second entry point, §2.13.
 - ~~**`.claude/CLAUDE.md`**~~ **Done:** `back_end/` and `front_end/` in the Layout; `python -m pytest -q` as the "All offline tests" command; the free UI check.
 - ~~**`docs/` copies**~~ **Done;** this record is also copied to the repo as `docs/ui_record.md`. The repo `README.md` describes the form and API ("The web form and HTTP API").
+
+## 9. Changes 2026-12-06: business Level 2 and service transformers
+
+- **Station types:** the form offers `dc_fast` and `level2_commercial` only. `level2_home` was removed: the API rejects it with 422 (an unknown station type).
+- **Results page:** two new lines per run.
+  - **The Level 2 power warning,** when kW per port is above 16.64 kW (80 A × 208 V): "kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = 16.64 kW). The study used the kW entered." The run continues.
+  - **The connection,** from `FinalOutput.connection_summary`, e.g. "Bus 60 (feeder bus, 4.16 kV): new 150 kVA transformer ev_tx_60 (4.16 to 0.208 kV, 5.75% impedance) to new building bus ev_bldg_60; loads on wire pairs A-B 14 kW (2 ports), B-C 14 kW (2 ports), C-A 7 kW (1 port)."
+- **New stops** (answered 200 with the stop reason, like `phase_mismatch`): `multiple_service_transformers`, `bus_level_not_supported`, `station_too_large`.
+- **No setting for generated files:** `FLOW_DERIVED_MODELS_DIR` was removed. Load-level masters and station models go in `<feeder folder>/_derived/`, created automatically; the feeder must be inside `FLOW_ALLOWED_ROOTS`.
+- **Tests:** `back_end/test_main.py` checks the form offers only the two types, the script shows the warning and the connection line, and `level2_home` gets 422. Checked through the running API in Test mode (2026-12-06): Level 2 at 19.2 kW per port completed with the warning and the connection line; 3 MW DC fast stopped with `station_too_large`.
+- **Not yet done:** looking at the page in a browser.
