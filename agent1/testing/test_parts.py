@@ -14,11 +14,11 @@ import pytest
 from pydantic import ValidationError
 
 from agent1.escalation import failed_check_codes, guidance_for, rule_assignment
-from agent1.final_output import USER_MESSAGES, build_final_output, describe_failure, user_message
+from agent1.final_output import NOTICE_TEXT, USER_MESSAGES, build_final_output, describe_failure, user_message
 from agent1.history import run_cost, step_cost
 from agent1.intake import grid_request, intake
 from agent1.limits import count_move
-from agent1.models import Counters, FinalOutput, HistoryEntry, RuleAssignment, StopReason
+from agent1.models import Counters, FinalOutput, HistoryEntry, Notice, RuleAssignment, StopReason
 from agent1.routing import ROUTING_TABLE, lookup, route_text
 from agent1.settings import load_settings
 from agent4.models import CheckRequest
@@ -166,8 +166,24 @@ ROWS = [
     ("agent4", "proceed", {}, "R-A4-PROCEED", "next_agent", "agent5", None),
     ("agent4", "proceed_with_warnings", {}, "R-A4-PROCEED-WITH-WARNINGS", "next_agent", "agent5", None),
     ("agent4", "blocked", {}, "R-A4-BLOCKED", "back_to", "agent3", None),
-    ("agent5", "ok", {}, "R-A5-OK", "next_agent", "end", None),
+    ("agent5", "ok", {}, "R-A5-OK", "next_agent", "agent6", None),
+    ("agent5", "ok", dict(review_rerun_after="major_issue"), "R-A5-OK", "next_agent", "agent6", None),
+    ("agent5", "ok", dict(review_rerun_after="failed"), "R-A5-OK", "next_agent", "agent6", None),
+    ("agent5", "failed", dict(review_rerun_after="major_issue"), "R-A5-REVIEW-RERUN-FAILED", "next_agent", "end",
+     None),
+    ("agent5", "failed", dict(review_rerun_after="failed"), "R-A5-REVIEW-RERUN-FAILED-NO-REVIEW", "next_agent", "end",
+     None),
     ("agent5", "failed", {}, "R-A5-FAILED", "escalate", None, None),
+    ("agent5", "failed", dict(review_rerun_after=None), "R-A5-FAILED", "escalate", None, None),
+    # Agent 6 (the Reviewer)
+    ("agent6", "approved", dict(review_pass=1), "R-A6-APPROVED", "next_agent", "end", None),
+    ("agent6", "approved", dict(review_pass=2), "R-A6-APPROVED", "next_agent", "end", None),
+    ("agent6", "edited", dict(review_pass=1), "R-A6-EDITED", "next_agent", "end", None),
+    ("agent6", "edited", dict(review_pass=2), "R-A6-EDITED", "next_agent", "end", None),
+    ("agent6", "major_issue", dict(review_pass=1), "R-A6-ISSUE-PASS1", "back_to", "agent5", None),
+    ("agent6", "failed", dict(review_pass=1), "R-A6-FAILED-PASS1", "back_to", "agent5", None),
+    ("agent6", "major_issue", dict(review_pass=2), "R-A6-ISSUE-PASS2", "next_agent", "end", None),
+    ("agent6", "failed", dict(review_pass=2), "R-A6-FAILED-PASS2", "next_agent", "end", None),
 ]
 
 
@@ -208,6 +224,19 @@ def test_a_real_llm_call_failure_is_marked_and_routed_to_the_retry():
     assert (rule.rule_id, rule.action, rule.target) == ("R-A3-UNEXPECTED-LLM-CALL", "wait_and_retry", "agent3")
 
 
+def test_review_rules_carry_their_notices():
+    """review_flagged_issue only follows a real major issue; a failed review gives review_unavailable."""
+    assert lookup("agent5", "failed", review_rerun_after="major_issue").notice == "review_flagged_issue"
+    assert lookup("agent5", "failed", review_rerun_after="failed").notice == "review_unavailable"
+    assert lookup("agent6", "major_issue", review_pass=2).notice == "review_flagged_issue"
+    assert lookup("agent6", "failed", review_pass=2).notice == "review_unavailable"
+    # past a limit: deliver the pass-1 response, don't stop
+    assert lookup("agent6", "major_issue", review_pass=1).on_limit_notice == "review_flagged_issue"
+    assert lookup("agent6", "failed", review_pass=1).on_limit_notice == "review_unavailable"
+    assert all(lookup("agent6", o, review_pass=n).notice is None for o in ("approved", "edited") for n in (1, 2))
+    assert lookup("agent6", "major_issue") is None    # no pass given: no rule (never happens; the node always gives it)
+
+
 def test_blocked_again_stops_with_blocked_by_checker():
     assert lookup("agent4", "blocked").on_limit == "blocked_by_checker"
     assert {r.on_limit for r in ROUTING_TABLE if r.rule_id != "R-A4-BLOCKED"} == {"limit_reached"}
@@ -218,6 +247,9 @@ def test_route_text_names_the_rule():
     assert route_text(lookup("agent3", "bus_not_found")) == "stop: bus_not_found (R-A3-BUS-NOT-FOUND)"
     assert route_text(lookup("agent4", "blocked")) == "back to agent3 (R-A4-BLOCKED)"
     assert route_text(lookup("agent5", "failed")) == "escalate (R-A5-FAILED)"
+    assert route_text(lookup("agent5", "ok")) == "-> agent6 (R-A5-OK)"
+    assert route_text(lookup("agent6", "major_issue", review_pass=1)) == "back to agent5 (R-A6-ISSUE-PASS1)"
+    assert route_text(lookup("agent6", "edited", review_pass=2)) == "-> end (R-A6-EDITED)"
 
 
 def test_stop_reasons_in_the_table_are_all_known():
@@ -456,7 +488,7 @@ def test_every_stop_reason_has_a_message(stop_reason):
     assert out.user_message and "{" not in out.user_message and "unknown" not in out.user_message
     assert out.run_status == ("failed" if stop_reason in ("setup_problem", "service_unavailable",
                                                           "interpretation_failed", "grid_study_failed") else "stopped")
-    assert out.verdict_source is None and out.notices == ["not_reviewed"] and out.run_folder == f"{RUN_ID}/"
+    assert out.verdict_source is None and out.notices == [] and out.run_folder == f"{RUN_ID}/"
     assert set(USER_MESSAGES) == set(typing.get_args(StopReason))
 
 
@@ -483,7 +515,7 @@ def test_connection_summary_from_the_plan():
 def test_final_output_carries_the_intake_notice_and_the_connection():
     out = build_final_output(run_id=RUN_ID, steps=3, stop_reason="phase_mismatch", bus="26", detail="x",
                              extra_notices=("level2_power_above_208v",), connection_summary="Bus 26 ...")
-    assert out.notices == ["not_reviewed", "level2_power_above_208v"] and out.connection_summary == "Bus 26 ..."
+    assert out.notices == ["level2_power_above_208v"] and out.connection_summary == "Bus 26 ..."
     assert FinalOutput.model_validate_json(out.model_dump_json()) == out
 
 
@@ -515,7 +547,7 @@ def test_completed_run_keeps_the_interpretation_unchanged(runs):
                              check_result=runs["ok_600"].check_result)
     assert out.run_status == "completed" and out.verdict_source == "agent5" and out.stop_reason is None
     assert out.interpretation == r                                     # unchanged
-    assert out.notices == ["not_reviewed"] and out.needs_review is False and out.user_message is None
+    assert out.notices == [] and out.needs_review is False and out.user_message is None
     assert FinalOutput.model_validate_json(out.model_dump_json()) == out
 
 
@@ -523,7 +555,29 @@ def test_notices_needs_review(runs):
     r = interpret(runs, "ok_600", [valid_600(ev(runs["ok_600"]))])
     cr = runs["ok_600"].check_result.model_copy(update={"needs_review": True})
     out = build_final_output(run_id=RUN_ID, steps=4, interpretation=r, check_result=cr)
-    assert out.notices == ["not_reviewed", "needs_review"] and out.needs_review
+    assert out.notices == ["needs_review"] and out.needs_review
+
+
+@pytest.mark.parametrize("notice", ["review_flagged_issue", "review_unavailable"])
+def test_review_notices_and_not_reviewed_gone(runs, notice):
+    r = interpret(runs, "ok_600", [valid_600(ev(runs["ok_600"]))])
+    cr = runs["ok_600"].check_result.model_copy(update={"needs_review": True})
+    out = build_final_output(run_id=RUN_ID, steps=6, interpretation=r, check_result=cr, review_notice=notice,
+                             extra_notices=("level2_power_above_208v",))
+    assert out.notices == [notice, "needs_review", "level2_power_above_208v"] and out.interpretation == r
+    assert FinalOutput.model_validate_json(out.model_dump_json()) == out
+    assert "not_reviewed" not in typing.get_args(Notice) and "not_reviewed" not in NOTICE_TEXT
+    with pytest.raises(ValidationError):
+        FinalOutput(run_id=RUN_ID, run_status="stopped", stop_reason="phase_mismatch", user_message="x",
+                    needs_review=False, notices=["not_reviewed"], run_folder="x/", steps=1)
+
+
+def test_review_notice_texts():
+    assert NOTICE_TEXT["review_flagged_issue"] == (
+        "An automatic review found a problem with this explanation that could not be fixed. The verdict follows the "
+        "rules, but check the explanation against the results.")
+    assert NOTICE_TEXT["review_unavailable"] == "The explanation could not be reviewed automatically."
+    assert set(NOTICE_TEXT) == set(typing.get_args(Notice))
 
 
 def test_rule_assigned_verdict(runs):
@@ -539,11 +593,11 @@ def test_rule_assigned_verdict(runs):
 
 def test_final_output_rejects_inconsistent_envelopes():
     with pytest.raises(ValidationError):
-        FinalOutput(run_id=RUN_ID, run_status="completed", needs_review=False, notices=["not_reviewed"],
+        FinalOutput(run_id=RUN_ID, run_status="completed", needs_review=False, notices=[],
                     run_folder="x/", steps=1)                                  # completed without a verdict
     with pytest.raises(ValidationError, match="run_status 'failed'"):
         FinalOutput(run_id=RUN_ID, run_status="stopped", stop_reason="setup_problem", user_message="x",
-                    needs_review=False, notices=["not_reviewed"], run_folder="x/", steps=1)
+                    needs_review=False, notices=[], run_folder="x/", steps=1)
     with pytest.raises(ValueError, match="needs a stop_reason"):
         build_final_output(run_id=RUN_ID, steps=1)
 

@@ -6,7 +6,8 @@ const button = form.querySelector("button[type=submit]");
 const resultBox = document.querySelector("#result");
 
 const NOTICES = {
-  not_reviewed: "Not checked by a reviewer agent (Agent 6 isn't built yet).",
+  review_flagged_issue: "An automatic review found a problem with this explanation that could not be fixed. The verdict follows the rules, but check the explanation against the results.",
+  review_unavailable: "The explanation could not be reviewed automatically.",
   needs_review: "The result checker flagged these numbers for review.",
   rule_assigned_verdict: "The verdict was assigned by the rules, not by the interpreter.",
   level2_power_above_208v: "kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = 16.64 kW). "

@@ -1,7 +1,8 @@
 """The Orchestrator's LangGraph graph (contract §2.3-§2.10), with SQLite checkpointing.
 
-    intake -> agent3 -> agent4 -> agent5 -> finish     (the normal path)
-    plus: escalate (Agent 5's ladder), route_llm (the bounded LLM), reruns and back_to moves
+    intake -> agent3 -> agent4 -> agent5 -> agent6 -> finish     (the normal path)
+    plus: escalate (Agent 5's ladder), route_llm (the bounded LLM), reruns and back_to moves (including the
+    review-driven Agent 5 rerun after Agent 6's first review)
 
 Every node sets `next_node`; one conditional edge per node follows it. The run ID (Agent 3's format,
 <UTC stamp>_<6 hex>) is the checkpoint thread ID, so a run interrupted by a failure can resume with
@@ -36,17 +37,18 @@ from agent3 import models as m3
 from agent3.runner import utc_stamp
 from agent4 import models as m4
 from agent5 import models as m5
+from agent6 import models as m6
 import rubric
 import state as st
 import station
 
-NODES = ("intake", "agent3", "agent4", "agent5", "escalate", "route_llm", "finish")
+NODES = ("intake", "agent3", "agent4", "agent5", "agent6", "escalate", "route_llm", "finish")
 RECURSION_LIMIT = 100  # LangGraph's own step cap; the run's real limits are the counters (§2.6)
 
 # Our model classes, allowed when a checkpoint is loaded (everything else is refused, not just warned about).
 _CHECKPOINT_CLASSES = [
     m1.EvaluationRequest, m1.Counters, m1.HistoryEntry, m1.ModelTokens, m1.RuleAssignment, m1.FinalOutput,
-    m3.GridResult, m4.CheckResult, m5.InterpretationResult,
+    m3.GridResult, m4.CheckResult, m5.InterpretationResult, m6.ReviewResult, m6.Edit, m6.MajorIssue,
     st.RunState, st.StopInfo, st.PendingChoice, station.StationProfile, rubric.FiredRule,
 ]
 CHECKPOINT_SERDE = JsonPlusSerializer(
@@ -167,7 +169,7 @@ async def run_evaluation_levels(form: Any, *, settings: Optional[Agent1Settings]
                                 checkpointer=None) -> LevelsOutcome:
     """Evaluate the site at every load level of the form's level set (LEVEL_SETS), one level after another.
 
-    Each level is a complete, normal run (Agents 3-5) with its own run ID (<run_id>_L100 = as modelled, _L070,
+    Each level is a complete, normal run (Agents 3-6) with its own run ID (<run_id>_L100 = as modelled, _L070,
     _L040), run folder and checkpoint, so each can be resumed on its own. For a level other than as modelled,
     Agent 3 studies the level's generated master (agent1/load_levels.py), made from the form's model file. A stop or failure at one level doesn't stop the others. Writes
     runs/<run_id>/levels.json with one row per level and a code-built summary line. No extra LLM call."""

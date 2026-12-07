@@ -4,6 +4,7 @@ Each entry has one fixed shape, and the default adapters call the real agents:
 - agent3(GridRequest, run_id=..., run_dir=...) -> GridResult        (Agent 3's run_grid_agent)
 - agent4(CheckRequest, runs_root=..., attempt=...) -> CheckResult  (Agent 4's run_result_checker)
 - agent5(InterpretRequest, runs_root=..., attempt=...) -> InterpretationResult
+- agent6(ReviewRequest, runs_root=..., attempt=...) -> ReviewResult   (Agent 6's run_reviewer)
 - router(RouteQuestion, schema) -> a `schema` instance (or dict)   (the bounded LLM, §2.7)
 - sleep(seconds): the wait before a service retry
 The agents stay stateless; only the node wrappers (agent1/nodes.py) touch the run state.
@@ -23,6 +24,7 @@ from agent1.settings import Agent1Settings
 from agent3.models import GridRequest, GridResult
 from agent4.models import CheckRequest, CheckResult
 from agent5.models import InterpretationResult, InterpretRequest
+from agent6.models import ReviewRequest, ReviewResult
 
 
 class RouteQuestion(BaseModel):
@@ -65,11 +67,12 @@ class Agents:
     agent3: Callable[..., Awaitable[GridResult]]
     agent4: Callable[..., Awaitable[CheckResult]]
     agent5: Callable[..., Awaitable[InterpretationResult]]
+    agent6: Callable[..., Awaitable[ReviewResult]]
     router: Callable[[RouteQuestion, type], Awaitable[Any]]
     sleep: Callable[[float], Awaitable[None]] = field(default=asyncio.sleep)
 
 
-def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, router_llm=None) -> Agents:
+def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, llm6=None, router_llm=None) -> Agents:
     """The real agents (each with its own settings). The optional llmN are passed through, e.g. stand-ins."""
     from agent3.runner import run_grid_agent
     from agent3.settings import load_settings as load3
@@ -77,6 +80,8 @@ def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, ro
     from agent4.settings import load_settings as load4
     from agent5.runner import run_interpreter
     from agent5.settings import load_settings as load5
+    from agent6.runner import run_reviewer
+    from agent6.settings import load_settings as load6
 
     async def agent3(request: GridRequest, *, run_id: str, run_dir: Path) -> GridResult:
         run = await run_grid_agent(request, load3(), llm=llm3, run_id=run_id, run_dir=run_dir)
@@ -88,6 +93,9 @@ def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, ro
     async def agent5(request: InterpretRequest, *, runs_root: Path, attempt: int) -> InterpretationResult:
         return await run_interpreter(request, runs_root=runs_root, settings=load5(), llm=llm5, attempt=attempt)
 
+    async def agent6(request: ReviewRequest, *, runs_root: Path, attempt: int) -> ReviewResult:
+        return await run_reviewer(request, runs_root=runs_root, settings=load6(), llm=llm6, attempt=attempt)
+
     async def router(question: RouteQuestion, schema: type) -> Any:
         from langchain_core.messages import HumanMessage, SystemMessage
         model = router_llm
@@ -97,4 +105,4 @@ def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, ro
         return await model.with_structured_output(schema, method="json_schema").ainvoke(
             [SystemMessage(content=ROUTER_PROMPT), HumanMessage(content=json.dumps(question.model_dump(), indent=1))])
 
-    return Agents(agent3=agent3, agent4=agent4, agent5=agent5, router=router)
+    return Agents(agent3=agent3, agent4=agent4, agent5=agent5, agent6=agent6, router=router)

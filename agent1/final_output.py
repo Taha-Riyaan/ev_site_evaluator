@@ -1,10 +1,12 @@
-"""The final output (Orchestrator contract §2.11, §4.6): an envelope around Agent 5's answer.
+"""The final output (Orchestrator contract §2.11, §4.6): an envelope around the answer.
 
-- completed: Agent 5's InterpretationResult, unchanged (verdict_source 'agent5'), or the escalation's
-  rule-assigned verdict (verdict_source 'rule_assigned', with Agent 5's failed result kept unchanged).
+- completed: the reviewed answer (verdict_source 'agent5'): Agent 5's InterpretationResult as Agent 6 approved or
+  edited it, or as Agent 5 wrote it with a review notice. The envelope never rewrites it. Or the escalation's
+  rule-assigned verdict (verdict_source 'rule_assigned', with Agent 5's failed result kept unchanged; no review).
 - otherwise: a stop reason and a plain-language user_message from one fixed template per stop reason:
   what happened and what the user can do next. No cause is stated unless it is known.
-Notices: not_reviewed always (until Agent 6 exists); needs_review when Agent 4 set it; rule_assigned_verdict for a
+Notices: review_flagged_issue / review_unavailable when the review couldn't settle the answer (Agent 6 contract §10;
+not_reviewed was removed with Agent 6); needs_review when Agent 4 set it; rule_assigned_verdict for a
 rule-assigned verdict; level2_power_above_208v from the intake (a warning: the run continued).
 connection_summary: one line from Agent 3's connection plan (where and how the station was connected).
 """
@@ -74,7 +76,9 @@ LAST_FAILURE_TEXT: dict[tuple[str, str], str] = {
 
 # Plain-language text for each notice (the CLI prints it; the web form has its own copy in front_end/script.js).
 NOTICE_TEXT: dict[str, str] = {
-    "not_reviewed": "Not checked by a reviewer agent (Agent 6 isn't built yet).",
+    "review_flagged_issue": ("An automatic review found a problem with this explanation that could not be fixed. "
+                             "The verdict follows the rules, but check the explanation against the results."),
+    "review_unavailable": "The explanation could not be reviewed automatically.",
     "needs_review": "The result checker flagged these numbers for review.",
     "rule_assigned_verdict": "The verdict was assigned by the rules, not by the interpreter.",
     "level2_power_above_208v": (f"kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = "
@@ -121,8 +125,8 @@ def user_message(stop_reason: str, **context) -> str:
     return USER_MESSAGES[stop_reason].format_map(_Blank({k: v for k, v in context.items() if v is not None}))
 
 
-def notices(needs_review: bool, rule_assigned: bool, extra: tuple = ()) -> list[str]:
-    out = ["not_reviewed"]
+def notices(needs_review: bool, rule_assigned: bool, extra: tuple = (), review_notice: Optional[str] = None) -> list[str]:
+    out = [review_notice] if review_notice else []
     if needs_review:
         out.append("needs_review")
     if rule_assigned:
@@ -136,9 +140,13 @@ def build_final_output(*, run_id: str, steps: int,
                        check_result: Optional[CheckResult] = None,
                        assignment: Optional[RuleAssignment] = None,
                        extra_notices: tuple = (), connection_summary: Optional[str] = None,
+                       review_notice: Optional[str] = None,
                        stop_reason: Optional[str] = None, **message_context) -> FinalOutput:
     """The envelope for one run. Exactly one of: an ok interpretation, a rule assignment, or a stop reason.
-    `extra_notices`: the intake's warnings; `connection_summary`: one line from Agent 3's connection plan."""
+    `interpretation` is the answer as the run delivers it (the reviewed one: agent1/nodes.py, delivered_answer, with
+    the numbers in its sentences rounded by agent1/rounding.py).
+    `extra_notices`: the intake's warnings; `connection_summary`: one line from Agent 3's connection plan;
+    `review_notice`: review_flagged_issue or review_unavailable, for an answer the review couldn't settle."""
     needs_review = bool(check_result and check_result.needs_review)
     common = dict(run_id=run_id, needs_review=needs_review, run_folder=f"{run_id}/", steps=steps,
                   connection_summary=connection_summary)
@@ -146,7 +154,7 @@ def build_final_output(*, run_id: str, steps: int,
 
     if stop_reason is None and interpretation is not None and interpretation.status == "ok":
         return FinalOutput(run_status="completed", interpretation=interpretation, verdict_source="agent5",
-                           notices=notices(needs_review, False, extra), **common)
+                           notices=notices(needs_review, False, extra, review_notice), **common)
     if stop_reason is None and assignment is not None:
         return FinalOutput(run_status="completed", interpretation=interpretation, verdict_source="rule_assigned",
                            assigned_verdict=assignment.verdict, assigned_reason=assignment.reason,

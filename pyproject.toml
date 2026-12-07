@@ -30,11 +30,12 @@ dev = ["pytest>=9"]
 # Root modules are shared by all agents; each agent folder is a package.
 py-modules = ["config", "mcp_stdio_filter", "station", "rubric", "state"]
 packages = ["back_end", "agent1", "agent1.testing", "agent3", "agent3.testing", "agent4",
-            "agent4.testing", "agent5", "agent5.testing", "fixtures"]
+            "agent4.testing", "agent5", "agent5.testing", "agent6", "agent6.testing", "fixtures"]
 
 [tool.setuptools.package-data]
 agent3 = ["SKILL.md"]
 "agent3.testing" = ["answer_key.json"]
 agent4 = ["REVIEW_PROMPT.md"]
 agent5 = ["INTERPRET_PROMPT.md"]
+agent6 = ["REVIEW_PROMPT.md"]
 fixtures = ["grid_results/*.json"]

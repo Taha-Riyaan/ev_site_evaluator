@@ -15,6 +15,14 @@ marker), so the rule stays data. Rows are tried in order; the first match wins.
 
 `on_limit`: the stop reason when the rule's move would pass a limit (default limit_reached). Agent 4
 blocking again after Agent 3's rerun stops with blocked_by_checker.
+
+The Reviewer (Agent 6, contract §10) adds two fields:
+- `notice`: a rule that ends the run with an answer adds this notice to the final output (e.g. a major issue on
+  the second review: Agent 5's reply goes out with review_flagged_issue).
+- `on_limit_notice`: when set, a move past a limit doesn't stop the run: it ends with Agent 5's answer and this
+  notice (the review-driven Agent 5 rerun when the limits are already used up).
+review_flagged_issue only follows a real major issue; when the review itself failed, the notice is
+review_unavailable.
 """
 
 from __future__ import annotations
@@ -23,10 +31,10 @@ from typing import Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict
 
-from agent1.models import AgentName, StopReason
+from agent1.models import AgentName, Notice, StopReason
 
 Action = Literal["next_agent", "rerun", "back_to", "wait_and_retry", "stop", "escalate"]
-Target = Literal["agent3", "agent4", "agent5", "end"]
+Target = Literal["agent3", "agent4", "agent5", "agent6", "end"]
 
 
 class RouteRule(BaseModel):
@@ -40,6 +48,8 @@ class RouteRule(BaseModel):
     stop_reason: Optional[StopReason] = None
     condition: Optional[str] = None  # a key of CONDITIONS
     on_limit: StopReason = "limit_reached"
+    notice: Optional[Notice] = None           # added to the final output when this rule ends the run
+    on_limit_notice: Optional[Notice] = None  # past a limit: end with Agent 5's answer and this notice, not a stop
     note: str = ""
 
 
@@ -51,6 +61,12 @@ class RouteRule(BaseModel):
 CONDITIONS: dict[str, Callable[[dict], bool]] = {
     # Agent 3's runner-owned marker: the LLM call itself failed (API, credits, network, rate limit)
     "llm_call_failed": lambda facts: bool(facts.get("llm_call_failed")),
+    # Agent 5's run was the review-driven rerun; review_rerun_after = what Agent 6's first review returned
+    "review_rerun_after_issue": lambda facts: facts.get("review_rerun_after") == "major_issue",
+    "review_rerun_after_failed_review": lambda facts: facts.get("review_rerun_after") == "failed",
+    # which review Agent 6 just did (ReviewResult.review_pass)
+    "review_pass_1": lambda facts: facts.get("review_pass") == 1,
+    "review_pass_2": lambda facts: facts.get("review_pass") == 2,
 }
 
 
@@ -60,9 +76,10 @@ CONDITIONS: dict[str, Callable[[dict], bool]] = {
 
 
 def _r(rule_id, agent, outcomes, action, target=None, stop_reason=None, condition=None, note="",
-       on_limit="limit_reached"):
+       on_limit="limit_reached", notice=None, on_limit_notice=None):
     return RouteRule(rule_id=rule_id, agent=agent, outcomes=tuple(outcomes), action=action, target=target,
-                     stop_reason=stop_reason, condition=condition, note=note, on_limit=on_limit)
+                     stop_reason=stop_reason, condition=condition, note=note, on_limit=on_limit, notice=notice,
+                     on_limit_notice=on_limit_notice)
 
 
 ROUTING_TABLE: tuple[RouteRule, ...] = (
@@ -102,8 +119,34 @@ ROUTING_TABLE: tuple[RouteRule, ...] = (
        note="rerun Agent 3 once (most likely a copying slip), then stop; suggested_next is advice only",
        on_limit="blocked_by_checker"),
     # Agent 5
-    _r("R-A5-OK", "agent5", ["ok"], "next_agent", "end", note="normal path: build the final output"),
+    _r("R-A5-OK", "agent5", ["ok"], "next_agent", "agent6",
+       note="normal path: on to the Reviewer (pass 1, or pass 2 after the review-driven rerun)"),
+    _r("R-A5-REVIEW-RERUN-FAILED", "agent5", ["failed"], "next_agent", "end", condition="review_rerun_after_issue",
+       notice="review_flagged_issue",
+       note="the rerun after a major issue failed: the response Agent 6 flagged on pass 1 goes to the user with "
+            "review_flagged_issue; no escalation, no further reruns"),
+    _r("R-A5-REVIEW-RERUN-FAILED-NO-REVIEW", "agent5", ["failed"], "next_agent", "end",
+       condition="review_rerun_after_failed_review", notice="review_unavailable",
+       note="the rerun after a failed review failed: the pass-1 response goes to the user with review_unavailable "
+            "(no review found an issue); no escalation, no further reruns"),
     _r("R-A5-FAILED", "agent5", ["failed"], "escalate", note="the escalation ladder (§2.5)"),
+    # Agent 6 (the Reviewer; Agent 6 contract §10)
+    _r("R-A6-APPROVED", "agent6", ["approved"], "next_agent", "end",
+       note="either pass: the final output, with ReviewResult.interpretation (Agent 5's response unchanged)"),
+    _r("R-A6-EDITED", "agent6", ["edited"], "next_agent", "end",
+       note="either pass: the final output, with ReviewResult.interpretation (the edited copy)"),
+    _r("R-A6-ISSUE-PASS1", "agent6", ["major_issue"], "back_to", "agent5", condition="review_pass_1",
+       on_limit_notice="review_flagged_issue",
+       note="rerun Agent 5 once, with the issue's reason as guidance, then Agent 6 pass 2; past a limit, the "
+            "pass-1 response goes out with review_flagged_issue"),
+    _r("R-A6-FAILED-PASS1", "agent6", ["failed"], "back_to", "agent5", condition="review_pass_1",
+       on_limit_notice="review_unavailable",
+       note="rerun Agent 5 once with the template note, then Agent 6 pass 2; past a limit, the pass-1 response "
+            "goes out with review_unavailable (no review found an issue)"),
+    _r("R-A6-ISSUE-PASS2", "agent6", ["major_issue"], "next_agent", "end", condition="review_pass_2",
+       notice="review_flagged_issue", note="no further rerun: Agent 5's reply goes out with review_flagged_issue"),
+    _r("R-A6-FAILED-PASS2", "agent6", ["failed"], "next_agent", "end", condition="review_pass_2",
+       notice="review_unavailable", note="no further rerun: Agent 5's reply goes out with review_unavailable"),
 )
 
 
