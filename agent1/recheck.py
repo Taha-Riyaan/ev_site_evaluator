@@ -1,7 +1,8 @@
-"""Rerun only Agents 4 and 5 on a saved GridResult. Agent 3 is never called.
+"""Rerun only Agents 4, 5 and 6 on a saved GridResult. Agent 3 is never called.
 
-    python -m agent1.recheck 20261109T111420Z_46a68d            # live: Agent 4 and Agent 5 LLM calls (cents)
-    python -m agent1.recheck 20261109T111420Z_46a68d --standin  # free: scripted reviewer, code-built answer
+    python -m agent1.recheck 20261109T111420Z_46a68d            # live: Agent 4, 5 and 6 LLM calls (cents)
+    python -m agent1.recheck 20261109T111420Z_46a68d --standin  # free: scripted checker, code-built answer,
+                                                                # a reviewer stand-in that approves
     python -m agent1.recheck --grid-file fixtures/grid_results/ok_3000.json \
         --station-type dc_fast --ports 20 --kw-per-port 150         # a GridResult JSON file instead of a run
 
@@ -10,10 +11,13 @@ The source is either an earlier run, read from runs/<source run_id>/:
 - agent4/transcript.jsonl: the station profile from its 'request' entry (or give --station-type/--ports/
   --kw-per-port/--simultaneity)
 or a GridResult JSON file (--grid-file; '.json' may be left off), which needs the station profile options.
-Writes a new run under runs/tests/recheck_<source>/<new run_id>/ (agent4/, agent5/, recheck.json), where
-<source> is the run ID or file_<file name>, so test reruns stay apart from system runs. Prints Agent 4's check, Agent 5's answer, any number in Agent 5's
-sentences that isn't a value from the data (even rounded), the tokens and cost per agent, and any warnings.
-Agent 5 runs once (its own 3 attempts); there's no Orchestrator escalation here.
+Writes a new run under runs/tests/recheck_<source>/<new run_id>/ (agent4/, agent5/, agent6/, recheck.json), where
+<source> is the run ID or file_<file name>, so test reruns stay apart from system runs. Prints Agent 4's check, Agent
+5's answer, Agent 6's review (its outcome, each edit with its field, kind, reason and old -> new value, any issue),
+the numbers code rounded in the final response (agent1/rounding.py, as in the final output), any number in the final (reviewed) response's sentences that isn't a value from the data (even rounded, or with its
+sign dropped), the tokens and cost per agent, and any warnings.
+Agents 5 and 6 run once each (their own 3 attempts; Agent 6 as its first review, pass 1); there's no Orchestrator
+escalation or review-driven rerun here.
 """
 
 from __future__ import annotations
@@ -27,7 +31,9 @@ import warnings
 from pathlib import Path
 from typing import Optional
 
+from agent1.escalation import matches_data_rounded
 from agent1.history import step_cost_detail, unique_notes
+from agent1.rounding import round_sentences
 from agent1.models import HistoryEntry
 from agent1.nodes import token_usage
 from agent1.settings import Agent1Settings, load_settings
@@ -36,6 +42,8 @@ from agent3.runner import utc_stamp
 from agent4.models import CheckRequest, CheckResult
 from agent5.checks import _walk_numbers, input_numbers
 from agent5.models import InterpretationResult, InterpretRequest
+from agent6.checks import field_value
+from agent6.models import ReviewRequest, ReviewResult
 from rubric import build_relative_facts
 from station import StationProfile
 
@@ -68,8 +76,9 @@ def saved_station_profile(run_folder: Path) -> Optional[StationProfile]:
 
 
 def prose_numbers_not_in_data(result: InterpretationResult, request: InterpretRequest) -> list[tuple[str, float]]:
-    """Numbers in Agent 5's sentences that are not a value from the input, even rounded to the digits shown.
-    Informational (a calculated number, e.g. a difference, shows up here); not one of Agent 5's checks."""
+    """Numbers in a response's sentences (Agent 5's, or the reviewed one) that are not a value from the input or its
+    magnitude (sign dropped), even rounded to the digits shown. Informational (a calculated number, e.g. a difference,
+    shows up here; so does an approximate figure Agent 6 put beside an exact value); not one of Agent 5's checks."""
     known = input_numbers(request, build_relative_facts(request.grid_result))
     texts = [("summary", result.summary or "")]
     texts.append(("relative_summary", result.relative_summary))
@@ -81,10 +90,7 @@ def prose_numbers_not_in_data(result: InterpretationResult, request: InterpretRe
     for where, text in texts:
         found: set[float] = set()
         _walk_numbers(text, found)
-        for x in sorted(found):
-            digits = len(repr(x).split(".")[1]) if "." in repr(x) and not repr(x).endswith(".0") else 0
-            if not any(round(v, digits) == x for v in known):
-                out.append((where, x))
+        out += [(where, x) for x in sorted(found) if not matches_data_rounded(x, known)]
     return out
 
 
@@ -136,13 +142,16 @@ async def recheck(source_run_id: Optional[str], settings: Agent1Settings, profil
     from agent4.settings import load_settings as load4
     from agent5.runner import run_interpreter
     from agent5.settings import load_settings as load5
+    from agent6.runner import run_reviewer
+    from agent6.settings import load_settings as load6
 
     source_run_id, grid, profile = load_source(settings, source_run_id, grid_file, profile)
 
-    llm4 = llm5 = None
+    llm4 = llm5 = llm6 = None
     if standin:
         from agent4.testing.standin import ScriptedReviewer
-        llm4 = ScriptedReviewer()
+        from agent6.testing.standin import ScriptedResponseReviewer
+        llm4, llm6 = ScriptedReviewer(), ScriptedResponseReviewer()
     root = Path(settings.runs_dir) / "tests" / f"recheck_{source_run_id}"
     run_id = utc_stamp() + "_" + uuid.uuid4().hex[:6]
     out: dict = {"source_run_id": source_run_id, "run_id": run_id, "folder": str(root / run_id),
@@ -165,8 +174,20 @@ async def recheck(source_run_id: Optional[str], settings: Agent1Settings, profil
             with token_usage() as usage5:
                 result = await run_interpreter(request, runs_root=root, settings=load5(), llm=llm5)
             out["interpretation"] = result
-            out["prose_numbers_not_in_data"] = prose_numbers_not_in_data(result, request) if result.status == "ok" else []
             out["steps"].append(_entry("agent5", result.status, usage5.tokens))
+            final = result
+            if result.status == "ok":
+                with token_usage() as usage6:
+                    review: ReviewResult = await run_reviewer(
+                        ReviewRequest(run_id=run_id, interpretation=result, grid_result=grid, check_result=check,
+                                      station_profile=profile, review_pass=1),
+                        runs_root=root, settings=load6(), llm=llm6)
+                out["review"] = review
+                out["steps"].append(_entry("agent6", review.status, usage6.tokens))
+                final = review.interpretation or result   # approved / edited: the reviewed response
+            final, out["rounded"] = round_sentences(final, request)   # code rounding, as in the final output
+            out["final_interpretation"] = final
+            out["prose_numbers_not_in_data"] = prose_numbers_not_in_data(final, request) if final.status == "ok" else []
     out["warnings"] = sorted({f"{w.category.__name__}: {w.message}" for w in caught})
     return out
 
@@ -199,12 +220,32 @@ def render(out: dict, settings: Agent1Settings) -> str:
                              + (f"  [{vals}]" if vals else ""))
             for s in r.required_statements:
                 lines.append(f"  {s.statement_id}: {s.text}")
-            calc = out.get("prose_numbers_not_in_data", [])
-            lines.append("  Numbers in sentences not found in the data (even rounded): "
-                         + (", ".join(f"{x} ({where})" for where, x in calc) if calc else "none"))
         else:
             lines.append(f"  failure: {r.failure.failure_type}")
             lines += [f"  attempt {i + 1}: {e}" for i, e in enumerate(r.failure.attempt_errors)]
+    rv: Optional[ReviewResult] = out.get("review")
+    if rv is not None:
+        lines.append(f"\nAgent 6: {rv.status}   attempts: {rv.attempts}   model: {rv.llm_model}   pass: {rv.review_pass}")
+        for e in rv.edits:
+            lines.append(f"  edit {e.field} ({e.kind}): {e.reason}")
+            lines.append(f"    old: {field_value(r, e.field)!r}")
+            lines.append(f"    new: {e.new_value!r}")
+        if rv.issue is not None:
+            lines.append(f"  issue: {rv.issue.reason}")
+        if rv.status == "failed":
+            lines.append(f"  failure: {rv.failure_type}")
+            lines += [f"  attempt {i + 1}: {e}" for i, e in enumerate(rv.attempt_errors)]
+        lines.append("  The final response is " + {"approved": "Agent 5's, unchanged", "edited": "the edited copy",
+                                                   "major_issue": "Agent 5's, as written (the issue isn't fixed here)",
+                                                   "failed": "Agent 5's, as written (not reviewed)"}[rv.status])
+    final: Optional[InterpretationResult] = out.get("final_interpretation")
+    if final is not None and final.status == "ok":
+        rounded = out.get("rounded", [])
+        lines.append("\nFinal response: Rounded by code: "
+                     + ("; ".join(f"{old} -> {new} ({where})" for where, old, new in rounded) if rounded else "none"))
+        calc = out.get("prose_numbers_not_in_data", [])
+        lines.append("Final response: Numbers in sentences not found in the data (even rounded): "
+                     + (", ".join(f"{x} ({where})" for where, x in calc) if calc else "none"))
     lines.append("\nTokens and cost:")
     total, unknown, notes = 0.0, False, []
     for e in out["steps"]:
@@ -223,10 +264,11 @@ def render(out: dict, settings: Agent1Settings) -> str:
 
 
 def main(argv: Optional[list[str]] = None, *, settings: Optional[Agent1Settings] = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m agent1.recheck", description="Rerun Agents 4 and 5 on a saved GridResult.")
+    ap = argparse.ArgumentParser(prog="python -m agent1.recheck", description="Rerun Agents 4, 5 and 6 on a saved GridResult.")
     ap.add_argument("run_id", nargs="?", help="the earlier run whose GridResult to reuse")
     ap.add_argument("--grid-file", help="a GridResult JSON file instead of a run (needs the station profile options)")
-    ap.add_argument("--standin", action="store_true", help="free: scripted reviewer and a code-built answer")
+    ap.add_argument("--standin", action="store_true",
+                    help="free: scripted checker, a code-built answer and a reviewer stand-in that approves")
     ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial"])
     ap.add_argument("--ports", type=int)
     ap.add_argument("--kw-per-port", type=float)
@@ -246,6 +288,8 @@ def main(argv: Optional[list[str]] = None, *, settings: Optional[Agent1Settings]
         "source_run_id": out["source_run_id"], "run_id": out["run_id"],
         "check_result": out["check_result"].model_dump(mode="json"),
         "interpretation": out["interpretation"].model_dump(mode="json") if out.get("interpretation") else None,
+        "review": out["review"].model_dump(mode="json") if out.get("review") else None,
+        "rounded": [list(c) for c in out.get("rounded", [])],
         "prose_numbers_not_in_data": out.get("prose_numbers_not_in_data", []),
         "steps": [e.model_dump(mode="json") for e in out["steps"]], "warnings": out["warnings"]}, indent=2),
         encoding="utf-8")

@@ -1,6 +1,6 @@
 # Web UI and HTTP API: Record
 
-2026-11-22 · Taha Riyaan (with John Lopes) · from Claude Code's UI report (2026-11-22). Updated the same day after the merge: tests confirmed, `ui` merged into `main`. **Updated 2026-11-23: cost notes and cache-aware pricing (§2, §3, §5).** 2026-11-29: the docs to update (§8) are all done. **2026-12-06: business Level 2 and service transformers (§9).**
+2026-11-22 · Taha Riyaan (with John Lopes) · from Claude Code's UI report (2026-11-22). Updated the same day after the merge: tests confirmed, `ui` merged into `main`. **Updated 2026-11-23: cost notes and cache-aware pricing (§2, §3, §5).** 2026-11-29: the docs to update (§8) are all done. **2026-12-06: business Level 2 and service transformers (§9).** 2026-12-07: the review notices (§10).
 
 The user-facing entry point next to the CLI: a web form plus an HTTP API around the Orchestrator. System-wide rules: `claude/EV_Siting_Design_Decisions.md` (protected). The form it sends is the Orchestrator's `EvaluationRequest` (Orchestrator contract §4.1); the API is summarised in the Orchestrator contract §2.13.
 
@@ -95,3 +95,14 @@ The user-facing entry point next to the CLI: a web form plus an HTTP API around 
 - **No setting for generated files:** `FLOW_DERIVED_MODELS_DIR` was removed. Load-level masters and station models go in `<feeder folder>/_derived/`, created automatically; the feeder must be inside `FLOW_ALLOWED_ROOTS`.
 - **Tests:** `back_end/test_main.py` checks the form offers only the two types, the script shows the warning and the connection line, and `level2_home` gets 422. Checked through the running API in Test mode (2026-12-06): Level 2 at 19.2 kW per port completed with the warning and the connection line; 3 MW DC fast stopped with `station_too_large`.
 - **Not yet done:** looking at the page in a browser.
+
+## 10. Change 2026-12-07: the Reviewer (Agent 6) and its notices
+
+- **Notices on the results page** (the `NOTICES` list in `front_end/script.js`):
+  - `not_reviewed` ("explanation not independently reviewed") is **removed**: the explanation is now reviewed by Agent 6;
+  - **added**, with the texts from the Orchestrator contract §4.6:
+    - `review_flagged_issue`: "An automatic review found a problem with this explanation that could not be fixed. The verdict follows the rules, but check the explanation against the results."
+    - `review_unavailable`: "The explanation could not be reviewed automatically."
+- **The summary shown** is the delivered response (reviewed, with its sentence numbers rounded by code; Orchestrator §2.11, §4.6). The `FinalOutput` is still passed through unchanged by the API.
+- **Steps table:** a normal run now has five steps, the last one `agent6`.
+- **Tests:** `back_end/test_main.py` checks that `script.js`'s notice texts match the Orchestrator's `NOTICE_TEXT`, and that a stand-in run through the endpoint has no notices and an `agent6` step.

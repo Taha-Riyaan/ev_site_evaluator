@@ -1,8 +1,8 @@
 """Stand-ins for running the Orchestrator's graph offline: no LLM, no grid, no API key.
 
 - Agent 3 is scripted (ScriptedGrid): it returns prepared GridResults in order and records each call.
-- Agents 4 and 5 are their REAL runners, driven by their own scripted LLM stand-ins, so the graph
-  exercises real outcomes, guidance and reruns.
+- Agents 4, 5 and 6 are their REAL runners, driven by their own scripted LLM stand-ins, so the graph
+  exercises real outcomes, guidance and reruns. Agent 6's stand-in approves unless given a script.
 - The bounded LLM is scripted (ScriptedRouter).
 """
 
@@ -21,6 +21,9 @@ from agent4.testing.standin import ScriptedReviewer
 from agent5.runner import run_interpreter
 from agent5.settings import load_settings as load_agent5_settings
 from agent5.testing.standin import ScriptedInterpreter
+from agent6.runner import run_reviewer
+from agent6.settings import load_settings as load_agent6_settings
+from agent6.testing.standin import ScriptedResponseReviewer
 from fixtures import load_grid_result
 from rubric import RuleEvaluation, evaluate_rules
 from station import StationProfile
@@ -92,8 +95,10 @@ class Sleeps:
 
 def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = None,
                 interpreter: Optional[ScriptedInterpreter] = None, router: Optional[ScriptedRouter] = None,
-                agent4: Any = None) -> Agents:
+                agent4: Any = None, response_reviewer: Optional[ScriptedResponseReviewer] = None) -> Agents:
+    """`reviewer` is Agent 4's scripted LLM; `response_reviewer` is Agent 6's (approves every time by default)."""
     reviewer = reviewer or ScriptedReviewer()
+    response_reviewer = response_reviewer or ScriptedResponseReviewer()
 
     async def run4(request: CheckRequest, *, runs_root: Path, attempt: int) -> CheckResult:
         return await run_result_checker(request, runs_root=runs_root, settings=load_agent4_settings(), llm=reviewer,
@@ -103,7 +108,11 @@ def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = No
         return await run_interpreter(request, runs_root=runs_root, settings=load_agent5_settings(), llm=interpreter,
                                      attempt=attempt)
 
-    return Agents(agent3=grid, agent4=agent4 or run4, agent5=run5,
+    async def run6(request, *, runs_root: Path, attempt: int):
+        return await run_reviewer(request, runs_root=runs_root, settings=load_agent6_settings(), llm=response_reviewer,
+                                  attempt=attempt)
+
+    return Agents(agent3=grid, agent4=agent4 or run4, agent5=run5, agent6=run6,
                   router=router or ScriptedRouter(), sleep=Sleeps())
 
 
@@ -146,13 +155,14 @@ def auto_answer(request) -> dict:
 
 def standin_agents(settings) -> Agents:
     """Free end-to-end agents: Agent 3's ProcedureStandIn through the REAL PowerMCP server (a fresh one per run),
-    Agent 4's real runner with the scripted reviewer, Agent 5's real runner answering with auto_answer()."""
+    Agent 4's real runner with the scripted reviewer, Agent 5's real runner answering with auto_answer(), and
+    Agent 6's real runner with a scripted reviewer that approves."""
     from agent1.agents import default_agents
     from agent3.runner import run_grid_agent
     from agent3.settings import load_settings as load_agent3_settings
     from agent3.testing.standin import ProcedureStandIn
 
-    agents = default_agents(settings, llm4=ScriptedReviewer())
+    agents = default_agents(settings, llm4=ScriptedReviewer(), llm6=ScriptedResponseReviewer())
 
     async def agent3(request: GridRequest, *, run_id: str, run_dir: Path) -> GridResult:
         run = await run_grid_agent(request, load_agent3_settings(), llm=ProcedureStandIn(), run_id=run_id,

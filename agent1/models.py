@@ -25,7 +25,9 @@ StopReason = Literal[
 FAILED_STOP_REASONS: frozenset[str] = frozenset(
     {"setup_problem", "service_unavailable", "interpretation_failed", "grid_study_failed"})
 
-Notice = Literal["not_reviewed", "needs_review", "rule_assigned_verdict", "level2_power_above_208v"]
+# not_reviewed was removed with Agent 6 (2026-12-07); review_flagged_issue and review_unavailable came with it
+Notice = Literal["review_flagged_issue", "review_unavailable", "needs_review", "rule_assigned_verdict",
+                 "level2_power_above_208v"]
 
 
 class _Strict(BaseModel):
@@ -108,11 +110,13 @@ class RuleAssignment(_Strict):
 
 
 class FinalOutput(_Strict):
-    """The envelope around Agent 5's answer. It never rewrites the answer."""
+    """The envelope around the answer: Agent 5's response as reviewed by Agent 6. The envelope never rewrites it."""
 
     run_id: str
     run_status: Literal["completed", "stopped", "failed"]
-    interpretation: Optional[InterpretationResult] = Field(default=None, description="The answer itself, unchanged.")
+    interpretation: Optional[InterpretationResult] = Field(
+        default=None, description="The answer itself: Agent 5's response as Agent 6 approved or edited it (or as Agent 5 "
+                                  "wrote it, with a review notice). Unchanged by the envelope.")
     verdict_source: Optional[Literal["agent5", "rule_assigned"]] = None
     assigned_verdict: Optional[Literal["bad"]] = None
     assigned_reason: Optional[str] = None

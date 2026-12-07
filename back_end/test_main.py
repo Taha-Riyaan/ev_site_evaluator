@@ -21,7 +21,7 @@ T = datetime(2026, 11, 22, tzinfo=timezone.utc)
 
 
 def stopped(run_id="api-test", stop_reason="phase_mismatch") -> FinalOutput:
-    return FinalOutput(run_id=run_id, run_status="stopped", needs_review=False, notices=["not_reviewed"],
+    return FinalOutput(run_id=run_id, run_status="stopped", needs_review=False, notices=[],
                        stop_reason=stop_reason, user_message="Bus '26' doesn't have all three phases.",
                        run_folder=f"{run_id}/", steps=2)
 
@@ -173,4 +173,14 @@ def test_the_real_graph_through_the_api(settings, monkeypatch):
     fo = body["runs"][0]["final_output"]
     assert fo["run_status"] == "completed" and fo["verdict_source"] == "agent5"
     assert fo["interpretation"]["verdict"] == "good"
-    assert [s["agent"] for s in body["runs"][0]["steps"]] == ["orchestrator", "agent3", "agent4", "agent5"]
+    assert [s["agent"] for s in body["runs"][0]["steps"]] == ["orchestrator", "agent3", "agent4", "agent5", "agent6"]
+    assert fo["notices"] == []                                         # not_reviewed is gone
+
+
+def test_the_form_lists_the_review_notices():
+    """The web form's notice texts match the Orchestrator's, and not_reviewed is gone (Agent 6)."""
+    from agent1.final_output import NOTICE_TEXT
+    script = TestClient(api.app).get("/script.js").text
+    assert "not_reviewed" not in script
+    for notice in ("review_flagged_issue", "review_unavailable"):
+        assert f'{notice}: "{NOTICE_TEXT[notice]}"' in script

@@ -1,4 +1,4 @@
-"""Evaluate one EV charging site from the command line: the whole pipeline (Agents 3-5) through the graph.
+"""Evaluate one EV charging site from the command line: the whole pipeline (Agents 3-6) through the graph.
 
     # a bus; the feeder is --model-file, else FLOW_DEFAULT_MODEL_FILE
     python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 [--simultaneity 0.8]
@@ -15,9 +15,10 @@
     # each level is its own run (<run_id>_L100, _L070, _L040) and is resumed by that ID
 
     --standin   free: Agent 3's scripted stand-in through the real PowerMCP server, Agent 4's scripted
-                reviewer, and a code-built Agent 5 answer. No LLM call, no API key. Tests the plumbing only.
+                reviewer, a code-built Agent 5 answer and an Agent 6 stand-in that approves it. No LLM call, no
+                API key. Tests the plumbing only.
 
-Without --standin, the run calls real LLMs and costs money (about $3 for Agent 3, cents for Agents 4 and 5),
+Without --standin, the run calls real LLMs and costs money (about $3 for Agent 3, cents for Agents 4, 5 and 6),
 once per load level.
 Prints the final output in readable form, the step history with token use and cost, and the run folder; with
 several load levels, one such block per level, then the summary line and the total cost.
@@ -81,7 +82,7 @@ def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Sett
         out.append(_wrap("Connection: " + final.connection_summary, ""))
     if final.notices:
         out.append("Notices: " + ", ".join(final.notices))
-        out += [_wrap(f"- {NOTICE_TEXT[n]}") for n in final.notices if n not in ("not_reviewed", "needs_review",
+        out += [_wrap(f"- {NOTICE_TEXT[n]}") for n in final.notices if n not in ("needs_review",
                                                                                   "rule_assigned_verdict")]
     ir = final.interpretation
     if final.verdict_source == "agent5":

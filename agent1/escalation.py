@@ -7,19 +7,29 @@
   None for a service failure, or when no template fits (then the bounded LLM writes one, phase 4).
 - rule_assignment(): the last resort. Only if a violation rule (V-A1 to V-A4) fired: 'bad', with
   'low' confidence, marked rule-assigned. If only V-C2 / V-C3 fired, or none: None (interpretation_failed).
+- review_guidance() and guidance_numbers_not_in_input(): the guidance for the review-driven Agent 5 rerun (Agent 6
+  contract §8, §10): the major issue's reason, or a template note when the review failed; a reason with a number
+  that isn't in Agent 5's input, even rounded or with its sign dropped, is dropped (guardrail 2), and Agent 5 reruns without guidance.
+  Digits inside agent names, rule and check IDs, and element names don't count as numbers.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+import re
+from typing import Any, Optional
 
 from pydantic import ValidationError
 
 from agent1.models import RuleAssignment
 from agent3.models import GridResult
-from agent5.checks import _walk_numbers, check_submission
+from agent5.checks import _walk_numbers, check_submission, input_elements, input_numbers
 from agent5.models import FailureReport, InterpretationResult, InterpretationSubmission, InterpretRequest
-from rubric import VIOLATION_RULE_IDS, FiredRule, evaluate_rules, ruled_out_by
+from agent6.models import ReviewResult
+from rubric import VIOLATION_RULE_IDS, FiredRule, build_relative_facts, evaluate_rules, ruled_out_by
+
+# The template note when Agent 6's first review failed on every attempt (Agent 6 contract §8)
+REVIEW_FAILED_GUIDANCE = ("Agent 6 could not produce a valid review of this response; write it again, clearly and "
+                          "checked against the data.")
 
 
 def _or(items: list[str]) -> str:
@@ -104,3 +114,95 @@ def rule_assignment(fired_rules: list[FiredRule]) -> Optional[RuleAssignment]:
     if not violations:
         return None
     return RuleAssignment(reason="; ".join(f"{f.rule_id}: {f.reason}" for f in violations))
+
+
+def review_guidance(review: ReviewResult) -> str:
+    """The guidance for the review-driven Agent 5 rerun: the major issue's reason, or the template note when the
+    review failed."""
+    if review.status == "major_issue" and review.issue is not None:
+        return review.issue.reason
+    return REVIEW_FAILED_GUIDANCE
+
+
+def shown_digits(x: float) -> int:
+    """The decimal places a number was written with (0.9158 -> 4, 600 -> 0)."""
+    text = repr(x)
+    return len(text.split(".")[1]) if "." in text and not text.endswith(".0") else 0
+
+
+def matches_data_rounded(x: float, known: set[float]) -> bool:
+    """True if x is a data value or its magnitude (sign dropped), exactly or rounded to the digits x shows
+    (0.9158 for 0.9157734695299958; 'fell by 0.0093' for -0.009329230725239834)."""
+    digits = shown_digits(x)
+    return any(round(v, digits) == x or round(-v, digits) == x for v in known)
+
+
+# Identifiers whose digits are not values (Agent 6's major-issue reason only):
+_AGENT_NAME = re.compile(r"\bagent\s*\d+\b", re.IGNORECASE)                  # "Agent 4"
+_ID = re.compile(r"(?<![\w.\-])[A-Z]{1,3}(?:-[A-Z0-9]+)+(?![\w\-])(?!\.\d)"     # V-A1, C-1, R-LIM, F-A11, R-B4
+                 r"|(?<![\w.\-])[A-Z]{1,3}\d+(?![\w\-])(?!\.\d)")              # C04, Q2
+_TOKEN = re.compile(r"\w[\w.\-]*")                                             # a word, with dots and dashes
+
+
+def _strings(node: Any, out: list[str]) -> None:
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            out.append(str(k))
+            _strings(v, out)
+    elif isinstance(node, (list, tuple)):
+        for v in node:
+            _strings(v, out)
+
+
+def input_names(request: InterpretRequest) -> set[str]:
+    """Element and node names in Agent 5's input, lower case: the names a limiting factor may point to
+    (input_elements), plus every word with both a letter and a digit in the input's text and keys (e.g.
+    sx2748781a.1, line.ln6291242-1, 150r.2). A dotted name also adds its parts that contain a letter
+    (line.ln6291242-1 -> ln6291242-1; sx2748781a.1 -> sx2748781a), never a bare number."""
+    names = set(input_elements(request.grid_result))
+    texts: list[str] = []
+    for part in (request.grid_result, request.check_result, request.station_profile,
+                 build_relative_facts(request.grid_result)):
+        _strings(part.model_dump(mode="json"), texts)
+    for text in texts:
+        for token in _TOKEN.findall(text):
+            token = token.rstrip(".-")
+            if any(c.isalpha() for c in token) and any(c.isdigit() for c in token):
+                names.add(token)
+    for name in list(names):
+        if "." in name:
+            for piece in (name.split(".", 1)[1], name.rsplit(".", 1)[0]):
+                if any(c.isalpha() for c in piece):
+                    names.add(piece)
+    return {n.lower() for n in names}
+
+
+def identifier_spans(text: str, names: set[str]) -> list[tuple[int, int]]:
+    """Where the text has an agent name, a rule or check ID, or an element or node name in `names` (lower case)."""
+    spans = [m.span() for m in _AGENT_NAME.finditer(text)] + [m.span() for m in _ID.finditer(text)]
+    spans += [m.span() for m in _TOKEN.finditer(text) if m.group(0).rstrip(".-").lower() in names]
+    return spans
+
+
+def strip_identifiers(text: str, names: set[str]) -> str:
+    """The text with its identifiers (identifier_spans) blanked out, so their digits don't read as numbers."""
+    chars = list(text)
+    for start, end in identifier_spans(text, names):
+        chars[start:end] = " " * (end - start)
+    return "".join(chars)
+
+
+def guidance_numbers_not_in_input(note: str, request: InterpretRequest) -> list[float]:
+    """Guardrail 2 for a reason Agent 6 wrote: the numbers in it that aren't in Agent 5's input (the GridResult,
+    the CheckResult, the station profile and the code-built RelativeFacts). Empty = it may be passed to Agent 5.
+
+    A number passes if it equals a data value or its magnitude (sign dropped), rounded to the digits shown (the
+    matching recheck uses for the final response's sentences). Digits that are part of an identifier don't count: agent names ("Agent 4"), rule
+    and check IDs (V-A1, C04, Q2) and element or node names in the input (sx2748781a.1, line.ln6291242-1).
+    Stricter than this, note_numbers_not_in_run (the bounded LLM's note) stays exact."""
+    in_note: set[float] = set()
+    _walk_numbers(strip_identifiers(note, input_names(request)), in_note)
+    known = input_numbers(request)
+    return sorted(x for x in in_note if not matches_data_rounded(x, known))

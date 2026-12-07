@@ -20,20 +20,24 @@ from typing import Any, Iterator, Optional
 from langchain_core.callbacks import get_usage_metadata_callback
 
 from agent1.agents import Agents, RouteQuestion, choice_schema
-from agent1.escalation import guidance_for, note_numbers_not_in_run, rule_assignment
+from agent1.escalation import (
+    guidance_for, guidance_numbers_not_in_input, note_numbers_not_in_run, review_guidance, rule_assignment,
+)
 from agent1.final_output import build_final_output, connection_summary, describe_failure
 from agent1.intake import grid_request, intake
 from agent1.limits import count_move
 from agent1.models import HistoryEntry, ModelTokens
+from agent1.rounding import round_sentences
 from agent1.routing import lookup, route_text
 from agent1.settings import Agent1Settings
 from agent4.models import CheckRequest
-from agent5.models import InterpretRequest
+from agent5.models import InterpretationResult, InterpretRequest
+from agent6.models import ReviewRequest
 from state import AGENT_ORDER, PendingChoice, RunState, StopInfo, cleared_after
 
 # When the bounded LLM stops the run (or its call fails): the stop reason, by the agent that just ran.
 LLM_STOP_REASON = {"orchestrator": "invalid_input", "agent3": "grid_study_failed", "agent4": "blocked_by_checker",
-                   "agent5": "interpretation_failed"}
+                   "agent5": "interpretation_failed", "agent6": "interpretation_failed"}
 
 
 def _now() -> datetime:
@@ -77,6 +81,22 @@ def token_usage() -> Iterator[_Usage]:
                       "llm_model": "+".join(by_model), "tokens_by_model": by_model}
 
 
+def delivered_answer(state: RunState) -> Optional[InterpretationResult]:
+    """The answer the final output carries (Agent 6 contract §10):
+    1. Agent 6 approved or edited it: ReviewResult.interpretation (either pass);
+    2. the review-driven Agent 5 rerun failed: the pass-1 response (with review_flagged_issue after a major issue,
+       review_unavailable after a failed review);
+    3. otherwise the interpretation slot: Agent 5's reply as written (a major issue or failed review on pass 2, or
+       the pass-1 response when the limits were used up, each with its notice), or, for a rule-assigned verdict or
+       a stop, Agent 5's failed result kept for tracing."""
+    if state.review is not None and state.review.interpretation is not None:
+        return state.review.interpretation
+    if (state.review_notice is not None and state.flagged_interpretation is not None
+            and (state.interpretation is None or state.interpretation.status != "ok")):
+        return state.flagged_interpretation
+    return state.interpretation
+
+
 class Nodes:
     def __init__(self, settings: Agent1Settings, agents: Agents):
         self.settings = settings
@@ -97,17 +117,27 @@ class Nodes:
 
     async def _act(self, state: RunState, *, action: str, target: Optional[str], route: str, agent: str,
                    outcome: str, stop_reason: Optional[str] = None, on_limit: str = "limit_reached",
-                   ctx: Optional[dict] = None, detail: Optional[str] = None) -> tuple[dict, str]:
-        """Carry out one routing action. Returns (state updates, route text for the history)."""
+                   ctx: Optional[dict] = None, detail: Optional[str] = None, notice: Optional[str] = None,
+                   on_limit_notice: Optional[str] = None) -> tuple[dict, str]:
+        """Carry out one routing action. Returns (state updates, route text for the history).
+        `notice`: the review notice when this move ends the run; `on_limit_notice`: past a limit, end the run with
+        Agent 5's answer and this notice instead of stopping."""
         ctx = dict(ctx or {})
         if action == "next_agent":
-            return {"next_node": "finish" if target == "end" else target}, route
+            moves = {"next_node": "finish" if target == "end" else target}
+            if notice is not None:
+                moves["review_notice"] = notice
+                route += f"; notice {notice}"
+            return moves, route
         if action == "stop":
             return {"stop": StopInfo(stop_reason=stop_reason, context=ctx), "next_node": "finish"}, route
         if action == "escalate":
             return {"next_node": "escalate"}, route
         # rerun / back_to / wait_and_retry: a reroute, checked against the limits
         check = count_move(state.counters, action, target, self.settings)
+        if check.limit_hit and on_limit_notice is not None:
+            return ({"review_notice": on_limit_notice, "next_node": "finish"},
+                    f"{route}; limit reached: {check.limit_hit} -> end with notice {on_limit_notice}")
         if check.limit_hit:
             ctx.update(limit=check.limit_hit, last_failure=describe_failure(agent, outcome, detail))
             ctx.setdefault("detail", detail)
@@ -125,7 +155,7 @@ class Nodes:
                      "next_node": "route_llm"}, "-> route_llm (no matching rule)")
         return await self._act(state, action=rule.action, target=rule.target, route=route_text(rule), agent=agent,
                                outcome=outcome, stop_reason=rule.stop_reason, on_limit=rule.on_limit, ctx=ctx,
-                               detail=detail)
+                               detail=detail, notice=rule.notice, on_limit_notice=rule.on_limit_notice)
 
     # ------------------------------------------------------------------ intake (the orchestrator itself)
 
@@ -193,13 +223,58 @@ class Nodes:
         with token_usage() as usage:
             ir = await self.agents.agent5(request, runs_root=self.settings.runs_dir, attempt=attempt)
         detail = ir.failure.failure_type if ir.failure else None
-        moves, route = await self._follow_table(state, "agent5", ir.status, ctx={"detail": detail}, detail=detail)
+        # review_rerun_after: this run is the review-driven rerun (what the first review returned: major_issue or
+        # failed), so a failure delivers the pass-1 response instead of escalating (R-A5-REVIEW-RERUN-FAILED,
+        # R-A5-REVIEW-RERUN-FAILED-NO-REVIEW). The review slot is cleared by then, so it comes from the history.
+        review_rerun_after = (next(e.outcome for e in reversed(state.history) if e.agent == "agent6")
+                              if state.review_pass == 2 else None)
+        moves, route = await self._follow_table(state, "agent5", ir.status, ctx={"detail": detail}, detail=detail,
+                                                review_rerun_after=review_rerun_after)
         notes = [f"guidance: {request.guidance}"] if request.guidance else []
         if request.llm_model:
             notes.append(f"model override: {request.llm_model}")
         return {"interpretation": ir, "attempts": attempts, **moves,
                 "history": state.history + [self._entry(state, "agent5", attempt, started, ir.status, route,
                                                         usage.tokens, "; ".join(notes) or None)]}
+
+    # ------------------------------------------------------------------ Agent 6 (the Reviewer)
+
+    async def agent6(self, state: RunState) -> dict:
+        """Review Agent 5's ok response (Agent 6 contract §10). approved / edited -> the final output; major issue or
+        failed on pass 1 -> rerun Agent 5 once with guidance (the issue's reason, or the template note), keeping the
+        pass-1 response; on pass 2 -> the final output with Agent 5's reply and a notice."""
+        started = _now()
+        attempt, attempts = self._attempt(state, "agent6")
+        request = ReviewRequest(run_id=state.run_id, interpretation=state.interpretation, grid_result=state.grid_result,
+                                check_result=state.check_result, station_profile=state.station_profile,
+                                review_pass=state.review_pass)
+        with token_usage() as usage:
+            rr = await self.agents.agent6(request, runs_root=self.settings.runs_dir, attempt=attempt)
+        detail = rr.issue.reason if rr.issue else rr.failure_type
+        moves, route = await self._follow_table(state, "agent6", rr.status, ctx={"detail": detail}, detail=detail,
+                                                review_pass=rr.review_pass)
+        if moves.get("next_node") == "agent5":   # the review-driven rerun (at most one per run)
+            guidance = review_guidance(rr)
+            # Guardrail 2 applies to the reason the LLM wrote, not to the code template (as for guidance_for's
+            # templates; the template's "Agent 6" would otherwise read as an invented 6)
+            invented = (guidance_numbers_not_in_input(guidance, self._interpret_request(state))
+                        if rr.status == "major_issue" else [])
+            if invented:
+                guidance = None
+                route += (f"; reason rejected (numbers not in the input: {', '.join(map(str, invented))}), "
+                          "rerun without guidance")
+            moves.update(review_pass=2, flagged_interpretation=state.interpretation, agent5_guidance=guidance)
+        if rr.status == "edited":
+            note = f"{len(rr.edits)} edit(s): " + ", ".join(f"{e.field} ({e.kind})" for e in rr.edits)
+        elif rr.status == "major_issue":
+            note = f"issue: {rr.issue.reason}"
+        elif rr.status == "failed":
+            note = f"review failed ({rr.failure_type})"
+        else:
+            note = None
+        # `moves` comes last: a rerun of Agent 5 clears the review slot (§2.8); the review stays on disk
+        return {"review": rr, "attempts": attempts, **moves, "history": state.history + [
+            self._entry(state, "agent6", attempt, started, rr.status, route, usage.tokens, note)]}
 
     # ------------------------------------------------------------------ the Agent 5 escalation ladder (§2.5)
 
@@ -299,10 +374,15 @@ class Nodes:
 
     async def finish(self, state: RunState) -> dict:
         stop = state.stop
+        answer = delivered_answer(state)
+        if stop is None and answer is not None and answer.status == "ok":
+            # code rounding of the numbers in its sentences (agent1/rounding.py); the agents' slots keep their text
+            answer, _ = round_sentences(answer, self._interpret_request(state))
         out = build_final_output(
             run_id=state.run_id, steps=len(state.history),
-            interpretation=state.interpretation, check_result=state.check_result, assignment=state.assignment,
+            interpretation=answer, check_result=state.check_result, assignment=state.assignment,
             extra_notices=state.intake_notices, connection_summary=connection_summary(state.grid_result),
+            review_notice=state.review_notice,
             stop_reason=stop.stop_reason if stop else None, **(stop.context if stop else {}))
         folder = Path(self.settings.runs_dir) / state.run_id / "orchestrator"
         folder.mkdir(parents=True, exist_ok=True)

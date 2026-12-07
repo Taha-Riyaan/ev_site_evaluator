@@ -54,7 +54,8 @@ def test_a_bus_through_the_entry_point(settings, capsys):
     out = capsys.readouterr().out
     assert code == 0
     assert "Run 20261109T000000Z_cli001: COMPLETED" in out and "Verdict: GOOD   Confidence: limited" in out
-    assert "Notices: not_reviewed" in out and "R-LIM:" in out and "Rules applied: C-1 rules out high" in out
+    assert "Notices:" not in out and "R-LIM:" in out and "Rules applied: C-1 rules out high" in out   # no notice
+    assert "-> agent6 (R-A5-OK)" in out and "-> end (R-A6-APPROVED)" in out
     assert "-> agent4 (R-A3-OK)" in out
     assert f"Run folder: {settings.runs_dir / '20261109T000000Z_cli001'}" in out
 
@@ -133,8 +134,8 @@ def test_resume_through_the_entry_point(settings, capsys):
 
 @needs_feeder
 def test_standin_end_to_end_with_the_real_powermcp_server(settings, capfd):
-    """--standin: Agent 3's scripted stand-in through the real PowerMCP server, Agents 4 and 5 real with scripted
-    LLMs. Free. The Agent 3 test feeder (the 123-bus), bus 60, 4 x 150 kW.
+    """--standin: Agent 3's scripted stand-in through the real PowerMCP server, Agents 4, 5 and 6 real with
+    scripted LLMs. Free. The Agent 3 test feeder (the 123-bus), bus 60, 4 x 150 kW.
     (capfd, not capsys: the MCP client hands sys.stderr to the server process, which needs a real file handle.)"""
     code = main(["--bus", "60", "--model-file", str(A3.test_feeder), *STATION, "--standin"], settings=settings)
     out = capfd.readouterr().out
@@ -143,3 +144,4 @@ def test_standin_end_to_end_with_the_real_powermcp_server(settings, capfd):
     run_dir = next((settings.runs_dir).iterdir())
     assert (run_dir / "agent3" / "transcript.jsonl").is_file() and (run_dir / "agent4" / "transcript.jsonl").is_file()
     assert (run_dir / "agent5" / "transcript.jsonl").is_file() and (run_dir / "orchestrator" / "final_output.json").is_file()
+    assert (run_dir / "agent6" / "transcript.jsonl").is_file() and "-> end (R-A6-APPROVED)" in out

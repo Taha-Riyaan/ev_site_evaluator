@@ -51,12 +51,13 @@ def test_normal_path_completes(settings):
     s = run(dev_form(), settings, make_agents(grid, interpreter=good_interpreter()))
     fo = s.final_output
     assert fo.run_status == "completed" and fo.verdict_source == "agent5" and fo.interpretation == s.interpretation
-    assert fo.interpretation.verdict == "good" and fo.notices == ["not_reviewed"] and fo.steps == 4
-    assert steps(s) == [("orchestrator", 1, "ok"), ("agent3", 1, "ok"), ("agent4", 1, "proceed"), ("agent5", 1, "ok")]
+    assert fo.interpretation.verdict == "good" and fo.notices == [] and fo.steps == 5      # not_reviewed is gone
+    assert steps(s) == [("orchestrator", 1, "ok"), ("agent3", 1, "ok"), ("agent4", 1, "proceed"), ("agent5", 1, "ok"),
+                        ("agent6", 1, "approved")]
     assert s.history[0].route == "-> agent3 (R-INTAKE-OK)"
-    assert [e.route for e in s.history][-1] == "-> end (R-A5-OK)"
+    assert [e.route for e in s.history][-2:] == ["-> agent6 (R-A5-OK)", "-> end (R-A6-APPROVED)"]
     assert s.counters.model_dump() == {"agent3_reruns": 0, "agent5_reruns": 0, "reroutes": 0}
-    assert s.review is None and s.followups == []
+    assert s.review.status == "approved" and s.review.interpretation == s.interpretation and s.followups == []
     assert grid.calls[0]["request"].charger.kw == 600.0 and grid.calls[0]["request"].model_file == FEEDER
 
 
@@ -71,7 +72,7 @@ def test_needs_review_reaches_the_final_output(settings):
                                               interpreter=ScriptedInterpreter([answer])))
     fo = s.final_output
     assert fo.run_status == "completed" and (fo.interpretation.verdict, fo.interpretation.confidence) == ("marginal", "low")
-    assert s.check_result.needs_review and fo.needs_review and fo.notices == ["not_reviewed", "needs_review"]
+    assert s.check_result.needs_review and fo.needs_review and fo.notices == ["needs_review"]
 
 
 # ---------------------------------------------------------------- every stop route in Â§2.4
@@ -248,7 +249,8 @@ def test_escalation_model_override(settings):
     good = valid_2400(rules_for("ok_2400"))
     interpreter = ScriptedInterpreter([{**good, "verdict": "good"}] * 3 + [good], model_label=None)
     s = run(dev_form("ok_2400"), settings, make_agents(ScriptedGrid(gr_ok("ok_2400")), interpreter=interpreter))
-    assert s.interpretation.llm_model == "openai:bigger-model" and "model override" in s.history[-1].note
+    rerun = [e for e in s.history if e.agent == "agent5"][-1]
+    assert s.interpretation.llm_model == "openai:bigger-model" and "model override" in rerun.note
 
 
 def test_all_failing_with_a_violation_rule_is_rule_assigned(settings):
@@ -412,8 +414,9 @@ def test_final_output_and_history_are_written_to_the_run_folder(settings):
     folder = settings.runs_dir / s.run_id
     written = json.loads((folder / "orchestrator" / "final_output.json").read_text(encoding="utf-8"))
     assert written["run_status"] == "completed" and written["run_folder"] == f"{s.run_id}/"
-    assert len(json.loads((folder / "orchestrator" / "history.json").read_text(encoding="utf-8"))) == 4
+    assert len(json.loads((folder / "orchestrator" / "history.json").read_text(encoding="utf-8"))) == 5
     assert (folder / "agent4" / "transcript.jsonl").is_file() and (folder / "agent5" / "transcript.jsonl").is_file()
+    assert (folder / "agent6" / "transcript.jsonl").is_file()
 
 
 def test_run_id_format_and_settings_defaults():
