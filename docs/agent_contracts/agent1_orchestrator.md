@@ -1,10 +1,10 @@
 # Agent 1 (Orchestrator): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12) · **Agent 2 and demo mode removed 2026-11-22 (§2.2)**; live load-level run added (§6) · **2026-11-23: cache-aware cost logging (§4.5); live runs with Agent 3 prompt caching (§6, item 8)** · **2026-11-29: the HTTP API recorded as a second entry point (§2.13)** · **2026-12-06: business Level 2 and service transformers (§7)**
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.1.0 (phases 0, 3, 4 and 5 folded in; built, tested offline, first live run passed 2026-11-09) · live runs added 2026-11-15 and 2026-11-16 · optional load levels added 2026-11-16 (§2.12) · **Agent 2 and demo mode removed 2026-11-22 (§2.2)**; live load-level run added (§6) · **2026-11-23: cache-aware cost logging (§4.5); live runs with Agent 3 prompt caching (§6, item 8)** · **2026-11-29: the HTTP API recorded as a second entry point (§2.13)** · **2026-12-06: business Level 2 and service transformers (§7)** · **2026-12-07: Agent 6 (Reviewer) wired in (§2.3, §2.4, §2.6–2.8, §2.11, §4.4, §4.6, §6); code rounding of the final answer's numbers (§4.6)**
 
 This contract records what the Orchestrator takes in, how it routes the run and what it returns.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
-- **The agents it calls:** Agent 3 (`claude/Agent3_Grid_Agent_Record.md`), Agent 4 (`claude/agent_contracts/agent4_result_checker.md`), Agent 5 (`claude/agent_contracts/agent5_interpreter.md`).
+- **The agents it calls:** Agent 3 (`claude/Agent3_Grid_Agent_Record.md`), Agent 4 (`claude/agent_contracts/agent4_result_checker.md`), Agent 5 (`claude/agent_contracts/agent5_interpreter.md`), Agent 6 (`claude/agent_contracts/agent6_reviewer.md`).
 - **The web form and HTTP API around it:** `claude/UI_Record.md` (summary in §2.13).
 
 **Format.** Field tables use the same layout as the Agent 4 and 5 contracts: name, type, whether it's required, meaning, example. Every field is meant to map one-to-one onto a Pydantic model.
@@ -37,8 +37,8 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **Future work** (out of scope; overview §7.7): real address → bus mapping, match confidence, coordinates and nearest-station distance, suggesting a nearby three-phase bus.
 
 ### 2.3 The normal path
-- **Intake → Agent 3 → Agent 4 → Agent 5 → the final output.**
-- **The Reviewer (Agent 6) is skipped until it's built.** Until then, every final output carries an **"explanation not independently reviewed"** note.
+- **Intake → Agent 3 → Agent 4 → Agent 5 → Agent 6 → the final output** *(Agent 6 since 2026-12-07; until then it was skipped and every final output carried the `not_reviewed` note, now removed)*.
+- **A rule-assigned verdict (2.5) and any stop never reach Agent 6:** there is no Agent 5 text to review.
 - **Nothing runs in parallel.**
 
 ### 2.4 Routing on every outcome (one coded table)
@@ -58,10 +58,24 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | Agent 3 `unexpected_error` | It also covers non-service failures: three invalid submissions, no submission, a bad server command, missing tools, and (since 2026-11-22) the preflight's buses table failing twice. **Retry once, after a wait, only when the LLM call itself failed** (a service problem), which Agent 3 marks with **`GridResult.llm_call_failed`** (set by its runner, never by the LLM; added in phase 4, replacing a match on the reason text). Otherwise stop without a retry, with stop reason `grid_study_failed`, since a rerun costs about $1.2–1.4 (measured v0.2.0, §6; about $0.4–0.5 since v0.3; **about $0.12–0.16 with prompt caching since 2026-11-23**) and can't help *(decided in phase 0; marker phase 4; cost updated 2026-11-15)* |
 | Agent 4 `proceed` / `proceed_with_warnings` | On to Agent 5. `needs_review` must appear in the final output |
 | Agent 4 `blocked` | Rerun Agent 3 **once** (most likely a copying slip). **If the rerun is blocked again, stop with `blocked_by_checker`** (not `limit_reached`) *(phase 3)*. Agent 4's `suggested_next` is advice only |
+| Agent 5 `ok` *(2026-12-07)* | On to Agent 6, pass 1 (`R-A5-OK`) |
 | Agent 5 failure | The escalation ladder (2.5) |
+| The review-driven Agent 5 rerun fails (all its attempts), after a **major issue** *(2026-12-07)* | The final output with the response Agent 6 flagged on pass 1 and the notice `review_flagged_issue`. No escalation, no further reruns (`R-A5-REVIEW-RERUN-FAILED`) |
+| The review-driven Agent 5 rerun fails, after a **failed review** *(2026-12-07)* | The final output with the pass-1 response and the notice `review_unavailable` (`R-A5-REVIEW-RERUN-FAILED-NO-REVIEW`) |
+| Agent 6 `approved` / `edited`, either pass *(2026-12-07)* | The final output, with `ReviewResult.interpretation` (`R-A6-APPROVED`, `R-A6-EDITED`) |
+| Agent 6 `major_issue`, pass 1 *(2026-12-07)* | Back to Agent 5 once, with the issue's reason as guidance (after the number check, 2.7), then Agent 6 pass 2 (`R-A6-ISSUE-PASS1`). Past a limit: the pass-1 response with `review_flagged_issue` |
+| Agent 6 `failed`, pass 1 *(2026-12-07)* | Back to Agent 5 once, with the template note "Agent 6 could not produce a valid review of this response; write it again, clearly and checked against the data." (not number-checked), then Agent 6 pass 2 (`R-A6-FAILED-PASS1`). Past a limit: the pass-1 response with `review_unavailable` |
+| Agent 6 `major_issue`, pass 2 *(2026-12-07)* | The final output with Agent 5's reply and `review_flagged_issue` (`R-A6-ISSUE-PASS2`) |
+| Agent 6 `failed`, pass 2 *(2026-12-07)* | The final output with Agent 5's reply and `review_unavailable` (`R-A6-FAILED-PASS2`) |
 | Anything not in this table | The bounded LLM picks from the allowed actions (2.7) |
 
 **As built:** 22 rules originally, each with an ID (e.g. `R-A3-UNEXPECTED-LLM-CALL`, `R-A4-BLOCKED`) that `HistoryEntry.route` names; the Agent 2 rules (`R-A2-*`) were removed 2026-11-22, and intake now routes straight to Agent 3. Each rule also has an **`on_limit`** stop reason, used when its move would pass a limit: `blocked_by_checker` for `R-A4-BLOCKED`, `limit_reached` for every other rule *(phase 4)*.
+
+**Agent 6 rules (2026-12-07)** add two fields to a rule:
+- **`notice`:** the notice the rule adds to the final output when it ends the run;
+- **`on_limit_notice`:** when set, a move past a limit doesn't stop the run; it ends with the pass-1 response and this notice.
+
+`review_flagged_issue` only follows a real major issue; a failed review always gives `review_unavailable` (Taha, 2026-12-07). The rule a failed review-driven rerun takes is chosen from the last Agent 6 history entry, since the review slot is cleared by then.
 
 **Later (medium priority):** rerunning Agent 3 once when Agent 4's LLM rates a result `implausible`, instead of only flagging it (Agent 4 contract §13).
 
@@ -88,6 +102,7 @@ This contract records what the Orchestrator takes in, how it routes the run and 
   - total reroutes: at most 3
 - **Reaching a limit stops the run,** with the stop reason `limit_reached`. **The `user_message` names the last underlying failure,** so the real reason isn't hidden. A failed Agent 3 rerun also ends in `limit_reached`, **except a second Agent 4 block, which ends in `blocked_by_checker`** (2.4).
 - **What counts as a reroute:** every move that isn't forward along the normal path. A rerun counts against its own agent's limit **and** against the total *(decided in phase 0)*.
+- **The review-driven Agent 5 rerun** *(2026-12-07)*: at most one per run. It counts against the Agent 5 reruns (2) and the total (3). **Past a limit it doesn't stop the run:** the pass-1 response goes to the user with its notice (`on_limit_notice`, 2.4).
 - **A cost ceiling per run is deferred** (low priority). The Orchestrator **logs the token use of every step from the start** (4.5), so the ceiling can come from real data.
 
 ### 2.7 Code first, with a bounded LLM
@@ -104,6 +119,11 @@ This contract records what the Orchestrator takes in, how it routes the run and 
   - When it stops a run, the stop reason depends on which agent just ran: Agent 3 → `grid_study_failed`, Agent 4 → `blocked_by_checker`, Agent 5 → `interpretation_failed`.
   - Its model is `AGENT1_LLM_MODEL` (default: `FLOW_LLM_MODEL`).
   - **Its note is checked in code before Agent 5 sees it** *(phase 5)*: any number not found in Agent 5's failure report or the `GridResult` rejects the note, and Agent 5 reruns without guidance. This closes the guardrail 2 gap (2.5).
+- **Agent 6's major-issue reason gets the same check, with two differences** *(2026-12-07)*:
+  - checked against Agent 5's whole input (`GridResult`, `CheckResult`, station profile and `RelativeFacts`);
+  - a number passes if it equals a data value or its magnitude (sign dropped), exactly or rounded to the digits shown;
+  - digits inside identifiers don't count: agent names ("Agent 4"), rule and check IDs (V-A1, C04, Q2), and element or node names in the input.
+  - A rejected reason means Agent 5 reruns without guidance; the route says so. The bounded LLM's note check stays exact.
 - **The LLM also writes unusual corrective notes.**
 
 ### 2.8 Reroute invalidation
@@ -111,6 +131,7 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **The full history stays on disk** (`attempt_N/` folders are never overwritten).
 - **Clearing only ever goes downstream:** a cheap Agent 5 rerun never clears Agent 3's or Agent 4's results.
 - **The target's own slot stays until its rerun replaces it** *(phase 4)*.
+- **The review-driven Agent 5 rerun** clears the `review` slot. The pass-1 response is kept in `flagged_interpretation` (4.4), outside the cleared slots; the pass-1 review stays on disk (`agent6/`, pass 2 in `agent6/attempt_2/`) *(2026-12-07)*.
 
 ### 2.9 Run bookkeeping
 - **The Orchestrator creates the run ID** (the current format, `<UTC stamp>_<hex>`) and passes it to every agent. Agent 3 already accepts one.
@@ -129,8 +150,10 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **A setting:** on for interactive use, off for tests and batch runs. **As built, it's off by default,** with a marked empty place in the intake node (`agent1/nodes.py`).
 
 ### 2.11 The final output
-- **The final output is Agent 5's output.** `InterpretationResult` is designed to be the answer the user gets; later it also passes the Reviewer.
-- **The Orchestrator adds an envelope** around it (4.6), without rewriting it.
+- **The final output is the delivered response** (4.6), **reviewed and rounded** *(2026-12-07; until then it was Agent 5's output, unchanged)*:
+  - **reviewed:** Agent 6's approved or edited response; or, when the review couldn't settle it, the flagged pass-1 response or Agent 5's reply, with a review notice;
+  - **rounded:** code rounds the numbers in its sentences (`agent1/rounding.py`, 4.6). Agent 5's and Agent 6's own results keep the exact text.
+- **The Orchestrator adds an envelope** around it (4.6). Apart from the rounding, it doesn't rewrite the response.
 - **When there's no verdict** (a stop, a failure, `charger_not_converged`): the envelope carries a plain-language statement of what happened and what the user can do next, with no invented cause.
 
 ### 2.12 Optional load levels (decided and built 2026-11-16)
@@ -216,7 +239,7 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | `grid_result` | Agent 3's `GridResult`, or empty | slot | Agent 3's output |
 | `check_result` | Agent 4's `CheckResult`, or empty | slot | Agent 4's output |
 | `interpretation` | Agent 5's `InterpretationResult`, or empty | slot | Agent 5's output. A stopped run keeps Agent 5's failed result here, for tracing |
-| `review` | empty | slot | **Reserved for Agent 6; always empty for now** |
+| `review` | Agent 6's `ReviewResult`, or empty | slot | Agent 6's output *(since 2026-12-07; reserved and always empty before)* |
 | `followups` | empty list | slot | **Reserved for follow-up studies (D); always empty for now** |
 | `counters` | `{agent3_reruns, agent5_reruns, reroutes}` | yes | Checked against the limits (2.6) |
 | `history` | list of `HistoryEntry` | yes | One entry per step |
@@ -229,6 +252,10 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 **Extra fields added by the builder** *(phase 4)*:
 - `form`: the form as entered, which may be invalid;
 - routing bookkeeping: `next_node`, `attempts`, `stop` (`StopInfo`), `assignment` (the rule-assigned verdict), `pending_choice` (`PendingChoice`, the bounded LLM's question), `agent5_guidance`, `agent5_model`.
+- *(2026-12-07, Agent 6)*:
+  - `review_pass`: 1 or 2, the pass of the next review; 2 once the review-driven Agent 5 rerun has been ordered;
+  - `flagged_interpretation`: the pass-1 response, kept outside the cleared slots, delivered if the review-driven rerun fails;
+  - `review_notice`: the review notice for the final output, set by the rule that ends the run.
 
 ### 4.5 The history log: `HistoryEntry`
 
@@ -268,18 +295,30 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 |---|---|---|---|---|
 | `run_id` | text | yes | — | `20261109T090000Z_1a2b3c` |
 | `run_status` | one of `completed` / `stopped` / `failed` | yes | `completed`: a verdict was given. `failed`: the stop reasons `setup_problem`, `service_unavailable`, `interpretation_failed` and `grid_study_failed`. `stopped`: every other stop reason (an early end on purpose, or a limit) | `completed` |
-| `interpretation` | Agent 5's `InterpretationResult`, or empty | when `completed` | **The answer itself, unchanged** | — |
+| `interpretation` | an `InterpretationResult`, or empty | when `completed` | **The delivered answer** *(2026-12-07; before, Agent 5's output unchanged)*: Agent 6's approved or edited response; or the flagged pass-1 response or Agent 5's reply, with a review notice. **Its sentence numbers are rounded by code** (below). For a rule-assigned verdict or a stop, Agent 5's failed result, unchanged | — |
 | `verdict_source` | one of `agent5` / `rule_assigned` | when `completed` | `rule_assigned` only for the escalation's last resort (2.5) | `agent5` |
 | `assigned_verdict` | `bad`, or empty | when `rule_assigned` | The rule-assigned verdict. `interpretation` stays unchanged (status `failed`), so the verdict needs its own field *(added in phase 0)* | empty |
 | `assigned_reason` | text, or empty | when `rule_assigned` | One line naming the violation rule(s) and the numbers | `V-A1: new overvoltage at 150r (1.0562 pu > 1.05)` |
 | `assigned_confidence` | `low`, or empty | when `rule_assigned` | Always `low` | `low` |
 | `needs_review` | true / false | yes | From Agent 4 | `false` |
-| `notices` | list of `not_reviewed` / `needs_review` / `rule_assigned_verdict` / `level2_power_above_208v` *(`illustrative_mapping` removed 2026-11-22; `level2_power_above_208v` added 2026-11-30, §7)* | yes | Fixed notices to show. `not_reviewed` is always present until Agent 6 exists | `["not_reviewed"]` |
+| `notices` | list of `review_flagged_issue` / `review_unavailable` / `needs_review` / `rule_assigned_verdict` / `level2_power_above_208v` *(`illustrative_mapping` removed 2026-11-22; `level2_power_above_208v` added 2026-11-30, §7; `not_reviewed` removed and the two review notices added 2026-12-07)* | yes | Fixed notices to show. The review notice, if any, comes first | `[]` |
 | `connection_summary` *(2026-11-30)* | text, or empty | no | One line from Agent 3's connection plan: the bus, what was done there, the building bus, any new transformer, the loads (wire pairs for Level 2). Empty when no plan was built (e.g. a stop at the bus check) | `Bus 60 (feeder bus, 4.16 kV): new 750 kVA transformer ev_tx_60 (4.16 to 0.48 kV, 5.75% impedance) to new building bus ev_bldg_60; one three-phase 600 kW load.` |
 | `stop_reason` | one of `invalid_input` / `setup_problem` / `bus_not_found` / `phase_mismatch` / `multiple_service_transformers` / `bus_level_not_supported` / `station_too_large` / `charger_not_converged` / `base_not_converged` / `blocked_by_checker` / `limit_reached` / `service_unavailable` / `interpretation_failed` / `grid_study_failed` *(`site_not_resolved` removed 2026-11-22)* | when not `completed` | Why there's no verdict | `charger_not_converged` |
 | `user_message` | text | when not `completed` | **Plain language:** what happened and what the user can do next. **No cause is stated** unless one is known | `The feeder could not be solved with this charger, so no verdict could be given. You could try a smaller station.` |
 | `run_folder` | text | yes | Relative to the runs folder | `20261109T090000Z_1a2b3c/` |
 | `steps` | whole number | yes | The number of history entries | `5` |
+
+**The review notices** *(Taha, 2026-12-07)*:
+- `review_flagged_issue`: "An automatic review found a problem with this explanation that could not be fixed. The verdict follows the rules, but check the explanation against the results."
+- `review_unavailable`: "The explanation could not be reviewed automatically."
+
+**Code rounding of the delivered answer** *(Taha, 2026-12-07; `agent1/rounding.py`)*. Applied when the final output is built, to a `completed` answer from Agent 5 (whichever response is delivered), and by `agent1.recheck`:
+- **Fields:** `summary`, `relative_summary`, `points[].text`, `limiting_factor.description`, `required_statements[].text`. Never the `values` fields or the limiting factor's value.
+- **What is rounded:** a number followed by pu, %, "percent", kW or kvar (a space or none between), or a list or range of numbers ending in one ("a, b and c pu", "from x to y pu", "a, b or c pu"; the unit applies to each). Each number must be a data value or its magnitude, exactly or rounded; any other number stays as written.
+- **Places:** pu to at most 4 decimal places; %, kW and kvar to at most 1. Shorter numbers aren't padded; the sign stays as written; a rounded number keeps its trailing zeros (1.0499879… → 1.0500).
+- **Left alone:** digits inside identifiers (as in the number check, 2.7), and a number written exactly as in code's required-statement templates (e.g. R-TX's 5.75% transformer impedance) *(Taha, 2026-12-07)*.
+- **Not covered:** hyphen ranges ("0.92-0.94 pu") and lists separated by ";".
+- Agent 5's and Agent 6's own results, and their transcripts, keep the exact text.
 
 ## 5. Build notes (phase 0, 2026-11-09)
 - **Layout:**
@@ -287,7 +326,7 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
   - `rubric.py`: Agent 5's rules module, at the root so the Reviewer can share it
   - `state.py`: `RunState`
   - `agent1/`: the Orchestrator
-  - `agent3/`, `agent4/`, `agent5/`
+  - `agent3/`, `agent4/`, `agent5/`, `agent6/` *(2026-12-07)*
   - `fixtures/`: shared frozen `GridResult`s for ok_600 and ok_2400 *(ok_3000 replaced 2026-11-30: 3 MW is now above the largest 480 V pad-mount and stops)*, plus a freshness test
   - `back_end/`, `front_end/`: the HTTP API and web form (2.13) *(merged into `main` 2026-11-22)*
   - *(`agent2/`, the Agent 2 stub, was removed 2026-11-22; kept at tag `agent2-stub-v0.1`)*
@@ -354,6 +393,15 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
    - **Agent 3 cost −70% on both feeders** (123-bus $0.4053 → $0.1202, Agent 3 alone, v0.3.0; 8500 $0.5536 → $0.1639). The 8500 run total fell from $0.8151 to $0.4187 (−49%). `input_tokens` is the total including cached tokens, so the token counts are similar to before; the cost is lower because most of them were billed at the cache rates.
    - **Results unchanged:** the 8500 run matches `_L100` (139 new undervoltages, 70 service and 69 primary; 188 worse; 21 lines newly over 100%, 61 worse; `line.ln6291242-1` 138.58% → 148.42%; 7 new primary overvoltages, 5 resolved; `vreg3_a` at maxtap). The 123-bus run matches the earlier ones (0.9706–1.0436 pu; placeholder thermal results as context).
    - **On the 8500, Agents 4 and 5 now cost more than Agent 3** ($0.25 of $0.42), because they receive the full violation lists (overview §7.3: counts plus worst-10 tables).
+9. **Agent 6 (Reviewer) wired in** (2026-12-07, built by Claude Code from `claude/agent_contracts/agent6_reviewer.md`; git by Taha). Routes 2.4, limits 2.6, number check 2.7, clearing 2.8, final output 2.11 and 4.6, state 4.4. Agent 6's own build notes and its live rechecks: Agent 6 contract §16.
+   - **Tests:** 835 offline tests pass (710 before; Agent 6's own and the review routes through the graph among the new ones). Stand-in checklist **75/75**. Stand-in pipeline runs complete (5 steps, `R-A6-APPROVED`), plain and with `--load-levels standard`.
+   - **First full live run with Agent 6** (`dc_fast` 4 × 150 kW; no reruns; no notices):
+
+| Run | Feeder, bus | Result | Agent 3 (in / out, cost) | Agent 4 | Agent 5 | Agent 6 | Total |
+|---|---|---|---|---|---|---|---|
+| `20261207T130401Z_364161` | 123-bus, `60` | `completed`: good, limited (C-1). Agent 6 `edited` (`R-A6-EDITED`), 4 edits: a calculated "8 thermal violations", "thermal rows", a wrong "not caused by the site", a wrong confidence reason | 208,146 / 2,253, $0.1164 | 7,323 / 1,487, $0.0295 | 16,650 / 2,903, $0.0623 | 19,483 / 1,859, $0.0576 | **$0.2658** |
+
+   - **Agent 6 adds about $0.06 per 123-bus run** (the run cost $0.18 without it on 2026-11-23, item 8) and about $0.14–0.16 on the 8500 (Agent 6 contract §16). About 60 s end to end.
 
 ## 7. Changes 2026-11-30 to 2026-12-06: business Level 2 and service transformers (approved by Taha)
 

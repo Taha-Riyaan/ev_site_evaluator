@@ -7,15 +7,16 @@ An agentic tool that evaluates **one EV charging site** a user enters. It checks
 
 | # | Agent | Role | Status |
 |---|---|---|---|
-| 1 | Orchestrator | Takes the user's input, routes, can send the run back to any agent | built and tested (graph, checkpointing, CLI `python -m agent1.run`, web UI) |
+| 1 | Orchestrator | Takes the user's input, routes, can send the run back to any agent | built and tested (graph, checkpointing, CLI `python -m agent1.run`, web UI, recheck `python -m agent1.recheck`) |
 | 2 | Site Resolver | Removed (2026-11-22): the form gives the bus; Agent 3's code preflight checks it | removed (tag agent2-stub-v0.1) |
 | 3 | Grid Agent | Baseline vs with-station power flow through PowerMCP; reports facts | **prototype built and tested (v0.4.0: station through a transformer; business Level 2 on wire pairs)** |
 | 4 | Result Checker | Plausibility checks (code rules plus LLM) | built and tested offline (v0.2.0) |
-| 5 | Interpreter | Verdict, reasoning, risks, caveats | built and tested (v0.1.0) |
-| 6 | Reviewer | Checks the interpretation against the data | not built |
+| 5 | Interpreter | Verdict, reasoning, risks, caveats | built and tested (v0.2.0: OVERALL and RELATIVE sections) |
+| 6 | Reviewer | Checks the interpretation against the data; approves, edits named fields, or reports a major issue | built and tested (v0.1.0); the final output's numbers in sentences are rounded by code (`agent1/rounding.py`) |
 
 ## Design records (read before changing architecture)
 - `docs/design_decisions.md`: system-wide decisions. **Authoritative**: where anything conflicts with it, it wins.
+- `docs/agent_contracts/`: the contracts between agents (Orchestrator, Result Checker, Interpreter, Reviewer).
 - `docs/agent3_record.md`: everything decided and found for Agent 3.
 - `docs/ui_record.md`: the web UI and HTTP API.
 - `docs/grid_data_sources.md`: data sources (utilities don't publish usable distribution models, so synthetic and IEEE test feeders are used).
@@ -32,15 +33,16 @@ ev_site_evaluator/
   mcp_stdio_filter.py    keeps OpenDSS's stray text off the MCP channel
   state.py               LangGraph run state (RunState): one slot per agent, counters, history, final output
   runs/                  one folder per run: runs/<run_id>/<agent>/...
-  docs/                  design record copies (read-only)
+  docs/                  design record copies (read-only); agent_contracts/ holds the contracts between agents
   agent3/                Grid Agent: SKILL.md, models.py, settings.py, runner.py, connection.py (connection plan, transformer sizing, station model), run_case.py, testing/
   agentN/                one folder per agent, same pattern
-  station.py             shared StationProfile (Agents 4, 5 and the Orchestrator)
+  station.py             shared StationProfile (Agents 4, 5, 6 and the Orchestrator)
   fixtures/              shared test fixtures: frozen ok_600 / ok_2400 GridResults (make_grid_results.py)
   agent4/                Result Checker: models.py, settings.py, checks.py, review.py, REVIEW_PROMPT.md, runner.py, testing/
   rubric.py              the interpretation rules (verdict, confidence, required statements); shared with Agent 6
   agent5/                Interpreter: models.py, settings.py, checks.py, runner.py, INTERPRET_PROMPT.md, testing/
-  agent1/                Orchestrator: models.py, settings.py, intake.py, routing.py, limits.py, history.py, final_output.py, escalation.py, testing/ (graph.py, nodes.py, run.py from phase 4)
+  agent6/                Reviewer: models.py, settings.py, checks.py (edit checks, applying edits), runner.py, REVIEW_PROMPT.md, testing/ (stand-in, planted.py)
+  agent1/                Orchestrator: models.py, settings.py, intake.py, routing.py, limits.py, history.py, final_output.py, escalation.py, rounding.py (code rounding of the final answer's numbers), agents.py, graph.py, nodes.py, run.py, recheck.py (Agents 4-6 on a saved GridResult), testing/
   back_end/              HTTP API (FastAPI): main.py (POST /api/evaluations, serves the form), test_main.py
   front_end/             The web form: index.html, script.js, styles.css
 
@@ -72,8 +74,8 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 
 ## Rules for Claude Code in this project
 1. **Don't run tests unless the user asks.** After a change, report what changed (a short diff summary) and **suggest** which free test would check it.
-2. **Never run anything that calls a real LLM** (`--mode live`, or `run_case` without `--standin`) without the user's explicit OK. Each live run costs money (about $1.2–1.4 for an Agent 3 study).
-3. **Ask before changing** any agent's `models.py` (the contracts between agents), any `SKILL.md`, any `agent4/REVIEW_PROMPT.md`, any `answer_key.json`, any `agent5/INTERPRET_PROMPT.md`, any `rubric.py`, or the docs copies.
+2. **Never run anything that calls a real LLM** (`--mode live`, `run_case` without `--standin`, `agent1.run` or `agent1.recheck` without `--standin`) without the user's explicit OK. Each live run costs money (about $1.2–1.4 for an Agent 3 study).
+3. **Ask before changing** any agent's `models.py` (the contracts between agents), any `SKILL.md`, any `agent4/REVIEW_PROMPT.md`, any `agent6/REVIEW_PROMPT.md`, any `answer_key.json`, any `agent5/INTERPRET_PROMPT.md`, any `rubric.py`, or the docs copies.
 4. **Don't modify PowerMCP** or anything in its environment.
 5. Keep changes to what was asked. If something else looks wrong, mention it rather than fixing it.
 6. The user coordinates several agents. When a change is done, say what you changed and which files, so the next agent can pick up from there.
@@ -90,8 +92,14 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 | `python -m agent3.run_case --bus 60 --kw 600 --standin` | One Agent 3 run with the stand-in (DC fast, one 600 kW port) |
 | `python -m agent3.run_case --bus 60 --station-type level2_commercial --ports 5 --kw-per-port 7 --standin` | One business Level 2 run with the stand-in |
 | `python -m pytest -q` | All offline tests, including the web API's |
+| `python -m pytest agent6/testing -q` | Agent 6 offline tests (planted problems, edit checks) |
 | `python -m fixtures.make_grid_results` | Regenerate the shared GridResult fixtures (stand-in, real PowerMCP, no LLM) |
 | `python -m uvicorn back_end.main:app` then tick Test mode | The web form with the stand-ins (free) |
-| `python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 --standin` | One full pipeline run with the stand-ins |
+| `python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150 --standin` | One full pipeline run with the stand-ins (Agents 3-6) |
+| `python -m agent1.recheck --grid-file fixtures/grid_results/ok_600 --station-type dc_fast --ports 4 --kw-per-port 150 --standin` | Agents 4-6 on a saved GridResult with the stand-ins |
 
-Live versions (cost money, need the user's OK): `python -m agent3.testing.checklist --mode live [--cases ...]`, `python -m agent3.run_case --bus 60 --kw 600`.
+Live versions (cost money, need the user's OK):
+- `python -m agent3.testing.checklist --mode live [--cases ...]`, `python -m agent3.run_case --bus 60 --kw 600`.
+- `python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150`: a full run, about $0.27.
+- `python -m agent1.recheck --grid-file fixtures/grid_results/ok_2400 --station-type dc_fast --ports 16 --kw-per-port 150`: Agents 4-6 only, about $0.14 on the 123-bus.
+- `python -m agent1.recheck 20261123T071035Z_9a1a73`: Agents 4-6 only, about $0.43 on the 8500.

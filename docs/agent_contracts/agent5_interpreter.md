@@ -1,6 +1,6 @@
 # Agent 5 (Interpreter): Contract
 
-2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.2.0 (two-section output; additive legacy loading) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)** · two-section output (v0.2.0) 2026-11-23, section 18 · **2026-11-30: the connection (R-TX, R-LIM wording, building bus), section 19**
+2026-11-09 · Taha Riyaan (with John Lopes) · contract v0.2.0 (two-section output; additive legacy loading) · changes 2026-11-16 in section 16 (voltage levels, R-LIM load level, `llm_note`) · **change 2026-11-22 in section 17 (`nearest_station` removed)** · two-section output (v0.2.0) 2026-11-23, section 18 · **2026-11-30: the connection (R-TX, R-LIM wording, building bus), section 19** · 2026-12-07: the Reviewer (Agent 6) is built; Agent 5 unchanged (sections 3, 4.5, 8) · **2026-12-07: the writing standard (prompt v0.4.0; R-C1 in plain words), section 20**
 
 This contract defines what Agent 5 receives, how its verdict is constrained and what it returns, so it can be built without knowing how the other agents work inside.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
@@ -60,6 +60,7 @@ It must not invent numbers or claim causes the data doesn't support.
    Agent 5 stays stateless: a rerun is a fresh call with these filled in. **The rule check still applies to every rerun,** and the guidance can't override it.
 
 ### Future work (recorded, not now)
+*(2026-12-07: the Reviewer is built. What it checks and may change is in its own contract, `claude/agent_contracts/agent6_reviewer.md` §4 and §6; the split below is how it was scoped.)*
 - **The full split of responsibilities:**
   - **Agent 5** owns "the verdict obeys the rules".
   - **The Reviewer (Agent 6)** owns "the explanation matches the data": no invented numbers, no unsupported causes, the caveats included, the limiting factor points to real data, and reworded required statements still say what they must. It *reads* Agent 5's rule results instead of re-checking them. For the two sections, it also checks that:
@@ -131,7 +132,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | R-B3 | Simultaneity is below 1.0 | The real peak could be higher if more ports charge at the same time |
 | R-B4 | Always | The verdict covers **the requested station only** |
 | R-B5 | Baseline has assessed voltage violations | The violation counts by assessed voltage level; the violations existed before the charger and this site did not cause them |
-| R-C1 | Agent 4 warnings exist | Each warning, by check ID |
+| R-C1 | Agent 4 warnings exist | Each warning, in plain words *(changed 2026-12-07; was "by check ID". The template lists each warning's message without its check ID. Section 20)* |
 | R-C2 | `needs_review` | A prominent notice that the numbers were flagged for review |
 | R-C6 | `value_unavailable` or `losses_decreased` | What's missing, or why losses fell |
 | R-TX *(2026-11-30)* | The study added a transformer | The station connects through a transformer added by the study, with its assumed specs (size, voltages, 5.75% impedance, winding connection) and their sources; a real site's transformer could differ |
@@ -275,8 +276,14 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
   - rounding a data value;
   - the magnitude of a signed value (e.g. 0.0094 for a delta of `-0.009378603933761775`);
   - the prompt's reference-tier numbers (e.g. 1.05, 1.058; not run data).
-- **Still not allowed:** any number the LLM computes (differences, sums, ratios, percentages).
-- **The recheck tool** (`agent1/recheck.py`) matches a sentence number against data values rounded to the digits shown, so a rounded data value passes. It may still report a magnitude (e.g. 0.0094, live `ok_600` recheck) or a reference-tier number that is not in the run data (e.g. 1.058, live `ok_3000` recheck) as unmatched. That is known and harmless; changing the tool is a separate, later item.
+- **Still not allowed:** any number the LLM computes (differences, sums, counts, ratios, percentages), except an approximate figure with its data value beside it (below).
+- **Since 2026-12-07 (prompt v0.4.0, section 20):**
+  - counts and sums are calculated numbers too ("21 new and 61 made worse", not "82");
+  - a data value rounded more coarsely ("about 148%") is allowed;
+  - an approximate figure that isn't a data value is allowed only with the data value beside it ("about 8% below normal voltage (0.9158 pu)");
+  - a voltage drop is written as a positive amount with a direction word, not as a negative number.
+- **The recheck tool** (`agent1/recheck.py`) matches a sentence number against data values or their magnitudes (sign dropped), rounded to the digits shown, so a rounded data value and a magnitude (e.g. 0.0094) both pass *(magnitudes since 2026-12-07)*. It may still report a reference-tier number that is not in the run data (e.g. 1.058, live `ok_3000` recheck) as unmatched; that is known and harmless. Since 2026-12-07 it checks the final (reviewed, code-rounded) response.
+- **Since 2026-12-07,** code rounds the numbers in the delivered response's sentences when the final output is built (Orchestrator §4.6); Agent 5's own result keeps its text.
 
 ## 9. Output: `InterpretationResult`
 
@@ -478,3 +485,27 @@ Agent 3 v0.4.0 connects every station through a transformer (or directly, at a t
 4. **Check 3** also accepts building-bus nodes as a limiting factor.
 5. **`INTERPRET_PROMPT.md` v0.3.0:** the explanation names the bus picked, what was done there, the building bus and, for business Level 2, the wire pairs; the building bus's voltages are in `building_bus_v_pu`.
 6. **Worked examples now use `ok_600` and `ok_2400`** (fixtures regenerated): `ok_600` fires only C-1 (required statements R-B2, R-B4, R-TX, R-LIM); `ok_2400` fires V-A1 ("1 new undervoltage(s); worst at ev_bldg_60.1: 0.9491399551275245 pu < 0.95 pu", service level) and C-1. The `ok_3000` examples above (sections 10 and 15) are kept for the record.
+
+## 20. Change 2026-12-07: the writing standard (prompt v0.4.0; approved by Taha)
+
+- **Why:** Agent 6 edited 7 of its 8 live runs, mostly for the same problems in Agent 5's text. Agent 5 now writes to the standard Agent 6 enforces (Agent 6 contract §4), in Agent 6's own wording.
+- **`INTERPRET_PROMPT.md` v0.4.0:** a new section, "How the text is written":
+  - the reader;
+  - no internal language: field names; rule, check and factor IDs only in `factor_id`; no wording about the tool's internal steps, and no point that only describes them;
+  - numbers: counts and sums, coarse rounding, an approximate figure beside its data value, drops as positive amounts;
+  - F-A5 points always RELATIVE;
+  - reasons for the verdict and confidence match the rules that fired;
+  - no wording that clashes with the verdict.
+
+  Rule 2 notes the one exception; a new Rule 6 points to the section.
+- **R-C1 (`rubric.py`):**
+  - template: "The result checker raised N warning(s): <message>; <message>." (no check IDs; a final full stop in a message is dropped);
+  - `must_cover`: ["each warning, in plain words"].
+- **No change to:** the schema, the checks or the rules. `contract_version` stays 0.2.0 (as in §16 and §19). Agent 6 is unchanged; its R-C1 exception still applies and now matches.
+- **Tests:**
+  - 836 offline tests pass (a new prompt test; R-C1 assertions updated);
+  - Agent 6's planted R-C1 test now plants the check ID in Agent 5's text;
+  - stand-in checklist 75/75.
+- **Live (Claude Sonnet 5.5), Agent 6 approved both unchanged:**
+  - recheck `ok_2400`: bad, limited, $0.14;
+  - recheck 8500 `20261123T071035Z_9a1a73`: bad, limited, $0.43.

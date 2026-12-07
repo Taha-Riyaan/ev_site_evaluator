@@ -1,5 +1,3 @@
-> Copy for Claude Code. Source of truth: claude/agent_contracts/agent4_result_checker.md (copied 2026-11-22).
-
 # Agent 4 (Result Checker): Contract
 
 2026-11-08 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built and live-tested 2026-11-09; build notes in section 15) · changes 2026-11-16 in section 16 (C04 range, C09) · **changes 2026-11-30 in section 17 (v0.2.0: the building bus in C04 and C10; the connection in the review)**
