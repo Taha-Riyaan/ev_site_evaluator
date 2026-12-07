@@ -266,13 +266,15 @@ def test_statements_with_warnings_review_and_missing_values(check_results):
     cr = check_results["ok_600"].model_copy(update={
         "needs_review": True, "outcome": "proceed_with_warnings",
         "warnings": [CheckWarning(source="code", check_id="C10", message="rose"),
-                     CheckWarning(source="llm", check_id="Q2", message="unsure: x")]})
+                     CheckWarning(source="llm", check_id="Q2", message="unsure: x.")]})
     gr = with_caveats(gr_of("ok_600"), add=[("value_unavailable", "largest_voltage_drop: unreadable"),
                                             ("losses_decreased", "losses 96.0 -> 95.0 kW; reg1a tapped")])
     ev = evaluate_rules(gr, cr, PROFILES["ok_600"])
     assert statement_ids(ev) == ["R-B2", "R-B4", "R-C1", "R-C2", "R-C6", "R-TX", "R-LIM"]
     st = {s.statement_id: s for s in ev.required_statements}
-    assert st["R-C1"].must_cover == ["warning C10", "warning Q2"] and "C10: rose" in st["R-C1"].template
+    assert st["R-C1"].must_cover == ["each warning, in plain words"]
+    assert st["R-C1"].template == "The result checker raised 2 warning(s): rose; unsure: x."
+    assert "C10" not in st["R-C1"].template and "Q2" not in st["R-C1"].template
     assert st["R-C6"].must_cover == ["what is missing", "why losses fell"]
     assert "reg1a tapped" in st["R-C6"].template
 
@@ -825,6 +827,25 @@ def test_prompt_states_the_placeholder_and_number_rules():
     assert "Choose the limiting factor (if one is needed) from the voltage results" in text
     assert "Never calculate a difference, sum, ratio or percentage change yourself" in text
     assert "code has already supplied that exact number in `relative_facts`" in text
+
+
+def test_prompt_states_the_writing_standard():
+    """The standard Agent 6 enforces, in Agent 6's wording (v0.4.0, 2026-12-07)."""
+    from agent5.runner import PROMPT_PATH
+    text = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "version: 0.4.0" in text
+    for phrase in ("## How the text is written", "technical reader with a low power-systems background",
+                   "don't over-explain", "Details are fine and wanted",
+                   "no rule, check or factor IDs in sentences", "they belong in `factor_id` only",
+                   "no wording about the tool's internal steps", "a thermal \"row\", the violation \"table\"",
+                   "counts and sums are calculated numbers too",
+                   "\"21 new and 61 made worse thermal violations\", not \"82 thermal violations\"",
+                   "a data value rounded more coarsely is fine", "only with the data value it came from right beside it",
+                   "about 8% below normal voltage (0.9158 pu)",
+                   "a voltage drop is written as a positive amount with a direction word", "fell by 0.0212 pu",
+                   "(factor F-A5) **always goes in RELATIVE**", "must match the rules that fired",
+                   "No wording that clashes with the verdict", "R-C1 still lists the result checker's warnings, in plain words"):
+        assert phrase in text, phrase
 
 
 # ---------------------------------------------------------------- json_schema: Point.values as a list

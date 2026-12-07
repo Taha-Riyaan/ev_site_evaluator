@@ -374,12 +374,12 @@ def required_statements(gr: GridResult, cr: CheckResult, sp: StationProfile) -> 
             template=("Voltage violations existed before the charger: " + "; ".join(baseline_voltage_counts)
                       + ". This site did not cause them."),
             must_cover=["violations existed before the charger", "the counts", "this site did not cause them"]))
-    if cr.warnings:
-        listed = "; ".join(f"{w.check_id}: {w.message}" for w in cr.warnings)
+    if cr.warnings:  # each warning in plain words, without its check ID (2026-12-07)
+        listed = "; ".join(w.message.rstrip().rstrip(".") for w in cr.warnings)
         out.append(RequiredStatement(
             statement_id="R-C1",
-            template=f"The result checker raised {len(cr.warnings)} warning(s). {listed}",
-            must_cover=list(dict.fromkeys(f"warning {w.check_id}" for w in cr.warnings))))
+            template=f"The result checker raised {len(cr.warnings)} warning(s): {listed}.",
+            must_cover=["each warning, in plain words"]))
     if cr.needs_review:
         out.append(RequiredStatement(
             statement_id="R-C2",
