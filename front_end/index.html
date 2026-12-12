@@ -13,8 +13,14 @@
       <main>
         <section class="form-card" aria-labelledby="form-title">
           <h2 id="form-title">Evaluate a new site</h2>
-          <p>Enter the bus to connect to and the station's details. The study runs on the default feeder unless you name another one.</p>
+          <p>Upload the feeder folder to study, choose its master file, then enter the bus to connect to and the station's details.</p>
           <form>
+            <label for="feeder_folder">Feeder folder</label>
+            <input id="feeder_folder" name="feeder_folder" type="file" webkitdirectory multiple required>
+            <label for="master_file">Master file</label>
+            <select name="master_file" id="master_file" required disabled>
+              <option value="" selected disabled hidden>Choose a feeder folder first</option>
+            </select>
             <label for="bus">Bus</label>
             <input id="bus" name="bus" type="text" placeholder="e.g. 60" autocomplete="off" required>
             <label for="station_type">Type of station</label>
@@ -33,9 +39,6 @@
               <label for="simultaneity">Simultaneity (optional)</label>
               <input id="simultaneity" name="simultaneity" type="number" min="0" max="1" step="any"
                      placeholder="1.0: every port at full power (the worst case)">
-              <label for="model_file">Feeder file (optional)</label>
-              <input id="model_file" name="model_file" type="text" autocomplete="off"
-                     placeholder="The default feeder (FLOW_DEFAULT_MODEL_FILE)">
               <label for="load_levels">Load levels</label>
               <select name="load_levels" id="load_levels">
                 <option value="as_modelled" selected>As modelled (one study)</option>

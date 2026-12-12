@@ -4,6 +4,8 @@
 const form = document.querySelector("form");
 const button = form.querySelector("button[type=submit]");
 const resultBox = document.querySelector("#result");
+const folderInput = document.querySelector("#feeder_folder");
+const masterSelect = document.querySelector("#master_file");
 
 const NOTICES = {
   review_flagged_issue: "An automatic review found a problem with this explanation that could not be fixed. The verdict follows the rules, but check the explanation against the results.",
@@ -41,10 +43,40 @@ function payloadFrom(data) {
   };
   const simultaneity = data.get("simultaneity").trim();
   if (simultaneity) profile.simultaneity = Number(simultaneity);
-  const payload = { bus: data.get("bus").trim(), station_profile: profile, load_levels: data.get("load_levels") };
-  const modelFile = data.get("model_file").trim();
-  if (modelFile) payload.model_file = modelFile;
-  return payload;
+  return { bus: data.get("bus").trim(), station_profile: profile, load_levels: data.get("load_levels") };
+}
+
+// ---------------------------------------------------------------- the feeder folder
+
+// The folder's .dss files fill the master-file list; a single file named like "master" is chosen for the user.
+folderInput.addEventListener("change", () => {
+  const dss = [...folderInput.files].map((f) => f.webkitRelativePath).filter((p) => p.toLowerCase().endsWith(".dss"))
+    .sort();
+  const shown = (path) => path.split("/").slice(1).join("/") || path;  // without the folder's own name
+  const masters = dss.filter((p) => shown(p).toLowerCase().includes("master"));
+  const prompt = el("option", null, dss.length ? "Choose the master .dss file" : "No .dss files in this folder");
+  prompt.value = "";
+  prompt.disabled = true;
+  prompt.hidden = true;
+  masterSelect.replaceChildren(prompt, ...dss.map((p) => {
+    const option = el("option", null, shown(p));
+    option.value = p;
+    return option;
+  }));
+  masterSelect.value = masters.length === 1 ? masters[0] : "";
+  masterSelect.disabled = dss.length === 0;
+  folderInput.setCustomValidity(folderInput.files.length && !dss.length ? "This folder has no .dss files." : "");
+});
+
+function uploadFrom(data) {
+  const body = new FormData();
+  body.append("form", JSON.stringify(payloadFrom(data)));
+  body.append("master", data.get("master_file"));
+  for (const file of folderInput.files) {
+    body.append("paths", file.webkitRelativePath);
+    body.append("files", file, file.name);
+  }
+  return body;
 }
 
 // ---------------------------------------------------------------- one run's result
@@ -147,6 +179,10 @@ async function showError(response) {
     showMessage(`The server answered ${response.status}: ${text.slice(0, 500)}`);
     return;
   }
+  if (response.status === 400) {
+    showMessage(`The upload couldn't be used: ${body.detail ?? text}`);
+    return;
+  }
   if (response.status === 422 && Array.isArray(body.detail)) {
     resultBox.replaceChildren(el("p", null, "The form couldn't be used:"),
       el("ul", null, ...body.detail.map((d) => el("li", null, `${(d.loc ?? []).slice(1).join(".")}: ${d.msg}`))));
@@ -161,8 +197,8 @@ async function showError(response) {
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const data = new FormData(form);
-  const payload = payloadFrom(data);
-  const url = data.get("standin") ? "/api/evaluations?standin=true" : "/api/evaluations";
+  const body = uploadFrom(data);
+  const url = data.get("standin") ? "/api/evaluations/upload?standin=true" : "/api/evaluations/upload";
 
   const started = Date.now();
   const tick = () => showMessage(`Evaluating… ${minutes(Date.now() - started)} elapsed.`,
@@ -174,8 +210,7 @@ form.addEventListener("submit", async (event) => {
   try {
     const response = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body,  // multipart: the browser sets the Content-Type and boundary
     });
     clearInterval(timer);
     if (response.ok) {

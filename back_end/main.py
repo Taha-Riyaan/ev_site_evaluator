@@ -4,6 +4,11 @@ POST /api/evaluations runs one evaluation (the whole pipeline, or every load lev
 and answers when it has finished, with the FinalOutput of each run, unchanged, plus its steps, token use and cost.
 ?standin=true uses the free scripted stand-ins (the CLI's --standin): plumbing only, not a real study.
 
+POST /api/evaluations/upload is the web form's route: the same evaluation, on a feeder folder the user uploads
+(multipart). The folder is saved in runs/<run_id>/feeder/ and the chosen master .dss becomes the form's
+model_file, so every agent studies it. The runs folder must be inside FLOW_ALLOWED_ROOTS (the grid tool reads
+only files there); this is checked before anything is saved.
+
 Each evaluation runs on its own thread with its own event loop. On Windows, uvicorn's --reload mode uses an
 event loop that can't start subprocesses, and Agent 3 starts the PowerMCP server as one; a fresh loop on a
 worker thread can. It also keeps the server responsive during a run that takes minutes.
@@ -12,14 +17,17 @@ worker thread can. It also keeps the server responsive during a run that takes m
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from pathlib import Path
+import shutil
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent1.agents import Agents
 from agent1.graph import LevelsOutcome, new_run_id, run_evaluation, run_evaluation_levels, wants_levels
@@ -28,6 +36,7 @@ from agent1.load_levels import level_name
 from agent1.models import EvaluationRequest, FinalOutput, HistoryEntry
 from agent1.settings import Agent1Settings, load_settings
 from config import ModelPrice
+from derived_models import _under
 
 log = logging.getLogger("uvicorn.error")  # shows in the uvicorn console
 
@@ -141,12 +150,14 @@ async def create_evaluation(request: EvaluationRequest,
                                                                              "plumbing only, not a real study.")):
     """Run an evaluation and answer when it has finished. Invalid forms get 422 before anything runs; a run that
     stops normally answers 200 with its stop reason; an error during the run answers 500 with its message."""
-    settings = load_settings()
+    return await _run(request, standin, load_settings(), new_run_id())
+
+
+async def _run(request: EvaluationRequest, standin: bool, settings: Agent1Settings, run_id: str):
     agents = None
     if standin:
         from agent1.testing.standins import standin_agents
         agents = standin_agents(settings)
-    run_id = new_run_id()
     log.info("evaluation %s started (bus %s, %s%s)", run_id, request.bus, request.load_levels,
              ", stand-in" if standin else "")
     try:
@@ -158,6 +169,75 @@ async def create_evaluation(request: EvaluationRequest,
             "run_folder": str(Path(settings.runs_dir) / run_id)})
     log.info("evaluation %s finished", run_id)
     return response
+
+
+# --------------------------------------------------------------------------
+# The endpoint with an uploaded feeder folder (the web form)
+# --------------------------------------------------------------------------
+
+FEEDER_FOLDER = "feeder"  # runs/<run_id>/feeder/
+
+
+def _relative_paths(paths: list[str]) -> list[PurePosixPath]:
+    """The browser's relative paths ('123Bus/sub/x.dss'), checked (no absolute paths, drives or '..') and with the
+    chosen folder's own name removed, so its contents go straight into runs/<run_id>/feeder/."""
+    parts = []
+    for raw in paths:
+        p = PurePosixPath(raw.replace("\\", "/"))
+        if not raw.strip() or p.is_absolute() or any(x in ("", ".", "..") or ":" in x for x in p.parts):
+            raise HTTPException(status_code=400, detail=f"unusable file path in the upload: {raw!r}")
+        parts.append(p.parts)
+    tops = {pp[0] for pp in parts}
+    if len(tops) == 1 and all(len(pp) > 1 for pp in parts):
+        parts = [pp[1:] for pp in parts]
+    return [PurePosixPath(*pp) for pp in parts]
+
+
+def _save_feeder(files: list[UploadFile], rel: list[PurePosixPath], dest: Path) -> None:
+    root = dest.resolve()
+    for upload, r in zip(files, rel):
+        target = (dest / r).resolve()
+        target.relative_to(root)  # _relative_paths already rules out escapes; belt and braces
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as out:
+            shutil.copyfileobj(upload.file, out)
+
+
+@app.post("/api/evaluations/upload", response_model=EvaluationResponse)
+async def create_evaluation_with_feeder(
+        form: str = Form(description="The EvaluationRequest as JSON; its model_file is replaced by the upload's."),
+        master: str = Form(description="The master .dss file: one of `paths`."),
+        paths: list[str] = Form(description="Each file's path inside the chosen folder, in the order of `files`."),
+        files: list[UploadFile] = File(description="Every file of the feeder folder."),
+        standin: bool = Query(default=False, description="Free scripted stand-ins: plumbing only, not a real study.")):
+    """Save the uploaded feeder folder in runs/<run_id>/feeder/ and run the evaluation on its master file. An
+    invalid form gets 422 and an unusable upload 400, both before anything is saved or run; otherwise as
+    POST /api/evaluations."""
+    try:
+        request = EvaluationRequest.model_validate(json.loads(form))
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=400, detail=f"the form isn't valid JSON: {e}") from e
+    except ValidationError as e:
+        raise RequestValidationError([{**err, "loc": ("body", *err["loc"])} for err in e.errors(include_url=False)])
+    if len(paths) != len(files):
+        raise HTTPException(status_code=400, detail=f"{len(files)} files but {len(paths)} paths in the upload")
+    if master not in paths:
+        raise HTTPException(status_code=400, detail=f"the master file {master!r} isn't in the uploaded folder")
+    if not master.lower().endswith(".dss"):
+        raise HTTPException(status_code=400, detail=f"the master file must be a .dss file, not {master!r}")
+    rel = _relative_paths(paths)
+
+    settings = load_settings()
+    run_id = new_run_id()
+    dest = Path(settings.runs_dir) / run_id / FEEDER_FOLDER
+    if not settings.allowed_roots or not _under(dest, settings.allowed_roots):
+        raise HTTPException(status_code=400, detail=(
+            f"uploaded feeders are saved in {Path(settings.runs_dir).as_posix()}, which is outside FLOW_ALLOWED_ROOTS "
+            f"({settings.allowed_roots}), so the grid tool couldn't read them: add that folder to FLOW_ALLOWED_ROOTS"))
+    await asyncio.to_thread(_save_feeder, files, rel, dest)
+    model_file = (dest / rel[paths.index(master)]).as_posix()
+    log.info("evaluation %s: feeder folder saved (%d files), master %s", run_id, len(files), model_file)
+    return await _run(request.model_copy(update={"model_file": model_file}), standin, settings, run_id)
 
 
 app.mount(
