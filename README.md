@@ -64,7 +64,7 @@ An agentic tool that evaluates one EV charging site: it checks whether the local
 | `agent1/run.py` | The command-line entry point: `python -m agent1.run ...` (see "Evaluating a site") |
 | `agent1/recheck.py` | `python -m agent1.recheck <run_id> [--standin]`: reruns Agents 4, 5 and 6 on a saved run's `GridResult` (prompt tuning, cents) |
 | `agent1/testing/` | Offline tests for the Orchestrator's parts, every route through the graph, and the entry point; `standins.py` holds the stand-in agents (incl. `--standin`) |
-| `back_end/main.py` | The HTTP API (FastAPI): `POST /api/evaluations`, and it serves the web form |
+| `back_end/main.py` | The HTTP API (FastAPI): `POST /api/evaluations`, `POST /api/evaluations/upload` (with a feeder folder), and it serves the web form |
 | `front_end/` | The web form: `index.html`, `script.js`, `styles.css` |
 | `back_end/test_main.py` | The API's offline tests (fake and scripted agents, no cost) |
 
@@ -120,10 +120,12 @@ Exit code: 0 completed, 2 stopped (no verdict, on purpose), 1 failed. Only three
 ## The web form and HTTP API
 From the repository root with the project's `.venv` active, start the app, then open `http://127.0.0.1:8000/`:
 ```
-python -m uvicorn back_end.main:app
+to start the app run 'python -m uvicorn back_end.main:app' in the terminal
 ```
 
-The form takes the bus (any name, e.g. `60` or `150r`), the station type, ports and kW per port, and under **More options** the simultaneity, a feeder file (default: `FLOW_DEFAULT_MODEL_FILE`) and the load levels (`standard` runs three studies). **Test mode** uses the free scripted stand-ins (like `--standin`); its results are labelled "Test mode: scripted results, not a real study". A real study calls the LLMs and costs money; the page shows the actual cost after each run (from `FLOW_LLM_PRICES`).
+The form needs a **feeder folder** (uploaded; then choose its master `.dss` from the list), the bus (any name, e.g. `60` or `150r`), the station type, ports and kW per port, and under **More options** the simultaneity and the load levels (`standard` runs three studies). **Test mode** uses the free scripted stand-ins (like `--standin`); its results are labelled "Test mode: scripted results, not a real study". A real study calls the LLMs and costs money; the page shows the actual cost after each run (from `FLOW_LLM_PRICES`).
+
+`POST /api/evaluations/upload` is the form's route: multipart with `form` (the `EvaluationRequest` as JSON), `master`, `paths` and `files`. It saves the folder in `runs/<run_id>/feeder/` and runs on the chosen master, so the runs folder must be inside `FLOW_ALLOWED_ROOTS` (checked before saving; an unusable upload answers 400). Otherwise it answers like the JSON route.
 
 `POST /api/evaluations` (add `?standin=true` for test mode) takes the form (`EvaluationRequest`) and answers when the run has finished. The answer holds each run's `FinalOutput` unchanged, its steps with token use and cost, and its run folder: one run, or one per load level with the summary line and the total cost.
 - Invalid forms answer 422 before anything runs. A run that stops normally (e.g. `phase_mismatch`) answers 200 with its stop reason. An error during the run answers 500 with its message, run ID and run folder.

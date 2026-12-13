@@ -184,3 +184,96 @@ def test_the_form_lists_the_review_notices():
     assert "not_reviewed" not in script
     for notice in ("review_flagged_issue", "review_unavailable"):
         assert f'{notice}: "{NOTICE_TEXT[notice]}"' in script
+
+
+# --------------------------------------------------------------------------
+# The uploaded feeder folder (POST /api/evaluations/upload)
+# --------------------------------------------------------------------------
+
+FEEDER = {"123Bus/IEEE123Master.dss": b"Redirect sub/lines.dss\n", "123Bus/sub/lines.dss": b"! lines\n"}
+
+
+def upload(form=FORM, master="123Bus/IEEE123Master.dss", feeder=FEEDER, standin=False):
+    import json
+    files = [("files", (path.rsplit("/", 1)[-1], content)) for path, content in feeder.items()]
+    data = {"form": json.dumps(form), "master": master, "paths": list(feeder)}
+    return TestClient(api.app).post("/api/evaluations/upload" + ("?standin=true" if standin else ""),
+                                    data=data, files=files)
+
+
+@pytest.fixture
+def upload_settings(settings):
+    settings.allowed_roots = [str(settings.runs_dir)]
+    return settings
+
+
+def test_an_uploaded_feeder_is_saved_with_its_run_and_studied(upload_settings, monkeypatch):
+    seen = {}
+
+    async def fake_run_evaluation(form, *, settings, agents, run_id):
+        seen.update(form=form, run_id=run_id)
+        return SimpleNamespace(final_output=stopped(run_id), history=history())
+
+    monkeypatch.setattr(api, "run_evaluation", fake_run_evaluation)
+    response = upload()
+    assert response.status_code == 200
+    feeder = upload_settings.runs_dir / seen["run_id"] / "feeder"          # the folder's own name is dropped
+    assert (feeder / "IEEE123Master.dss").read_bytes() == FEEDER["123Bus/IEEE123Master.dss"]
+    assert (feeder / "sub" / "lines.dss").read_bytes() == FEEDER["123Bus/sub/lines.dss"]
+    assert seen["form"].model_file == (feeder / "IEEE123Master.dss").as_posix()
+    assert response.json()["run_id"] == seen["run_id"]
+
+
+def test_a_form_model_file_is_replaced_by_the_upload(upload_settings, monkeypatch):
+    seen = {}
+
+    async def fake_run_evaluation(form, *, settings, agents, run_id):
+        seen["model_file"] = form.model_file
+        return SimpleNamespace(final_output=stopped(run_id), history=history())
+
+    monkeypatch.setattr(api, "run_evaluation", fake_run_evaluation)
+    assert upload({**FORM, "model_file": "C:/elsewhere/Other.dss"}).status_code == 200
+    assert seen["model_file"].endswith("/feeder/IEEE123Master.dss")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"master": "123Bus/missing.dss"},                                         # not in the folder
+    {"master": "123Bus/notes.txt", "feeder": {**FEEDER, "123Bus/notes.txt": b""}},   # not a .dss
+    {"feeder": {**FEEDER, "123Bus/../escape.dss": b""}},                      # path escape
+    {"feeder": {**FEEDER, "C:/abs.dss": b""}},                                # drive path
+])
+def test_unusable_uploads_answer_400_and_save_nothing(kwargs, upload_settings, monkeypatch):
+    async def unexpected(*a, **kw):
+        raise AssertionError("an unusable upload must not start an evaluation")
+
+    monkeypatch.setattr(api, "run_evaluation", unexpected)
+    assert upload(**kwargs).status_code == 400
+    assert not upload_settings.runs_dir.exists()
+
+
+def test_an_upload_outside_the_allowed_roots_is_refused_before_saving(settings, monkeypatch):
+    async def unexpected(*a, **kw):
+        raise AssertionError("must not run")
+
+    monkeypatch.setattr(api, "run_evaluation", unexpected)
+    settings.allowed_roots = ["C:/somewhere/else"]
+    response = upload()
+    assert response.status_code == 400 and "FLOW_ALLOWED_ROOTS" in response.json()["detail"]
+    assert not settings.runs_dir.exists()
+
+
+def test_an_invalid_form_with_an_upload_gets_422(upload_settings, monkeypatch):
+    async def unexpected(*a, **kw):
+        raise AssertionError("must not run")
+
+    monkeypatch.setattr(api, "run_evaluation", unexpected)
+    response = upload({"station_profile": FORM["station_profile"]})            # no bus
+    assert response.status_code == 422 and response.json()["detail"][0]["loc"][:2] == ["body", "bus"]
+    assert not upload_settings.runs_dir.exists()
+
+
+def test_the_form_requires_a_feeder_folder_and_a_master_file():
+    page = TestClient(api.app).get("/").text
+    assert 'id="feeder_folder"' in page and "webkitdirectory" in page and 'id="master_file"' in page
+    assert 'id="model_file"' not in page
+    assert "/api/evaluations/upload" in TestClient(api.app).get("/script.js").text

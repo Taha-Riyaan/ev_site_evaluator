@@ -218,6 +218,10 @@ select {
   transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
+input[type="file"] {
+  padding: 18px;
+}
+
 input::placeholder {
   color: #a0aaa2;
 }
