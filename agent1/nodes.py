@@ -11,7 +11,11 @@ callback, without changing any agent.
 Several stations in sequence (stage 1, 2026-12-15): `sequence_check` runs Agent 3's up-front check (code, no LLM)
 after the intake; each step is Agent 3 then Agent 4 for the step's station (folders runs/<run_id>/step_NN/...);
 `step_end` records a completed step, checks it against the previous one, resets the step's limits and starts the
-next step, or ends the run. History entries inside a step carry `site_step`.
+next step. History entries inside a step carry `site_step`.
+Stage 2 (2026-12-15): after the last step, `step_end` builds the sequence result (original vs final), applies the
+combined losses rule (an inconsistency stops the run with grid_study_failed), resets the counters and sends the run
+to Agent 5 (R-SEQ-COMPLETE). Agents 5 and 6 then read the sequence (`_interpret_request`, `_review_request`) and give
+one verdict on it, under their usual rules; the bounded LLM after them may only rerun Agent 5 or stop.
 """
 
 from __future__ import annotations
@@ -29,17 +33,16 @@ from agent1.escalation import (
     guidance_for, guidance_numbers_not_in_input, note_numbers_not_in_run, review_guidance, rule_assignment,
 )
 from agent1.final_output import (
-    build_final_output, connection_summary, describe_failure, sequence_connection_summary, sequence_output,
-    sequence_stop_output,
+    build_final_output, connection_summary, describe_failure, sequence_connection_summary, sequence_stop_output,
 )
 from agent1.intake import charger_spec, grid_request, intake
 from agent1.limits import count_move
-from agent1.models import HistoryEntry, ModelTokens
+from agent1.models import Counters, HistoryEntry, ModelTokens
 from agent1.rounding import round_sentences
 from agent1.routing import lookup, route_text
 from agent1.sequence import (
-    CHECK_FOLDER, SEQUENCE_FOLDER, combined_counts, sequence_result, snapshot_differences, step_agent_dir,
-    step_record, steps_record, write_json, write_step_files,
+    CHECK_FOLDER, SEQUENCE_FOLDER, combined_counts, combined_losses, sequence_result, snapshot_differences,
+    step_agent_dir, step_checks, step_record, steps_record, write_json, write_step_files,
 )
 from agent1.settings import Agent1Settings
 from agent3.models import GridRequest, PriorStation
@@ -270,10 +273,22 @@ class Nodes:
 
     # ------------------------------------------------------------------ Agent 5
 
+    @staticmethod
+    def _study_fields(state: RunState) -> dict:
+        """What Agents 5 and 6 study: one station's slots, or (stage 2) the completed sequence."""
+        if state.sequence_result is not None:
+            return {"sequence_result": state.sequence_result, "step_checks": step_checks(state.steps),
+                    "station_profiles": [e.station_profile for e in state.request.stations]}
+        return {"grid_result": state.grid_result, "check_result": state.check_result,
+                "station_profile": state.station_profile}
+
     def _interpret_request(self, state: RunState) -> InterpretRequest:
-        return InterpretRequest(run_id=state.run_id, grid_result=state.grid_result, check_result=state.check_result,
-                                station_profile=state.station_profile, guidance=state.agent5_guidance,
+        return InterpretRequest(run_id=state.run_id, **self._study_fields(state), guidance=state.agent5_guidance,
                                 llm_model=state.agent5_model)
+
+    def _review_request(self, state: RunState) -> ReviewRequest:
+        return ReviewRequest(run_id=state.run_id, interpretation=state.interpretation, **self._study_fields(state),
+                             review_pass=state.review_pass)
 
     async def agent5(self, state: RunState) -> dict:
         started = _now()
@@ -304,9 +319,7 @@ class Nodes:
         pass-1 response; on pass 2 -> the final output with Agent 5's reply and a notice."""
         started = _now()
         attempt, attempts = self._attempt(state, "agent6")
-        request = ReviewRequest(run_id=state.run_id, interpretation=state.interpretation, grid_result=state.grid_result,
-                                check_result=state.check_result, station_profile=state.station_profile,
-                                review_pass=state.review_pass)
+        request = self._review_request(state)
         with token_usage() as usage:
             rr = await self.agents.agent6(request, runs_root=self.settings.runs_dir, attempt=attempt)
         detail = rr.issue.reason if rr.issue else rr.failure_type
@@ -387,6 +400,9 @@ class Nodes:
         ran = pending.agent
         earlier = AGENT_ORDER[:AGENT_ORDER.index(ran)] if ran in AGENT_ORDER else ()
         allowed = ([f"rerun_{ran}"] if ran in AGENT_ORDER else []) + [f"back_to_{a}" for a in earlier] + ["stop"]
+        if state.sequence_result is not None and ran in ("agent5", "agent6"):
+            # a completed sequence: going back to Agent 3 or 4 would mean redoing a step (stage 2)
+            allowed = ["rerun_agent5", "stop"]
         schema = choice_schema(allowed)
         question = RouteQuestion(agent=ran, outcome=pending.outcome, detail=pending.detail, allowed_actions=allowed,
                                  history=[f"{e.step}. {e.agent} (attempt {e.attempt}): {e.outcome}; {e.route}"
@@ -418,8 +434,9 @@ class Nodes:
                 # Guardrail 2: an LLM-written note may not add numbers. A rejected note means a rerun without one.
                 moves["agent5_guidance"] = None
                 if choice.note:
-                    invented = note_numbers_not_in_run(choice.note, state.interpretation.failure
-                                                       if state.interpretation else None, state.grid_result)
+                    invented = note_numbers_not_in_run(
+                        choice.note, state.interpretation.failure if state.interpretation else None,
+                        None if state.sequence_result is not None else state.grid_result, state.sequence_result)
                     if invented:
                         route += f"; note rejected (numbers not in the run: {', '.join(map(str, invented))}), " \
                                  "rerun without guidance"
@@ -456,8 +473,7 @@ class Nodes:
         if k == 1:
             updates["first_grid_result"] = gr
         if k == len(entries):
-            route = f"-> end (step {k} of {len(entries)} was the last)"
-            updates["next_node"] = "finish"
+            return self._sequence_complete(state, started, record, updates, consistent)
         else:
             # the next step: its own limits, attempts and slots (the counters are per step)
             route = f"-> agent3 (step {k + 1} of {len(entries)}; limits reset)"
@@ -468,11 +484,38 @@ class Nodes:
         return {**updates, "history": state.history + [
             self._entry(state, "orchestrator", 1, started, "step_done", route, note=note)]}
 
+    def _sequence_complete(self, state: RunState, started: datetime, record, updates: dict,
+                           consistent: Optional[bool]) -> dict:
+        """The last step passed (stage 2): build the sequence result (original vs final) and write it; if losses fell
+        from original to final with no tap or capacitor change, the combined result is inconsistent: stop with
+        grid_study_failed. Otherwise reset the counters (Agents 5 and 6 get the normal limits, once) and go to Agent 5
+        (R-SEQ-COMPLETE)."""
+        k, entries, gr = state.current_step, state.request.stations, state.grid_result
+        records = state.steps + [record]
+        folder = Path(self.settings.runs_dir) / state.run_id
+        first = updates.get("first_grid_result", state.first_grid_result)
+        result = sequence_result(state.run_id, folder, entries, records, first, gr, gr.request.limits)
+        write_json(folder / SEQUENCE_FOLDER / "sequence_result.json", result)
+        updates["sequence_result"] = result
+        notes = ["consistency check passed"] if consistent else []
+        _, inconsistent = combined_losses(result.original, result.final, result.comparison)
+        if inconsistent:
+            route = "stop: grid_study_failed (combined comparison: original vs final)"
+            updates.update(stop=StopInfo(stop_reason="grid_study_failed", context={"detail": inconsistent}),
+                           next_node="finish")
+            notes.append(inconsistent)
+        else:
+            rule = lookup("orchestrator", "step_done", last_step=True)
+            route = (f"{route_text(rule)}; step {k} of {len(entries)} was the last: sequence result built, "
+                     "limits reset")
+            updates.update(next_node=rule.target, current_step=None, counters=Counters(), attempts={})
+        return {**updates, "history": state.history + [
+            self._entry(state, "orchestrator", 1, started, "step_done", route, note="; ".join(notes) or None)]}
+
     # ------------------------------------------------------------------ the end of the run
 
     async def finish(self, state: RunState) -> dict:
-        if state.request is not None and state.request.is_sequence and (
-                state.current_step is not None or state.precheck_stop_station is not None):
+        if state.in_sequence:
             return self._finish_sequence(state)
         stop = state.stop
         answer = delivered_answer(state)
@@ -493,22 +536,35 @@ class Nodes:
         return {"final_output": out, "next_node": None}
 
     def _finish_sequence(self, state: RunState) -> dict:
-        """The end of a sequence: steps.json always; after the last step, the sequence result and a facts-only
-        final output (no interpretation, no verdict); after a stop, the stop envelope with the failed step."""
+        """The end of a sequence: steps.json always. Every step passed (stage 2): the answer as for one station
+        (Agent 5's reviewed response, a rule-assigned verdict, or a stop after Agent 5 or 6, or the combined result's
+        inconsistency), with the steps' summary line, one connection line per station, and needs_review if any step
+        set it. A stop at a step or in the up-front check: the stop envelope with the failed step (stage 1)."""
         stop = state.stop
         entries = state.request.stations
         records = state.steps
         folder = Path(self.settings.runs_dir) / state.run_id
         needs_review = any(r.needs_review for r in records)
         plans = [(r.step, r.connection) for r in records]
-        if stop is None:  # every step completed
-            result = sequence_result(state.run_id, folder, entries, records, state.first_grid_result,
-                                     state.grid_result, state.grid_result.request.limits)
-            write_json(folder / SEQUENCE_FOLDER / "sequence_result.json", result)
-            record = steps_record(state.run_id, records, combined_counts(result.comparison))
-            out = sequence_output(run_id=state.run_id, steps=len(state.history), needs_review=needs_review,
-                                  extra_notices=tuple(state.intake_notices), steps_summary=record["summary"],
-                                  connection_summary=sequence_connection_summary(plans))
+        if state.sequence_result is not None:   # every step passed
+            combined_stop = stop is not None and state.current_step is not None   # stopped at the end of the last step
+            if combined_stop:
+                failed = {"combined": True, "stop_reason": stop.stop_reason}
+                record = steps_record(state.run_id, records, None, failed)
+            else:
+                record = steps_record(state.run_id, records, combined_counts(state.sequence_result.comparison))
+            answer = delivered_answer(state)
+            if stop is None and answer is not None and answer.status == "ok":
+                answer, _ = round_sentences(answer, self._interpret_request(state))
+            out = build_final_output(
+                run_id=state.run_id, steps=len(state.history), interpretation=answer, assignment=state.assignment,
+                extra_notices=state.intake_notices, connection_summary=sequence_connection_summary(plans),
+                review_notice=state.review_notice, needs_review=needs_review, steps_summary=record["summary"],
+                stop_reason=stop.stop_reason if stop else None, **(stop.context if stop else {}))
+            if combined_stop:
+                out = out.model_copy(update={"user_message": (
+                    f"All {len(entries)} steps passed, but the original feeder and the feeder with every station "
+                    "don't compare consistently. " + out.user_message + " The steps' results are in the run folder.")})
         else:
             before = state.precheck_stop_station is not None
             k = state.precheck_stop_station if before else state.current_step

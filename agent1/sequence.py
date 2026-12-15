@@ -11,7 +11,11 @@ already in the baseline) then Agent 4, under the existing routing table. The gra
   step's with-station result), with `first_step` on every new, made_worse and resolved row.
 Folders: runs/<run_id>/step_NN/agent3/ and step_NN/agent4/ (two-digit step numbers; attempt_N/ inside for reruns),
 runs/<run_id>/sequence/ (the up-front check in sequence/check/, and sequence_result.json).
-Agents 5 and 6 don't run on a sequence in this stage: the final output has no interpretation and no verdict.
+
+Stage 2 (2026-12-15): after the last step the sequence result also holds the request's limits and the caveats (every
+step's, exact duplicates merged, each with its steps: `sequence_caveats`), and `combined_losses` applies Agent 3's
+losses rule to the original-vs-final comparison (a losses_decreased caveat, or an inconsistency that stops the run).
+`step_checks` gives Agents 5 and 6 each step's Agent 4 result. Agents 5 and 6 then give one verdict on the sequence.
 """
 
 from __future__ import annotations
@@ -23,11 +27,11 @@ from typing import Any, Optional
 from agent1.history import run_cost_detail, unique_notes
 from agent1.intake import intake_notices
 from agent1.models import (
-    AgentUsage, ChangedRow, HistoryEntry, SequenceComparison, SequenceResult, SequenceRow,
-    SequenceStation, StationEntry, StepComparison, StepRecord, StepRow,
+    AgentUsage, ChangedRow, HistoryEntry, SequenceCaveat, SequenceComparison, SequenceResult, SequenceRow,
+    SequenceStation, StationEntry, StepCheck, StepComparison, StepRecord, StepRow,
 )
 from agent3.compare import all_rows, build_comparison
-from agent3.models import GridResult, Limits, Snapshot
+from agent3.models import Comparison, GridResult, Limits, Snapshot
 from agent4.models import CheckResult
 from config import ModelPrice
 
@@ -116,7 +120,8 @@ def step_record(step: int, entry: StationEntry, gr: GridResult, cr: CheckResult,
         changed=changed_rows(gr), consistency_check_passed=consistent,
         grid_result_path=f"{step_folder(step)}/agent3/grid_result.json",
         check_result_path=f"{step_folder(step)}/agent4/check_result.json",
-        usage=step_usage(history, step, prices))
+        usage=step_usage(history, step, prices), caveats=list(gr.caveats),
+        power_factor=gr.request.charger.power_factor)
 
 
 def write_step_files(runs_root: Path, run_id: str, step: int, gr: GridResult, cr: CheckResult) -> None:
@@ -145,7 +150,8 @@ def step_row(r: StepRecord) -> StepRow:
                    total_kw=r.station_profile.total_kw, agent3_status=r.agent3_status,
                    agent4_outcome=r.agent4_outcome, warnings=len(r.warnings), needs_review=r.needs_review,
                    new=_total(counts, "new"), made_worse=_total(counts, "made_worse"),
-                   resolved=_total(counts, "resolved"), notices=list(r.notices), cost_usd=cost, cost_notes=notes)
+                   resolved=_total(counts, "resolved"), violation_counts=counts, notices=list(r.notices),
+                   cost_usd=cost, cost_notes=notes)
 
 
 def _counts_part(new: int, worse: int, resolved: int) -> str:
@@ -157,6 +163,9 @@ def summary_line(rows: list[StepRow], combined: Optional[dict], failed: Optional
     'resolved' is added to a part only when it isn't 0. A stopped sequence ends with the failed step
     ('step 3 (bus 76): stopped (blocked_by_checker)') and 'original vs final: not built'."""
     parts = [f"step {r.step} (bus {r.bus}): {_counts_part(r.new, r.made_worse, r.resolved)}" for r in rows]
+    if failed is not None and failed.get("combined"):   # stage 2: every step passed, the combined result didn't
+        parts.append(f"original vs final: stopped ({failed['stop_reason']})")
+        return "; ".join(parts)
     if failed is not None:
         where = "up-front check, station" if failed.get("before_steps") else "step"
         parts.append(f"{where} {failed['step']} (bus {failed['bus']}): stopped ({failed['stop_reason']})")
@@ -224,10 +233,56 @@ def _bus_v(table: Optional[dict], bus: Optional[str]) -> Optional[dict[str, floa
         return None
 
 
+def sequence_caveats(records: list[StepRecord]) -> list[SequenceCaveat]:
+    """Every step's caveats, in step order; an exact duplicate (same code, detail, source and note) is kept once,
+    with every step that carries it (e.g. placeholder_line_ratings, which every step carries)."""
+    return caveat_union([(r.step, r.caveats) for r in records])
+
+
+def caveat_union(steps: list[tuple[int, list]]) -> list[SequenceCaveat]:
+    """sequence_caveats on (step, caveats) pairs."""
+    out: dict[tuple, SequenceCaveat] = {}
+    for step, caveats in steps:
+        for c in caveats:
+            key = (c.code, c.detail, c.source, c.llm_note)
+            if key in out:
+                if step not in out[key].steps:
+                    out[key].steps.append(step)
+            else:
+                out[key] = SequenceCaveat(**c.model_dump(), steps=[step])
+    return list(out.values())
+
+
+def combined_losses(original: Snapshot, final: Snapshot, comparison: Comparison
+                    ) -> tuple[Optional[SequenceCaveat], Optional[str]]:
+    """Agent 3's losses rule on the combined comparison: when losses fell (or stayed the same) from original to final,
+    a tap or capacitor change in the comparison gives a losses_decreased caveat naming those changes (raised by code;
+    no steps); without one the combined result is inconsistent. Returns (caveat, inconsistency): at most one is set."""
+    if final.losses_kw > original.losses_kw:
+        return None, None
+    changed = [f"{r} tap {tc.baseline} -> {tc.with_charger}" for r, tc in comparison.tap_changes.items()]
+    changed += [f"{k} {v}" for k, v in comparison.capacitor_changes.items()]
+    if not changed:
+        return None, (f"losses fell or stayed the same from the original feeder ({original.losses_kw!r} kW) to the "
+                      f"feeder with every station ({final.losses_kw!r} kW) and no regulator tap or capacitor changed, "
+                      "so the combined result is inconsistent")
+    return SequenceCaveat(code="losses_decreased", source="code", steps=[],
+                          detail=(f"Losses fell or stayed the same with every station connected ({original.losses_kw!r} "
+                                  f"kW original, {final.losses_kw!r} kW with every station) while controls changed: "
+                                  f"{'; '.join(changed)}.")), None
+
+
+def step_checks(records: list[StepRecord]) -> list[StepCheck]:
+    """Each completed step's Agent 4 result, for Agents 5 and 6 (the rules read them)."""
+    return [StepCheck(step=r.step, bus=r.bus, outcome=r.agent4_outcome, warnings=list(r.warnings),
+                      needs_review=r.needs_review) for r in records]
+
+
 def sequence_result(run_id: str, run_folder: Path, entries: list[StationEntry], records: list[StepRecord],
                     first: GridResult, last: GridResult, limits: Limits) -> SequenceResult:
     """original = step 1's baseline, final = the last step's with-station result; the comparison is Agent 3's
-    comparison code on them, with the request's limits (the chosen-bus and building-bus deltas are left empty: the
+    comparison code on them, with the request's limits (stage 2: kept in the result, with every step's caveats and
+    the combined losses_decreased caveat, if any) (the chosen-bus and building-bus deltas are left empty: the
     two snapshots are at different stations' buses). Each station's bus voltages come from the LN voltage tables of
     step 1's baseline and the last step's with-station run (saved artifacts); a table that can't be read leaves
     them empty, with a note."""
@@ -262,12 +317,17 @@ def sequence_result(run_id: str, run_folder: Path, entries: list[StationEntry], 
         missing = [n for n, v in (("site bus (original)", site_o), ("site bus (final)", site_f),
                                   ("building bus (final)", bldg_f)) if v is None]
         stations.append(SequenceStation(
-            step=r.step, bus=r.bus, connection=plan, site_bus_v_pu_original=site_o, site_bus_v_pu_final=site_f,
+            step=r.step, bus=r.bus, connection=plan, power_factor=r.power_factor,
+            site_bus_v_pu_original=site_o, site_bus_v_pu_final=site_f,
             building_bus_v_pu_final=bldg_f,
             note=(f"not read ({', '.join(missing)}): the voltage table couldn't be read from the saved artifacts"
                   if missing else None)))
+    caveats = sequence_caveats(records)
+    losses_caveat, _ = combined_losses(original, final, comparison)   # the inconsistency: checked by the caller
+    if losses_caveat is not None:
+        caveats.append(losses_caveat)
     return SequenceResult(run_id=run_id, original=original, final=final, comparison=comparison, stations=stations,
-                          step_table=[step_row(r) for r in records])
+                          step_table=[step_row(r) for r in records], limits=limits, caveats=caveats)
 
 
 def write_json(path: Path, data: Any) -> None:

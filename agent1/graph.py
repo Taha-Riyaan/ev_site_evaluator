@@ -4,7 +4,8 @@
     plus: escalate (Agent 5's ladder), route_llm (the bounded LLM), reruns and back_to moves (including the
     review-driven Agent 5 rerun after Agent 6's first review)
 
-    intake -> sequence_check -> [agent3 -> agent4 -> step_end] x N -> finish     (several stations, stage 1)
+    intake -> sequence_check -> [agent3 -> agent4 -> step_end] x N -> agent5 -> agent6 -> finish
+                                                       (several stations; stage 2: one verdict on the sequence)
 
 Every node sets `next_node`; one conditional edge per node follows it. The run ID (Agent 3's format,
 <UTC stamp>_<6 hex>) is the checkpoint thread ID, so a run interrupted by a failure can resume with
@@ -58,6 +59,9 @@ _CHECKPOINT_CLASSES = [
     m1.SequenceResult, m1.SequenceComparison, m1.SequenceRow, m1.SequenceStation,
     m3.ConnectionPlan, m3.PlannedTransformer, m3.PlannedLoad, m3.PriorStation, m3.Snapshot, m3.ViolationRow,
     m3.TapChange, m4.CheckWarning,
+    # stage 2: the sequence result's caveats and limits, the step records' caveats
+    m1.SequenceCaveat, m1.StepCheck, m3.Caveat, m3.Limits, m3.VoltageViolation, m3.ThermalViolation,
+    m3.VoltageChange,
 ]
 CHECKPOINT_SERDE = JsonPlusSerializer(
     allowed_msgpack_modules=[(c.__module__, c.__name__) for c in _CHECKPOINT_CLASSES])

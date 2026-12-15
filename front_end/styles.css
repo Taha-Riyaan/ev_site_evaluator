@@ -178,6 +178,72 @@ details summary {
   min-height: 20px;
 }
 
+fieldset.plain,
+fieldset.mode {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+fieldset.mode {
+  margin-top: 18px;
+}
+
+fieldset.mode legend {
+  color: #34443a;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+fieldset.mode .checkbox {
+  margin-top: 10px;
+  font-weight: 400;
+}
+
+.station-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.station-row {
+  margin-top: 18px;
+  padding: 18px 22px 22px;
+  border: 1px solid #e1e8e1;
+  border-radius: 16px;
+  background: #fbfcfa;
+}
+
+.form-card p.station-title {
+  margin: 0;
+  color: #17241e;
+  font-weight: 650;
+}
+
+.station-row label input,
+.station-row label select {
+  margin-top: 8px;
+  font-weight: 400;
+}
+
+button.secondary {
+  min-height: 48px;
+  border: 1px solid #d8e1d9;
+  background: #fff;
+  color: #267343;
+}
+
+button.secondary:hover:enabled {
+  background: #eef4ef;
+}
+
+button.secondary:disabled {
+  background: #f5f7f4;
+  color: #a0aaa2;
+  cursor: not-allowed;
+}
+
 .form-card p.note {
   margin: 10px 0 0;
   font-size: 14px;

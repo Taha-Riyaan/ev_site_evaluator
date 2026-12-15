@@ -10,10 +10,12 @@ not_reviewed was removed with Agent 6); needs_review when Agent 4 set it; rule_a
 rule-assigned verdict; level2_power_above_208v from the intake (a warning: the run continued).
 connection_summary: one line from Agent 3's connection plan (where and how the station was connected).
 
-Several stations in sequence (stage 1, 2026-12-15): a completed sequence has no interpretation and no verdict
-(`sequence_output`: the notice sequence_facts_only, the steps' summary line, one connection line per station,
-'Step k: ...'); a stopped one (`sequence_stop_output`) is the usual stop envelope with failed_step, and its
-user_message names the step and bus and says where the earlier steps' results are.
+Several stations in sequence (stage 1 and 2, 2026-12-15): a completed sequence follows the same rules as one station
+(stage 2: one verdict on the whole set, from Agents 5 and 6), plus the steps' summary line and one connection line per
+station ('Step k: ...'); needs_review is set if any step's Agent 4 set it. A sequence stopped at a step
+(`sequence_stop_output`) is the usual stop envelope with failed_step, and its user_message names the step and bus and
+says where the earlier steps' results are. (Stage 1's facts-only output and its sequence_facts_only notice were
+removed in stage 2.)
 """
 
 from __future__ import annotations
@@ -88,8 +90,6 @@ NOTICE_TEXT: dict[str, str] = {
     "rule_assigned_verdict": "The verdict was assigned by the rules, not by the interpreter.",
     "level2_power_above_208v": (f"kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = "
                                 f"{LEVEL2_MAX_KW_PER_PORT_208V} kW). The study used the kW entered."),
-    "sequence_facts_only": ("The stations were studied in sequence and each step was checked, but no overall verdict "
-                            "was produced. See the step table and the comparison with the original grid."),
 }
 
 
@@ -153,15 +153,19 @@ def build_final_output(*, run_id: str, steps: int,
                        assignment: Optional[RuleAssignment] = None,
                        extra_notices: tuple = (), connection_summary: Optional[str] = None,
                        review_notice: Optional[str] = None,
-                       stop_reason: Optional[str] = None, **message_context) -> FinalOutput:
+                       stop_reason: Optional[str] = None, needs_review: Optional[bool] = None,
+                       steps_summary: Optional[str] = None, **message_context) -> FinalOutput:
     """The envelope for one run. Exactly one of: an ok interpretation, a rule assignment, or a stop reason.
     `interpretation` is the answer as the run delivers it (the reviewed one: agent1/nodes.py, delivered_answer, with
     the numbers in its sentences rounded by agent1/rounding.py).
     `extra_notices`: the intake's warnings; `connection_summary`: one line from Agent 3's connection plan;
-    `review_notice`: review_flagged_issue or review_unavailable, for an answer the review couldn't settle."""
-    needs_review = bool(check_result and check_result.needs_review)
+    `review_notice`: review_flagged_issue or review_unavailable, for an answer the review couldn't settle.
+    A sequence (stage 2): `needs_review` (any step's Agent 4) replaces the CheckResult's, and `steps_summary` is the
+    steps' summary line."""
+    if needs_review is None:
+        needs_review = bool(check_result and check_result.needs_review)
     common = dict(run_id=run_id, needs_review=needs_review, run_folder=f"{run_id}/", steps=steps,
-                  connection_summary=connection_summary)
+                  connection_summary=connection_summary, steps_summary=steps_summary)
     extra = tuple(extra_notices)
 
     if stop_reason is None and interpretation is not None and interpretation.status == "ok":
@@ -189,16 +193,6 @@ def sequence_connection_summary(plans: list[tuple[int, Optional[ConnectionPlan]]
     """One line per station, 'Step k: ...', for the stations that have a plan."""
     lines = [f"Step {k}: {plan_summary(p)}" for k, p in plans if p is not None]
     return "\n".join(lines) or None
-
-
-def sequence_output(*, run_id: str, steps: int, needs_review: bool, extra_notices: tuple = (),
-                    steps_summary: str, connection_summary: Optional[str]) -> FinalOutput:
-    """A completed sequence: no interpretation and no verdict; the notice sequence_facts_only (temporary, removed
-    in stage 2), needs_review if any step set it, the intake's warnings."""
-    return FinalOutput(run_id=run_id, run_status="completed", needs_review=needs_review,
-                       notices=notices(needs_review, False, ("sequence_facts_only", *extra_notices)),
-                       run_folder=f"{run_id}/", steps=steps, steps_summary=steps_summary,
-                       connection_summary=connection_summary)
 
 
 def sequence_stop_output(out: FinalOutput, *, step: int, bus: str, total: int, before_steps: bool,

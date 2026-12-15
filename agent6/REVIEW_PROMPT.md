@@ -2,7 +2,7 @@
 name: agent6-reviewer
 description: Agent 6 (Reviewer). Checks that the Interpreter's response is understandable to its reader and matches the data; approves it, edits named fields, or reports a major issue. Sent as the system prompt of a structured-output call.
 metadata:
-  version: 0.1.0
+  version: 0.2.0
 ---
 
 # Review the explanation of a grid study for one EV charging site
@@ -142,3 +142,14 @@ Had the same summary instead argued the bad verdict from violations that were al
 8. Standard engineering reference ranges (the Interpreter's reference tiers) are not invented facts: keep them when applied correctly.
 9. Keep every required statement's `must cover` items (apart from R-C1's check IDs).
 10. A major issue is rare, carries no edits, and its reason adds no new facts or numbers.
+
+<!-- several stations: start -->
+## Several stations
+
+This response is about a **sequence of stations** on one feeder, added one at a time in the order listed. The data holds `sequence_result` (the feeder before any station, `original`, against the feeder with every station, `final`; the step table; the caveats, each with its steps), `step_checks` and `station_profiles` instead of one station's results. The response gives **one** verdict on all the stations together, argued in RELATIVE from the comparison with the original grid.
+
+- **Per-step claims must match the step table.** A sentence saying which step added a problem (a step's own counts, a row's `first_step`, "step k (bus X)") must match `sequence_result.step_table`, `relative_facts.step_table` and the rows' `first_step`. A wrong step, bus or count is a factual slip: edit it. A sum or difference of step counts is a calculated number (item 4 of "What to edit").
+- **No per-station verdicts.** A sentence giving one station its own verdict (e.g. "step 2's station is fine on its own") is edited out (a `factual` edit), or removed if it is a whole point. If the argument for the verdict rests on per-station verdicts, it's a major issue.
+- **R-SEQ, and the per-station R-TX and R-LIM, keep every `must cover` item:** R-SEQ's points about the order; R-TX's step for each transformer; R-LIM's connection for each station, by step.
+- Everything else in this prompt applies unchanged.
+<!-- several stations: end -->

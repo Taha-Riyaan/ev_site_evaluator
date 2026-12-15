@@ -9,17 +9,21 @@
 Strict JSON-schema mode (Agent 5 contract §15): no free-form maps and no single-value `const`. Edit.new_value is
 plain text for every field: 'overall' / 'relative' for a section, 'true' / 'false' for in_summary, 'true' for
 remove. Code checks the value against the field (check 2), so no union type is needed in the schema.
+
+Several stations in sequence (stage 2, 2026-12-15): ReviewRequest takes the same optional sequence fields as Agent 5's
+InterpretRequest (sequence_result, step_checks, station_profiles) instead of the one-station fields.
 """
 
 from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
-from agent3.models import GridResult
+from agent3.models import GridResult, omit_when_empty
 from agent4.models import CheckResult
-from agent5.models import InterpretationResult
+from agent5.models import SEQUENCE_FIELDS, InterpretationResult, check_one_kind
+from sequence_models import SequenceResult, StepCheck
 from station import StationProfile
 
 __all__ = ["REVIEWER_VERSION", "ReviewRequest", "Edit", "MajorIssue", "ReviewSubmission", "ReviewResult"]
@@ -43,14 +47,38 @@ class ReviewRequest(_Strict):
 
     run_id: str = Field(description="The run this belongs to.")
     interpretation: InterpretationResult = Field(description="Agent 5's response to review. Its status must be 'ok'.")
-    grid_result: GridResult = Field(description="Agent 3's output: the data the text is checked against.")
-    check_result: CheckResult = Field(description="Agent 4's output: its warnings must be mentioned (R-C1).")
-    station_profile: StationProfile
+    grid_result: Optional[GridResult] = Field(
+        default=None, description="One station: Agent 3's output: the data the text is checked against.")
+    check_result: Optional[CheckResult] = Field(
+        default=None, description="One station: Agent 4's output: its warnings must be mentioned (R-C1).")
+    station_profile: Optional[StationProfile] = Field(default=None, description="One station: its profile.")
+    sequence_result: Optional[SequenceResult] = Field(
+        default=None, description="A sequence: the original grid against the grid with every station (as Agent 5 "
+                                  "received it). Not with the one-station fields.")
+    step_checks: list[StepCheck] = Field(default_factory=list, description="A sequence: each step's Agent 4 result.")
+    station_profiles: list[StationProfile] = Field(default_factory=list,
+                                                   description="A sequence: every station's profile, in step order.")
     review_pass: Literal[1, 2] = Field(
         description="1 on the first review; 2 when reviewing Agent 5's rerun after a major issue. On pass 2 a major "
                     "issue reroutes nothing.")
     llm_model: Optional[str] = Field(
         default=None, description="A model override for this call. Without it: AGENT6_LLM_MODEL, then FLOW_LLM_MODEL.")
+
+    @model_validator(mode="after")
+    def _one_kind(self) -> "ReviewRequest":
+        check_one_kind(self)
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_sequence_fields(self, handler):
+        data = omit_when_empty(handler(self), SEQUENCE_FIELDS)
+        if self.sequence_result is not None:
+            data = {k: v for k, v in data.items() if k not in ("grid_result", "check_result", "station_profile")}
+        return data
+
+    @property
+    def is_sequence(self) -> bool:
+        return self.sequence_result is not None
 
 
 # --------------------------------------------------------------------------

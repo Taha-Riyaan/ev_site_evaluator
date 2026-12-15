@@ -9,6 +9,8 @@ is delivered (reviewed, the flagged pass-1 response, or Agent 5's reply after re
   '0.92, 0.93 or 0.94 pu': the unit applies to each). Each number must be a data value (or its magnitude), exactly
   or rounded: escalation.matches_data_rounded; one that isn't stays as written. pu -> at most 4 decimal places;
   %, kW and kvar -> at most 1. Shorter numbers aren't padded. The sign stays as written.
+- A sequence of stations (stage 2): the data values matched against include the SequenceResult's (agent5.checks
+  input_numbers reads the request's parts), and the templates are the sequence's.
 - Left alone: digits inside identifiers (agent names, rule and check IDs, element and node names: the same
   identifiers the number check skips), and a number written exactly as in code's own required-statement templates
   (e.g. R-TX's '5.75%' transformer impedance, a spec value).
@@ -23,6 +25,7 @@ from agent1.escalation import identifier_spans, input_names, matches_data_rounde
 from agent5.checks import input_numbers
 from agent5.models import InterpretationResult, InterpretRequest
 from rubric import evaluate_rules
+from study_view import from_request
 
 PLACES = {"pu": 4, "%": 1, "percent": 1, "kw": 1, "kvar": 1}
 _NUM = r"[-+]?\d+(?:\.\d+)?"
@@ -38,7 +41,7 @@ Change = tuple[str, str, str]   # (field, old, new)
 
 def template_numbers(request: InterpretRequest) -> set[str]:
     """Numbers (as written, with a unit after them or after their list) in code's required-statement templates."""
-    ev = evaluate_rules(request.grid_result, request.check_result, request.station_profile)
+    ev = evaluate_rules(from_request(request))   # a sequence: its own templates (stage 2)
     return {n.group(0) for s in ev.required_statements for m in _WITH_UNIT.finditer(s.template or "")
             for n in _ONE.finditer(m.group("nums"))}
 

@@ -4,6 +4,9 @@ POST /api/evaluations runs one evaluation (the whole pipeline, or every load lev
 and answers when it has finished, with the FinalOutput of each run, unchanged, plus its steps, token use and cost.
 ?standin=true uses the free scripted stand-ins (the CLI's --standin): plumbing only, not a real study.
 
+GET /api/form-settings gives the web form the settings it needs (2026-12-15: the most stations in a sequence,
+AGENT1_MAX_STATIONS); the intake still checks the number of stations on every run.
+
 POST /api/evaluations/upload is the web form's route: the same evaluation, on a feeder folder the user uploads
 (multipart). The folder is saved in runs/<run_id>/feeder/ and the chosen master .dss becomes the form's
 model_file, so every agent studies it. The runs folder must be inside FLOW_ALLOWED_ROOTS (the grid tool reads
@@ -136,6 +139,15 @@ def _levels_response(outcome: LevelsOutcome, settings: Agent1Settings, test_mode
 # --------------------------------------------------------------------------
 # The endpoint
 # --------------------------------------------------------------------------
+
+
+class FormSettings(_Strict):
+    max_stations: int = Field(description="The most stations in a sequence (AGENT1_MAX_STATIONS).")
+
+
+@app.get("/api/form-settings", response_model=FormSettings)
+async def form_settings():
+    return FormSettings(max_stations=load_settings().max_stations)
 
 
 def _evaluate(request: EvaluationRequest, run_id: str, settings: Agent1Settings,

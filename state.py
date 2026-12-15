@@ -12,6 +12,9 @@ why the run stopped, the guidance for an Agent 5 rerun); they are not agent outp
 Several stations in sequence (stage 1, 2026-12-15): the fields under "sequence" hold the up-front check's plans,
 the current step and the completed steps' records. Going back within a step clears only that step's slots
 (`cleared_after`), never `steps` or `sequence_plans`. All empty for a single station.
+Stage 2: after the last step, `sequence_result` holds the original-vs-final result Agents 5 and 6 read, and
+`current_step` is emptied (Agents 5 and 6 run outside any step). An Agent 5 rerun clears `review` as for one station,
+never `steps` or `sequence_result`.
 """
 
 from __future__ import annotations
@@ -22,7 +25,8 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent1.models import (
-    Counters, EvaluationRequest, FinalOutput, HistoryEntry, Notice, RuleAssignment, StepRecord, StopReason,
+    Counters, EvaluationRequest, FinalOutput, HistoryEntry, Notice, RuleAssignment, SequenceResult, StepRecord,
+    StopReason,
 )
 from agent3.models import ConnectionPlan, GridResult, Snapshot
 from agent4.models import CheckResult
@@ -117,6 +121,16 @@ class RunState(BaseModel):
         default=None, description="The station the up-front check stopped at (1-based), if it stopped.")
     steps_json: Optional[dict[str, Any]] = Field(default=None, description="What runs/<run_id>/steps.json holds "
                                                                            "(written when the run ends).")
+    sequence_result: Optional[SequenceResult] = Field(
+        default=None, description="Stage 2: after the last step, the original grid against the grid with every station "
+                                  "(also in runs/<run_id>/sequence/sequence_result.json). Agents 5 and 6 read it.")
+
+    @property
+    def in_sequence(self) -> bool:
+        """A sequence of stations that reached the up-front check (its final output is a sequence's)."""
+        return (self.request is not None and self.request.is_sequence
+                and (self.current_step is not None or self.precheck_stop_station is not None
+                     or self.sequence_result is not None))
 
 
 def cleared_after(target: str) -> dict[str, None]:

@@ -11,6 +11,10 @@
   contract §8, §10): the major issue's reason, or a template note when the review failed; a reason with a number
   that isn't in Agent 5's input, even rounded or with its sign dropped, is dropped (guardrail 2), and Agent 5 reruns without guidance.
   Digits inside agent names, rule and check IDs, and element names don't count as numbers.
+
+Several stations in sequence (stage 2, 2026-12-15): every function reads Agent 5's input through the study view
+(study_view.py), so on a sequence the rules are the combined comparison's and the numbers and names accepted include
+the SequenceResult's (the step table and step numbers too), the step checks' and the station profiles'.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from agent5.checks import _walk_numbers, check_submission, input_elements, input
 from agent5.models import FailureReport, InterpretationResult, InterpretationSubmission, InterpretRequest
 from agent6.models import ReviewResult
 from rubric import VIOLATION_RULE_IDS, FiredRule, build_relative_facts, evaluate_rules, ruled_out_by
+from study_view import from_request, request_parts
 
 # The template note when Agent 6's first review failed on every attempt (Agent 6 contract §8)
 REVIEW_FAILED_GUIDANCE = ("Agent 6 could not produce a valid review of this response; write it again, clearly and "
@@ -45,7 +50,7 @@ def failed_check_codes(result: InterpretationResult, request: InterpretRequest) 
         sub = InterpretationSubmission.model_validate(last)
     except ValidationError:
         return ["schema"]
-    evaluation = evaluate_rules(request.grid_result, request.check_result, request.station_profile)
+    evaluation = evaluate_rules(from_request(request))
     return list(dict.fromkeys(p.split(" ", 1)[0] for p in check_submission(sub, evaluation, request)))
 
 
@@ -57,7 +62,7 @@ def guidance_for(result: InterpretationResult, request: InterpretRequest) -> Opt
     if not codes:
         return None
     last = result.failure.last_output or {}
-    evaluation = evaluate_rules(request.grid_result, request.check_result, request.station_profile)
+    evaluation = evaluate_rules(from_request(request))
     why = ruled_out_by(evaluation)
     notes: list[str] = []
     for code in codes:
@@ -93,16 +98,18 @@ def guidance_for(result: InterpretationResult, request: InterpretRequest) -> Opt
     return " ".join(notes) or None
 
 
-def note_numbers_not_in_run(note: str, failure: Optional[FailureReport], grid_result: Optional[GridResult]) -> list[float]:
+def note_numbers_not_in_run(note: str, failure: Optional[FailureReport], grid_result: Optional[GridResult],
+                            sequence_result: Any = None) -> list[float]:
     """Guardrail 2 for an LLM-written note (§2.5): the numbers in the note that appear neither in Agent 5's
-    failure report nor in the GridResult. Empty = the note may be passed to Agent 5.
+    failure report nor in the GridResult (a sequence: nor in the SequenceResult). Empty = the note may be passed to
+    Agent 5.
 
     Standalone numbers only, the same matching as Agent 5's check 4 (digits inside names like '150r.2'
     don't count). Exact equality, no tolerance."""
     in_note: set[float] = set()
     _walk_numbers(note, in_note)
     known: set[float] = set()
-    for part in (failure, grid_result):
+    for part in (failure, grid_result, sequence_result):
         if part is not None:
             _walk_numbers(part.model_dump(mode="json"), known)
     return sorted(x for x in in_note if x not in known)
@@ -161,10 +168,10 @@ def input_names(request: InterpretRequest) -> set[str]:
     (input_elements), plus every word with both a letter and a digit in the input's text and keys (e.g.
     sx2748781a.1, line.ln6291242-1, 150r.2). A dotted name also adds its parts that contain a letter
     (line.ln6291242-1 -> ln6291242-1; sx2748781a.1 -> sx2748781a), never a bare number."""
-    names = set(input_elements(request.grid_result))
+    view = from_request(request)
+    names = set(input_elements(view))
     texts: list[str] = []
-    for part in (request.grid_result, request.check_result, request.station_profile,
-                 build_relative_facts(request.grid_result)):
+    for part in (*request_parts(request), build_relative_facts(view)):
         _strings(part.model_dump(mode="json"), texts)
     for text in texts:
         for token in _TOKEN.findall(text):

@@ -18,12 +18,19 @@ of {name, value} items, not a map, so strict mode keeps it (a free-form map woul
 Service and output errors are told apart with `with_structured_output(..., include_raw=True)`:
 a reply that doesn't parse comes back as `parsing_error` instead of raising, so only a real
 failure of the call raises. Writes runs/<run_id>/agent5/transcript.jsonl (attempt_N/ on a rerun).
+
+Several stations in sequence (stage 2, 2026-12-15): the request holds a SequenceResult, the steps' Agent 4 results
+and every station's profile; code builds the study view (study_view.py) from them, so the rules, RelativeFacts and
+checks read the combined comparison. The system prompt's "Several stations" section (between the SEQUENCE_SECTION
+markers in INTERPRET_PROMPT.md) is sent only for a sequence; for one station it is removed, so the prompt is as
+before.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -35,8 +42,19 @@ from agent5.models import (
 )
 from agent5.settings import Agent5Settings, load_settings
 from rubric import RelativeFacts, RuleEvaluation, build_relative_facts, evaluate_rules, ruled_out_by
+from study_view import from_request
 
 PROMPT_PATH = Path(__file__).resolve().parent / "INTERPRET_PROMPT.md"
+
+# The prompt files' sequence-only section (Agents 5 and 6): sent only when the input is a sequence of stations.
+SEQUENCE_SECTION = re.compile(r"\n<!-- several stations: start -->\n(?P<body>.*?)<!-- several stations: end -->\n",
+                              re.DOTALL)
+
+
+def prompt_text(path: Path, sequence: bool) -> str:
+    """A prompt file as sent: with its sequence section (markers removed) for a sequence, without it otherwise."""
+    text = path.read_text(encoding="utf-8")
+    return SEQUENCE_SECTION.sub((lambda m: "\n" + m.group("body")) if sequence else "", text)
 
 
 def agent_dir(runs_root: Path, run_id: str, agent: str, attempt: int = 1) -> Path:
@@ -81,6 +99,11 @@ def statements_text(evaluation: RuleEvaluation) -> str:
 
 
 def input_data(request: InterpretRequest, relative_facts: RelativeFacts) -> dict:
+    if request.is_sequence:
+        return {"station_profiles": [sp.model_dump(mode="json") for sp in request.station_profiles],
+                "sequence_result": request.sequence_result.model_dump(mode="json"),
+                "step_checks": [c.model_dump(mode="json") for c in request.step_checks],
+                "relative_facts": relative_facts.model_dump(mode="json")}
     return {"station_profile": request.station_profile.model_dump(mode="json"),
             "grid_result": request.grid_result.model_dump(mode="json"),
             "check_result": request.check_result.model_dump(mode="json"),
@@ -137,11 +160,16 @@ async def run_interpreter(request: InterpretRequest, *, runs_root: Optional[Path
     """
     from langchain_core.messages import HumanMessage, SystemMessage
 
-    gr, cr = request.grid_result, request.check_result
-    if gr.status != "ok":
-        raise ValueError(f"Agent 5 only interprets an 'ok' GridResult; got status '{gr.status}'")
-    if cr.outcome not in ("proceed", "proceed_with_warnings"):
-        raise ValueError(f"Agent 5 only runs after Agent 4 says proceed or proceed_with_warnings; got '{cr.outcome}'")
+    if request.is_sequence:
+        late = [c.step for c in request.step_checks if c.outcome not in ("proceed", "proceed_with_warnings")]
+        if late:
+            raise ValueError(f"Agent 5 only runs on a sequence whose every step Agent 4 let through; not steps {late}")
+    else:
+        gr, cr = request.grid_result, request.check_result
+        if gr.status != "ok":
+            raise ValueError(f"Agent 5 only interprets an 'ok' GridResult; got status '{gr.status}'")
+        if cr.outcome not in ("proceed", "proceed_with_warnings"):
+            raise ValueError(f"Agent 5 only runs after Agent 4 says proceed or proceed_with_warnings; got '{cr.outcome}'")
     settings = settings or load_settings()
     model_name = request.llm_model or settings.llm_model
     model_label = getattr(llm, "model_label", None) or model_name  # stand-ins identify themselves
@@ -153,18 +181,21 @@ async def run_interpreter(request: InterpretRequest, *, runs_root: Optional[Path
             f.write(json.dumps({"kind": kind, "data": data}, default=str) + "\n")
             f.flush()
 
+        inputs = ("the sequence result, each step's Agent 4 result and the station profiles" if request.is_sequence
+                  else "read from the Agent 3 and Agent 4 slots")
         log("request", {"run_id": request.run_id, "attempt": attempt, "guidance": request.guidance,
-                        "llm_model": model_label, "inputs": "read from the Agent 3 and Agent 4 slots"})
-        evaluation = evaluate_rules(gr, cr, request.station_profile)
+                        "llm_model": model_label, "inputs": inputs})
+        view = from_request(request)
+        evaluation = evaluate_rules(view)
         log("rule_evaluation", evaluation.model_dump(mode="json"))
-        relative_facts = build_relative_facts(gr)
+        relative_facts = build_relative_facts(view)
         log("relative_facts", relative_facts.model_dump(mode="json"))
 
         common = dict(rules_applied=evaluation.fired_rules, allowed_verdicts=evaluation.allowed_verdicts,
                       allowed_confidence=evaluation.allowed_confidence, guidance_used=request.guidance,
                       llm_model=model_label, contract_version=CONTRACT_VERSION)
         schema = submission_model(evaluation.allowed_verdicts, evaluation.allowed_confidence)
-        base = [SystemMessage(content=PROMPT_PATH.read_text(encoding="utf-8")),
+        base = [SystemMessage(content=prompt_text(PROMPT_PATH, request.is_sequence)),
                 HumanMessage(content=first_message(request, evaluation, relative_facts))]
         messages = base
         errors: list[str] = []

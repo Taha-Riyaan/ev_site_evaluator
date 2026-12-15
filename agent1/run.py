@@ -10,8 +10,9 @@
     python -m agent1.run --resume 20261109T090000Z_1a2b3c
 
     # several stations in sequence (2 to AGENT1_MAX_STATIONS): a JSON list of {"bus", "station_profile"}, in step
-    # order; one feeder for all (--model-file, else FLOW_DEFAULT_MODEL_FILE). Agents 3 and 4 per step, no
-    # interpretation (Agents 5 and 6 don't run); prints the step table and the original-vs-final counts.
+    # order; one feeder for all (--model-file, else FLOW_DEFAULT_MODEL_FILE). Agents 3 and 4 per step, then Agents 5
+    # and 6 once on the whole sequence (one verdict); prints the verdict, the step table and the original-vs-final
+    # counts.
     python -m agent1.run --stations-file my_stations.json
 
     # load levels: 'standard' runs the whole pipeline three times, as modelled and with the
@@ -94,6 +95,28 @@ def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Sett
         out.append("Notices: " + ", ".join(final.notices))
         out += [_wrap(f"- {NOTICE_TEXT[n]}") for n in final.notices if n not in ("needs_review",
                                                                                   "rule_assigned_verdict")]
+    out += verdict_lines(final)
+    if final.needs_review:
+        out.append("\n!! The result checker flagged these numbers for review.")
+
+    prices = settings.llm_prices
+    out.append("\nSteps:")
+    out.append(f"  {'#':>2}  {'agent':<12} {'try':>3}  {'outcome':<26} {'in tok':>9} {'out tok':>8} {'cost':>9}  route")
+    for e in history:
+        tin = "-" if e.input_tokens is None else str(e.input_tokens)
+        tout = "-" if e.output_tokens is None else str(e.output_tokens)
+        out.append(f"  {e.step:>2}  {e.agent:<12} {e.attempt:>3}  {e.outcome[:26]:<26} {tin:>9} {tout:>8} "
+                   f"{_usd(step_cost(e, prices)):>9}  {e.route}")
+    total, notes = run_cost_detail(history, prices)
+    out.append(f"  Total cost: {_usd(total)}")
+    out += [f"  Cost note: {n}" for n in notes]
+    out.append(f"\nRun folder: {Path(settings.runs_dir) / final.run_folder}")
+    return "\n".join(out)
+
+
+def verdict_lines(final: FinalOutput) -> list[str]:
+    """The verdict block: Agent 5's reviewed answer, a rule-assigned verdict, or the stop and its message."""
+    out: list[str] = []
     ir = final.interpretation
     if final.verdict_source == "agent5":
         out.append(f"\nVerdict: {ir.verdict.upper()}   Confidence: {ir.confidence}")
@@ -125,28 +148,14 @@ def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Sett
     else:
         out.append(f"\nNo verdict ({final.stop_reason}).")
         out.append(_wrap(final.user_message))
-    if final.needs_review:
-        out.append("\n!! The result checker flagged these numbers for review.")
-
-    prices = settings.llm_prices
-    out.append("\nSteps:")
-    out.append(f"  {'#':>2}  {'agent':<12} {'try':>3}  {'outcome':<26} {'in tok':>9} {'out tok':>8} {'cost':>9}  route")
-    for e in history:
-        tin = "-" if e.input_tokens is None else str(e.input_tokens)
-        tout = "-" if e.output_tokens is None else str(e.output_tokens)
-        out.append(f"  {e.step:>2}  {e.agent:<12} {e.attempt:>3}  {e.outcome[:26]:<26} {tin:>9} {tout:>8} "
-                   f"{_usd(step_cost(e, prices)):>9}  {e.route}")
-    total, notes = run_cost_detail(history, prices)
-    out.append(f"  Total cost: {_usd(total)}")
-    out += [f"  Cost note: {n}" for n in notes]
-    out.append(f"\nRun folder: {Path(settings.runs_dir) / final.run_folder}")
-    return "\n".join(out)
+    return out
 
 
 def render_sequence(final: FinalOutput, history: list[HistoryEntry], steps: Optional[dict],
                     settings: Agent1Settings) -> str:
     """A sequence of stations: the status, each station's connection, the notices (the Level 2 warning names its
-    steps), the step table and the original-vs-final counts (or the stop), then the history with each entry's step."""
+    steps), the verdict block as for one station (stage 2), the step table and the original-vs-final counts (or the
+    stop), then the history with each entry's step."""
     out = [f"Run {final.run_id}: {final.run_status.upper()} (several stations in sequence)"]
     if final.connection_summary:
         out.append("Connections:")
@@ -160,6 +169,8 @@ def render_sequence(final: FinalOutput, history: list[HistoryEntry], steps: Opti
             named = [str(r["step"]) for r in rows if n in r.get("notices", [])]
             where = f"(step {', '.join(named)}) " if named else ""
             out.append(_wrap(f"- {where}{NOTICE_TEXT[n]}"))
+    if final.verdict_source is not None:   # stage 2: one verdict on the sequence, as for one station
+        out += verdict_lines(final)
     if rows:
         out.append("\nSteps:")
         out.append(f"  {'step':>4}  {'bus':<10} {'type':<18} {'kW':>8}  {'agent 3':<8} {'agent 4':<22} "
@@ -177,7 +188,7 @@ def render_sequence(final: FinalOutput, history: list[HistoryEntry], steps: Opti
     if steps:
         out.append(_wrap("Summary: " + steps["summary"], ""))
     if final.user_message:
-        out.append("")
+        out.append(f"\nNo verdict ({final.stop_reason}).")
         out.append(_wrap(final.user_message, ""))
     if final.needs_review:
         out.append("\n!! The result checker flagged a step's numbers for review.")
@@ -203,8 +214,7 @@ def render_sequence(final: FinalOutput, history: list[HistoryEntry], steps: Opti
 
 def render_state(state, settings: Agent1Settings) -> str:
     """A finished run in readable form: a sequence's own layout once it reached the up-front check, else render()."""
-    if state.request is not None and state.request.is_sequence and (
-            state.current_step is not None or state.precheck_stop_station is not None):
+    if state.in_sequence:
         return render_sequence(state.final_output, state.history, state.steps_json, settings)
     return render(state.final_output, state.history, settings)
 

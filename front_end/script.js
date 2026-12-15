@@ -1,19 +1,33 @@
 // The web form: builds the EvaluationRequest, calls POST /api/evaluations and shows the answer.
 // Everything from the server is inserted as text, never as HTML.
+// Several stations (2026-12-15): the stations are added one at a time in the order listed (2 to the server's
+// AGENT1_MAX_STATIONS, read from GET /api/form-settings); the answer is one verdict with a step table.
 
 const form = document.querySelector("form");
 const button = form.querySelector("button[type=submit]");
 const resultBox = document.querySelector("#result");
 const folderInput = document.querySelector("#feeder_folder");
 const masterSelect = document.querySelector("#master_file");
+const singleFields = document.querySelector("#single");
+const singleOptions = document.querySelector("#single_options");
+const severalFields = document.querySelector("#several");
+const stationList = document.querySelector("#station_list");
+const stationRow = document.querySelector("#station_row");
+const addStation = document.querySelector("#add_station");
+const stationLimit = document.querySelector("#station_limit");
+const loadLevels = document.querySelector("#load_levels");
+const loadLevelsNote = document.querySelector("#load_levels_note");
+const MIN_STATIONS = 2;
+let maxStations = null;  // the server's AGENT1_MAX_STATIONS
+
+const STATION_TYPES = { dc_fast: "DC fast", level2_commercial: "Level 2 commercial" };
 
 const NOTICES = {
   review_flagged_issue: "An automatic review found a problem with this explanation that could not be fixed. The verdict follows the rules, but check the explanation against the results.",
   review_unavailable: "The explanation could not be reviewed automatically.",
   needs_review: "The result checker flagged these numbers for review.",
   rule_assigned_verdict: "The verdict was assigned by the rules, not by the interpreter.",
-  level2_power_above_208v: "kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = 16.64 kW). "
-    + "The study used the kW entered.",
+  level2_power_above_208v: "kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = 16.64 kW). The study used the kW entered.",
 };
 
 function el(tag, className, ...children) {
@@ -35,7 +49,25 @@ function minutes(ms) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+function several() {
+  return form.querySelector("input[name=mode]:checked").value === "several";
+}
+
+function stationFrom(row) {
+  const value = (name) => row.querySelector(`[name=${name}]`).value.trim();
+  const profile = {
+    station_type: value("s_station_type"),
+    ports: Number(value("s_ports")),
+    kw_per_port: Number(value("s_kw_per_port")),
+  };
+  if (value("s_simultaneity")) profile.simultaneity = Number(value("s_simultaneity"));
+  return { bus: value("s_bus"), station_profile: profile };
+}
+
 function payloadFrom(data) {
+  if (several()) {
+    return { stations: [...stationList.children].map(stationFrom) };  // load levels: as modelled only
+  }
   const profile = {
     station_type: data.get("station_type"),
     ports: Number(data.get("ports")),
@@ -45,6 +77,53 @@ function payloadFrom(data) {
   if (simultaneity) profile.simultaneity = Number(simultaneity);
   return { bus: data.get("bus").trim(), station_profile: profile, load_levels: data.get("load_levels") };
 }
+
+// ---------------------------------------------------------------- one station or several
+
+function updateStations() {
+  const rows = [...stationList.children];
+  rows.forEach((row, i) => {
+    row.querySelector(".station-title").textContent = `Station ${i + 1} (step ${i + 1})`;
+    row.querySelector(".remove-station").disabled = rows.length <= MIN_STATIONS;
+  });
+  addStation.disabled = maxStations !== null && rows.length >= maxStations;
+  stationLimit.textContent = maxStations === null
+    ? `At least ${MIN_STATIONS} stations. The server checks the maximum when the form is sent.`
+    : `${MIN_STATIONS} to ${maxStations} stations. Each is studied with the earlier ones already connected.`;
+}
+
+function newStation() {
+  const row = stationRow.content.firstElementChild.cloneNode(true);
+  row.querySelector(".remove-station").addEventListener("click", () => {
+    row.remove();
+    updateStations();
+  });
+  stationList.append(row);
+  updateStations();
+}
+
+function showMode() {
+  const many = several();
+  singleFields.hidden = singleFields.disabled = many;
+  singleOptions.hidden = many;
+  for (const input of singleOptions.querySelectorAll("input")) input.disabled = many;
+  severalFields.hidden = severalFields.disabled = !many;
+  if (many) loadLevels.value = "as_modelled";
+  loadLevels.disabled = many;
+  loadLevelsNote.hidden = !many;
+}
+
+addStation.addEventListener("click", newStation);
+for (const radio of form.querySelectorAll("input[name=mode]")) radio.addEventListener("change", showMode);
+for (let i = 0; i < MIN_STATIONS; i += 1) newStation();
+showMode();
+fetch("/api/form-settings")
+  .then((response) => (response.ok ? response.json() : null))
+  .then((body) => {
+    if (body) maxStations = body.max_stations;
+  })
+  .catch(() => {})
+  .finally(updateStations);
 
 // ---------------------------------------------------------------- the feeder folder
 
@@ -113,7 +192,37 @@ function stepsTable(steps) {
   return el("div", "table-wrap", el("table", null, el("thead", null, head), el("tbody", null, ...rows)));
 }
 
-function runBlock(run) {
+function stationTable(rows) {
+  const head = el("tr", null, ...["Step", "Bus", "Station", "Result checker", "New", "Worse", "Resolved", "Cost"]
+    .map((h) => el("th", null, h)));
+  const body = rows.map((r) => el("tr", null,
+    el("td", null, String(r.step)), el("td", null, r.bus),
+    el("td", null, `${STATION_TYPES[r.station_type] ?? r.station_type}, ${r.total_kw} kW`),
+    el("td", null, r.agent4_outcome + (r.warnings ? ` (${r.warnings} warning(s))` : "")
+      + (r.needs_review ? ", flagged for review" : "")),
+    el("td", null, String(r.new)), el("td", null, String(r.made_worse)), el("td", null, String(r.resolved)),
+    el("td", null, usd(r.cost_usd))));
+  return el("div", "table-wrap", el("table", null, el("thead", null, head), el("tbody", null, ...body)));
+}
+
+function sequenceBlock(seq) {
+  const block = el("div", "sequence");
+  const failed = seq.failed_step;
+  if (failed && !failed.combined) {
+    const where = failed.before_steps ? `the up-front check, station ${failed.step}` : `step ${failed.step}`;
+    block.append(el("p", "warning", `The sequence stopped at ${where} (bus ${failed.bus}): ${failed.stop_reason}.`
+      + (seq.steps.length ? " The completed steps are below." : "")));
+  }
+  if (seq.steps.length) block.append(el("h4", null, "Stations, step by step"), stationTable(seq.steps));
+  const c = seq.combined;
+  block.append(el("p", null, c
+    ? `Original feeder vs all stations: ${c.new} new, ${c.made_worse} made worse, ${c.resolved} resolved`
+    : "Original feeder vs all stations: not built"));
+  block.append(el("p", "muted", `Summary: ${seq.summary}`));
+  return block;
+}
+
+function runBlock(run, seq) {
   const block = el("section", "run");
   if (run.level) block.append(el("h3", null, `Load level: ${run.level}`));
   if (run.error) {
@@ -126,8 +235,14 @@ function runBlock(run) {
     if (fo.notices.includes("level2_power_above_208v")) {
       block.append(el("p", "warning", NOTICES.level2_power_above_208v));
     }
-    if (fo.connection_summary) block.append(el("p", "muted", `Connection: ${fo.connection_summary}`));
+    if (fo.connection_summary && seq) {
+      block.append(el("p", "muted", "Connections:"),
+        el("ul", "muted", ...fo.connection_summary.split("\n").map((line) => el("li", null, line))));
+    } else if (fo.connection_summary) {
+      block.append(el("p", "muted", `Connection: ${fo.connection_summary}`));
+    }
     block.append(verdictBlock(fo));
+    if (seq) block.append(sequenceBlock(seq));
     const listed = fo.notices.filter((n) => n !== "level2_power_above_208v");  // shown as a warning above
     if (listed.length) {
       block.append(el("ul", "notices", ...listed.map((n) => el("li", null, NOTICES[n] ?? n))));
@@ -155,7 +270,7 @@ function render(response) {
   if (response.levels_summary) {
     resultBox.append(el("p", "status", `Load levels: ${response.levels_summary}`));
   }
-  resultBox.append(...response.runs.map(runBlock));
+  resultBox.append(...response.runs.map((run) => runBlock(run, response.steps)));
   if (response.runs.length > 1) {
     resultBox.append(el("p", "status", `Total cost, all levels: ${usd(response.total_cost_usd)}`));
     if (response.total_cost_notes && response.total_cost_notes.length) {

@@ -1,5 +1,7 @@
 """Offline tests for several stations in sequence (stage 1, 2026-12-15): the input, the up-front check's stop, the
 step loop (Agents 3 and 4 per step), the saved records and the CLI. Scripted agents: no LLM, no grid, no cost.
+Stage 2 (one verdict on the sequence: Agents 5 and 6 after the last step) is tested in test_sequence_verdict.py; the
+stage 1 tests here were updated where stage 2 changed the end of a completed sequence.
 The stand-in runs through the real PowerMCP server need AGENT3_TEST_FEEDER (the 123-bus).
 
     python -m pytest agent1/testing/test_sequence.py -q
@@ -162,8 +164,8 @@ def test_a_sequence_completes_step_by_step(buses, settings):
     grid = ScriptedGrid(*gr_chain(n))
     s = run(stations(*buses), settings, make_agents(grid))
     fo = s.final_output
-    assert (fo.run_status, fo.notices, fo.interpretation, fo.verdict_source) == (
-        "completed", ["sequence_facts_only"], None, None)
+    assert (fo.run_status, fo.notices, fo.verdict_source) == ("completed", [], "agent5")      # stage 2: a verdict
+    assert fo.interpretation is not None and fo.interpretation.status == "ok"
     assert [c["request"].bus for c in grid.calls] == list(buses)
     # step k's request: the earlier stations with their plans, and its own plan from the up-front check
     for k, call in enumerate(grid.calls, start=1):
@@ -174,8 +176,9 @@ def test_a_sequence_completes_step_by_step(buses, settings):
     expected = [(None, "orchestrator", 1, "ok"), (None, "agent3", 1, "ok")]
     for k in range(1, n + 1):
         expected += [(k, "agent3", 1, "ok"), (k, "agent4", 1, "proceed"), (k, "orchestrator", 1, "step_done")]
+    expected += [(None, "agent5", 1, "ok"), (None, "agent6", 1, "approved")]   # stage 2: once, after the last step
     assert steps(s) == expected
-    assert all(not any(a in e.agent for a in ("agent5", "agent6")) for e in s.history)   # never run on a sequence
+    assert s.history[-3].route.startswith("-> agent5 (R-SEQ-COMPLETE)")
     assert [r.consistency_check_passed for r in s.steps] == [None] + [True] * (n - 1)
     assert fo.connection_summary.splitlines()[1].startswith(f"Step 2: Bus {buses[1]} ")
     assert len(fo.connection_summary.splitlines()) == n
@@ -210,7 +213,8 @@ def test_limits_reset_for_each_step(settings):
         (2, "agent4", 2, "proceed")]
     # attempts are counted per step: step 2's rerun is attempt 2 in step 2's folder
     assert grid.calls[3]["run_dir"] == folder(settings, s) / "step_02" / "agent3" / "attempt_2"
-    assert s.counters.agent3_reruns == 1
+    # stage 2: the counters are reset again before Agent 5 (Agents 5 and 6 get the normal limits, once)
+    assert s.counters.model_dump() == {"agent3_reruns": 0, "agent5_reruns": 0, "reroutes": 0}
 
 
 def test_a_second_block_at_step_2_stops_the_sequence_and_keeps_step_1(settings):
@@ -363,6 +367,8 @@ def test_a_sequence_through_the_entry_point(settings, tmp_path, capsys):
     out = capsys.readouterr().out
     assert code == 0, out
     assert "Run 20261215T000000Z_cliseq: COMPLETED (several stations in sequence)" in out
+    assert "\nVerdict: " in out and "R-SEQ:" in out                    # stage 2: the verdict block first
+    assert out.index("\nVerdict: ") < out.index("\nSteps:") < out.index("Original feeder vs all stations")
     assert "Step 1: Bus 60 " in out and "Step 2: Bus 67 " in out
     assert "- (step 2) " in out
     assert "Original feeder vs all stations: 3 new, 5 made worse" in out

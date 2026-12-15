@@ -830,10 +830,11 @@ def test_prompt_states_the_placeholder_and_number_rules():
 
 
 def test_prompt_states_the_writing_standard():
-    """The standard Agent 6 enforces, in Agent 6's wording (v0.4.0, 2026-12-07)."""
+    """The standard Agent 6 enforces, in Agent 6's wording (v0.4.0, 2026-12-07; v0.5.0 added the several-stations
+    section, 2026-12-15)."""
     from agent5.runner import PROMPT_PATH
     text = PROMPT_PATH.read_text(encoding="utf-8")
-    assert "version: 0.4.0" in text
+    assert "version: 0.5.0" in text
     for phrase in ("## How the text is written", "technical reader with a low power-systems background",
                    "don't over-explain", "Details are fine and wanted",
                    "no rule, check or factor IDs in sentences", "they belong in `factor_id` only",

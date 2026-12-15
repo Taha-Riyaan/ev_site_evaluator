@@ -152,7 +152,8 @@ def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = No
                 agent4: Any = None, response_reviewer: Optional[ScriptedResponseReviewer] = None,
                 planner: Optional[ScriptedPlanner] = None) -> Agents:
     """`reviewer` is Agent 4's scripted LLM; `response_reviewer` is Agent 6's (approves every time by default);
-    `planner` is the up-front check of a sequence (plans every station by default)."""
+    `planner` is the up-front check of a sequence (plans every station by default). Without `interpreter`, Agent 5
+    answers with auto_answer() (never a real LLM: since stage 2 a completed sequence reaches Agent 5)."""
     reviewer = reviewer or ScriptedReviewer()
     response_reviewer = response_reviewer or ScriptedResponseReviewer()
 
@@ -162,7 +163,8 @@ def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = No
                                         attempt=attempt, run_dir=run_dir)
 
     async def run5(request, *, runs_root: Path, attempt: int):
-        return await run_interpreter(request, runs_root=runs_root, settings=load_agent5_settings(), llm=interpreter,
+        llm = interpreter or ScriptedInterpreter([auto_answer(request)], model_label="auto-standin")
+        return await run_interpreter(request, runs_root=runs_root, settings=load_agent5_settings(), llm=llm,
                                      attempt=attempt)
 
     async def run6(request, *, runs_root: Path, attempt: int):
@@ -176,30 +178,35 @@ def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = No
 def auto_answer(request) -> dict:
     """A valid Agent 5 answer for any case, built by code from the rules and the data (for free end-to-end
     runs). It is a plumbing stand-in, not an interpretation: the verdict is 'good' if allowed, else 'bad' when a
-    violation rule fired, else 'marginal'; the confidence is the highest allowed."""
+    violation rule fired, else 'marginal'; the confidence is the highest allowed. A sequence (stage 2) is answered
+    the same way from its study view (the combined comparison; the first station's bus as the fallback factor)."""
     from rubric import VIOLATION_RULE_IDS, build_relative_facts
-    gr = request.grid_result
-    ev = evaluate_rules(gr, request.check_result, request.station_profile)
-    relative = build_relative_facts(gr)
+    from study_view import from_request
+    view = from_request(request)
+    ev = evaluate_rules(view)
+    relative = build_relative_facts(view)
     fired = {f.rule_id for f in ev.fired_rules}
     verdict = "good" if "good" in ev.allowed_verdicts else ("bad" if fired & set(VIOLATION_RULE_IDS) else "marginal")
     limiting = None
     if verdict != "good":
-        rows = [r for r in gr.comparison.violation_table if r.label in ("new", "made_worse")]
+        rows = [r for r in view.comparison.violation_table if r.label in ("new", "made_worse")]
         if rows:
             r = rows[0]
             limiting = {"element": r.element, "kind": r.kind, "value": r.with_charger_value,
                         "description": f"The worst {r.label.replace('_', ' ')} {r.kind} (stand-in)."}
         else:
-            node, v = next(iter(gr.with_charger.charger_bus_v_pu.items()))
-            limiting = {"element": f"{gr.request.bus}.{node}", "kind": "other", "value": v,
+            station = view.stations[0]
+            bus_v = (station.site_bus_v_pu_final if view.is_sequence else view.with_station.charger_bus_v_pu) or {}
+            node, v = next(iter(bus_v.items()))
+            limiting = {"element": f"{station.bus}.{node}", "kind": "other", "value": v,
                         "description": "The charger bus (stand-in)."}
     return {
         "verdict": verdict, "confidence": ev.allowed_confidence[0],
         "summary": "OVERALL stand-in: the feeder is described with the charger connected.",
         "relative_summary": "RELATIVE stand-in: the verdict follows the changes from baseline shown in the relative facts.",
         "points": [{"kind": "reason", "section": "overall", "text": "With the charger, voltage stays between these values.",
-                    "values": [{"name": "v_min_pu", "value": gr.with_charger.v_min_pu}, {"name": "v_max_pu", "value": gr.with_charger.v_max_pu}],
+                    "values": [{"name": "v_min_pu", "value": view.with_station.v_min_pu},
+                               {"name": "v_max_pu", "value": view.with_station.v_max_pu}],
                     "in_summary": False},
                    {"kind": "context", "section": "relative", "text": "The feeder and losses changed from baseline.",
                     "values": [{"name": "delta_feeder_kw", "value": relative.delta_feeder_kw},

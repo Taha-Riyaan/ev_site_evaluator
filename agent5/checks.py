@@ -10,6 +10,11 @@ All problems are returned together, so they go back to the LLM in one message.
 7. a point's factor_id that names a verdict or confidence rule (V-..., C-...) names one that fired
    (added after the first live run, 2026-11-09: a point was tagged V-A1 when only C-1 had fired)
 8-10. two-section content and a relative limiting factor (also exposed for the future Reviewer)
+
+Several stations in sequence (stage 2, 2026-12-15): the checks read a study view (study_view.py). On a sequence,
+check 3 also accepts every station's site-bus and building-bus nodes, check 4 accepts any number in the sequence
+result (the step table and step numbers included), the step checks and the station profiles, and check 10 reads the
+combined comparison (original vs final). For one station everything is as before.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ from typing import Any
 from agent3.models import GridResult
 from agent5.models import InterpretationSubmission, InterpretRequest
 from rubric import RelativeFacts, RuleEvaluation, build_relative_facts, ruled_out_by
+from study_view import StudyView, as_view, from_request, request_parts
 
 # A standalone number written inside a string, e.g. the 400.0 in "All lines have norm amps 400.0 (min = max)."
 # Digits that are part of an identifier don't count: not the 150 or 2 in "150r.2", the 116 in "line.l116",
@@ -44,33 +50,44 @@ def _walk_numbers(node: Any, out: set[float]) -> None:
 
 
 def input_numbers(request: InterpretRequest, relative_facts: RelativeFacts | None = None) -> set[float]:
-    """Every number in the input, including code-built relative facts, using the same recursive walk."""
+    """Every number in the input, including code-built relative facts, using the same recursive walk. One station:
+    the GridResult, CheckResult and station profile; a sequence: the sequence result, the step checks and the
+    station profiles."""
     out: set[float] = set()
-    for part in (request.grid_result, request.check_result, request.station_profile):
+    for part in request_parts(request):
         _walk_numbers(part.model_dump(mode="json"), out)
     if relative_facts is None:
-        relative_facts = build_relative_facts(request.grid_result)
+        relative_facts = build_relative_facts(from_request(request))
     _walk_numbers(relative_facts.model_dump(mode="json"), out)
     return out
 
 
-def input_elements(gr: GridResult) -> set[str]:
+def input_elements(source: GridResult | StudyView) -> set[str]:
     """Names a limiting factor may point to: violation nodes and elements in either snapshot, the
     charger-bus nodes ('<bus>.<node>'), the building-bus nodes ('<building bus>.<node>'), the largest-drop node,
-    and regulator and capacitor names."""
+    and regulator and capacitor names. A sequence: every station's site-bus and building-bus nodes."""
+    v = as_view(source)
     out: set[str] = set()
-    for s in (gr.baseline, gr.with_charger):
+    for s in (v.baseline, v.with_station):
         if s is None:
             continue
-        out.update(v.node for v in s.voltage_violations)
+        out.update(x.node for x in s.voltage_violations)
         out.update(t.element for t in s.thermal_violations)
-        out.update(f"{gr.request.bus}.{n}" for n in s.charger_bus_v_pu)
-        if gr.run_facts.connection is not None:
-            out.update(f"{gr.run_facts.connection.building_bus}.{n}" for n in (s.building_bus_v_pu or {}))
+        if not v.is_sequence:
+            station = v.stations[0]
+            out.update(f"{station.bus}.{n}" for n in s.charger_bus_v_pu)
+            if station.connection is not None:
+                out.update(f"{station.building_bus}.{n}" for n in (s.building_bus_v_pu or {}))
         out.update(s.regulator_taps)
         out.update(s.capacitor_states)
-    if gr.comparison is not None and gr.comparison.largest_voltage_drop is not None:
-        out.add(gr.comparison.largest_voltage_drop.node)
+    if v.is_sequence:
+        for station in v.stations:
+            for values in (station.site_bus_v_pu_original, station.site_bus_v_pu_final):
+                out.update(f"{station.bus}.{n}" for n in (values or {}))
+            if station.building_bus is not None:
+                out.update(f"{station.building_bus}.{n}" for n in (station.building_bus_v_pu_final or {}))
+    if v.comparison is not None and v.comparison.largest_voltage_drop is not None:
+        out.add(v.comparison.largest_voltage_drop.node)
     return out
 
 
@@ -78,8 +95,10 @@ def _is_known(x: float, known: set[float]) -> bool:
     return not (isinstance(x, float) and math.isnan(x)) and x in known  # exact equality, no tolerance
 
 
-def check_two_section_requirements(sub: InterpretationSubmission, gr: GridResult) -> list[str]:
-    """Checks 8-10, available for Agent 6 to import and reuse independently."""
+def check_two_section_requirements(sub: InterpretationSubmission, source: GridResult | StudyView) -> list[str]:
+    """Checks 8-10, available for Agent 6 to import and reuse independently. A sequence: check 10 reads the combined
+    comparison (original vs final)."""
+    v = as_view(source)
     problems: list[str] = []
     if not sub.relative_summary.strip():
         problems.append("8 relative_summary is empty: explain what the charger changed and how it supports the verdict")
@@ -88,13 +107,13 @@ def check_two_section_requirements(sub: InterpretationSubmission, gr: GridResult
 
     factor = sub.limiting_factor
     if (sub.verdict in ("marginal", "bad") and factor is not None
-            and factor.element in input_elements(gr)):
+            and factor.element in input_elements(v)):
         controls = any(
             factor.element in snapshot.regulator_taps or factor.element in snapshot.capacitor_states
-            for snapshot in (gr.baseline, gr.with_charger)
+            for snapshot in (v.baseline, v.with_station)
             if snapshot is not None
         )
-        rows = [row for row in (gr.comparison.violation_table if gr.comparison is not None else [])
+        rows = [row for row in (v.comparison.violation_table if v.comparison is not None else [])
                 if row.element == factor.element]
         if not controls and not any(row.label in ("new", "made_worse") for row in rows):
             labels = ", ".join(sorted({row.label for row in rows})) or "no violation-table label"
@@ -110,6 +129,7 @@ def check_submission(sub: InterpretationSubmission, evaluation: RuleEvaluation,
     """Every problem with one submission, each a one-line message the LLM can act on. Empty = accepted."""
     problems: list[str] = []
     why = ruled_out_by(evaluation)
+    view = from_request(request)
 
     # 1. allowed sets
     for field, pick, allowed in (("verdict", sub.verdict, evaluation.allowed_verdicts),
@@ -123,7 +143,7 @@ def check_submission(sub: InterpretationSubmission, evaluation: RuleEvaluation,
         problems.append(f"2 verdict '{sub.verdict}' needs a limiting_factor: the main element driving it, with its value")
 
     # 3. the limiting factor points to real data
-    if sub.limiting_factor is not None and sub.limiting_factor.element not in input_elements(request.grid_result):
+    if sub.limiting_factor is not None and sub.limiting_factor.element not in input_elements(view):
         problems.append(f"3 limiting_factor.element '{sub.limiting_factor.element}' isn't in the input data: use a node or "
                         "element exactly as written in the violation lists, a charger-bus node ('<bus>.<node>'), a "
                         "building-bus node, the largest-drop node, or a regulator or capacitor name")
@@ -159,5 +179,5 @@ def check_submission(sub: InterpretationSubmission, evaluation: RuleEvaluation,
         if fid.upper().startswith(("V-", "C-")) and fid not in fired:
             problems.append(f"7 points[{i}].factor_id '{fid}' names a rule that didn't fire for this case (fired: "
                             f"{', '.join(fired) or 'none'}): use one of those, a factor (F-...), or leave it empty")
-    problems.extend(check_two_section_requirements(sub, request.grid_result))
+    problems.extend(check_two_section_requirements(sub, view))
     return problems

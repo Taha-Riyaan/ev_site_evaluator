@@ -147,6 +147,7 @@ ROWS = [
     ("orchestrator", "ok", dict(sequence=True), "R-INTAKE-SEQUENCE", "next_agent", "sequence_check", None),
     ("orchestrator", "ok", dict(sequence=False), "R-INTAKE-OK", "next_agent", "agent3", None),
     ("orchestrator", "invalid_input", dict(sequence=True), "R-INTAKE-INVALID", "stop", None, "invalid_input"),
+    ("orchestrator", "step_done", dict(last_step=True), "R-SEQ-COMPLETE", "next_agent", "agent5", None),   # stage 2
     ("agent4", "proceed", dict(sequence=True), "R-A4-PROCEED-STEP", "next_agent", "step_end", None),
     ("agent4", "proceed_with_warnings", dict(sequence=True), "R-A4-PROCEED-STEP", "next_agent", "step_end", None),
     ("agent4", "blocked", dict(sequence=True), "R-A4-BLOCKED", "back_to", "agent3", None),

@@ -16,6 +16,10 @@
 
 Structured output: `with_structured_output(ReviewSubmission, include_raw=True, method="json_schema")`, as Agent 5.
 Writes runs/<run_id>/agent6/transcript.jsonl (attempt_N/ for pass 2).
+
+Several stations in sequence (stage 2, 2026-12-15): the request carries the sequence fields Agent 5 received; code
+builds the same study view, so the rule evaluation, RelativeFacts and Agent 5's checks (run on an edited copy) read
+the combined comparison. The prompt's "Several stations" section is sent only for a sequence (as Agent 5's).
 """
 
 from __future__ import annotations
@@ -28,11 +32,12 @@ from typing import Any, Optional
 from pydantic import ValidationError
 
 from agent5.models import InterpretationResult, InterpretRequest
-from agent5.runner import _raw_output, _validation_problems, agent_dir, input_data
+from agent5.runner import _raw_output, _validation_problems, agent_dir, input_data, prompt_text
 from agent6.checks import check_review, field_value
 from agent6.models import REVIEWER_VERSION, ReviewRequest, ReviewResult, ReviewSubmission
 from agent6.settings import Agent6Settings, load_settings
 from rubric import RelativeFacts, RuleEvaluation, build_relative_facts, evaluate_rules
+from study_view import from_request
 
 PROMPT_PATH = Path(__file__).resolve().parent / "REVIEW_PROMPT.md"
 
@@ -88,6 +93,9 @@ def retry_message(attempt: int, max_attempts: int, problems: list[str], last_out
 
 def _interpret_request(request: ReviewRequest) -> InterpretRequest:
     """Agent 5's input, rebuilt from the review request (for Agent 5's data view and checks)."""
+    if request.is_sequence:
+        return InterpretRequest(run_id=request.run_id, sequence_result=request.sequence_result,
+                                step_checks=request.step_checks, station_profiles=request.station_profiles)
     return InterpretRequest(run_id=request.run_id, grid_result=request.grid_result,
                             check_result=request.check_result, station_profile=request.station_profile)
 
@@ -115,7 +123,7 @@ async def run_reviewer(request: ReviewRequest, *, runs_root: Optional[Path] = No
     original = request.interpretation
     if original.status != "ok":
         raise ValueError(f"Agent 6 only reviews an 'ok' InterpretationResult; got status '{original.status}'")
-    if request.grid_result.status != "ok":
+    if not request.is_sequence and request.grid_result.status != "ok":
         raise ValueError(f"Agent 6 needs an 'ok' GridResult; got status '{request.grid_result.status}'")
     settings = settings or load_settings()
     model_name = request.llm_model or settings.llm_model
@@ -128,18 +136,21 @@ async def run_reviewer(request: ReviewRequest, *, runs_root: Optional[Path] = No
             f.write(json.dumps({"kind": kind, "data": data}, default=str) + "\n")
             f.flush()
 
+        inputs = ("Agent 5's response (below), and the sequence result, the steps' Agent 4 results and the station "
+                  "profiles" if request.is_sequence
+                  else "Agent 5's response (below), and the Agent 3, Agent 4 and station-profile slots")
         log("request", {"run_id": request.run_id, "attempt": attempt, "review_pass": request.review_pass,
-                        "llm_model": model_label,
-                        "inputs": "Agent 5's response (below), and the Agent 3, Agent 4 and station-profile slots"})
+                        "llm_model": model_label, "inputs": inputs})
         log("agent5_response", original.model_dump(mode="json"))
         interpret_request = _interpret_request(request)
-        evaluation = evaluate_rules(request.grid_result, request.check_result, request.station_profile)
+        view = from_request(interpret_request)
+        evaluation = evaluate_rules(view)
         log("rule_evaluation", evaluation.model_dump(mode="json"))
-        relative_facts = build_relative_facts(request.grid_result)
+        relative_facts = build_relative_facts(view)
         log("relative_facts", relative_facts.model_dump(mode="json"))
 
         common = dict(review_pass=request.review_pass, llm_model=model_label, reviewer_version=REVIEWER_VERSION)
-        base = [SystemMessage(content=PROMPT_PATH.read_text(encoding="utf-8")),
+        base = [SystemMessage(content=prompt_text(PROMPT_PATH, request.is_sequence)),
                 HumanMessage(content=first_message(request, evaluation, relative_facts))]
         messages = base
         errors: list[str] = []

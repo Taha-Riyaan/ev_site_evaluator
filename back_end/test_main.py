@@ -192,8 +192,12 @@ def test_a_sequence_in_test_mode_returns_its_steps(settings, monkeypatch):
     assert response.status_code == 200, response.text
     body = response.json()
     fo = body["runs"][0]["final_output"]
-    assert body["test_mode"] is True and fo["run_status"] == "completed" and fo["notices"] == ["sequence_facts_only"]
+    assert body["test_mode"] is True and fo["run_status"] == "completed" and fo["notices"] == []
+    assert fo["verdict_source"] == "agent5" and fo["interpretation"]["status"] == "ok"      # stage 2: a verdict
     assert [r["step"] for r in body["steps"]["steps"]] == [1, 2] and body["steps"]["summary"] == fo["steps_summary"]
+    assert body["steps"]["combined"]["new"] == 3 and body["steps"]["failed_step"] is None
+    ids = [s["statement_id"] for s in fo["interpretation"]["required_statements"]]
+    assert "R-SEQ" in ids and len(fo["connection_summary"].splitlines()) == 2
     saved = _json.loads((settings.runs_dir / body["run_id"] / "steps.json").read_text(encoding="utf-8"))
     assert saved == body["steps"]
 
@@ -219,12 +223,85 @@ def test_invalid_sequence_forms_are_rejected_before_any_run(form, settings, monk
 
 
 def test_the_form_lists_the_review_notices():
-    """The web form's notice texts match the Orchestrator's, and not_reviewed is gone (Agent 6)."""
+    """The web form's notice texts match the Orchestrator's (every notice), and not_reviewed and stage 1's
+    sequence_facts_only are gone."""
     from agent1.final_output import NOTICE_TEXT
     script = TestClient(api.app).get("/script.js").text
-    assert "not_reviewed" not in script
-    for notice in ("review_flagged_issue", "review_unavailable"):
-        assert f'{notice}: "{NOTICE_TEXT[notice]}"' in script
+    assert "not_reviewed" not in script and "sequence_facts_only" not in script
+    for notice, text in NOTICE_TEXT.items():
+        assert f'{notice}: "{text}"' in script
+
+
+# --------------------------------------------------------------------------
+# Several stations on the web form (stage 2)
+# --------------------------------------------------------------------------
+
+
+def test_the_form_offers_several_stations():
+    client = TestClient(api.app)
+    page = client.get("/").text
+    assert 'name="mode" type="radio" value="single" checked' in page and 'value="several"' in page
+    assert '<fieldset id="several" class="plain" hidden disabled>' in page and 'id="add_station"' in page
+    row = page[page.index('<template id="station_row">'):page.index("</template>")]
+    for name in ("s_bus", "s_station_type", "s_ports", "s_kw_per_port", "s_simultaneity"):
+        assert f'name="{name}"' in row
+    assert 'value="dc_fast"' in row and 'value="level2_commercial"' in row and "remove-station" in row
+    script = client.get("/script.js").text
+    # the payload: {stations: [{bus, station_profile}, ...]} without load levels (as modelled only)
+    assert "return { stations: [...stationList.children].map(stationFrom) };" in script
+    assert 'return { bus: value("s_bus"), station_profile: profile };' in script
+    assert 'if (many) loadLevels.value = "as_modelled";' in script and "loadLevels.disabled = many;" in script
+    assert "const MIN_STATIONS = 2;" in script and 'fetch("/api/form-settings")' in script
+
+
+def test_form_settings_give_the_most_stations(settings):
+    settings.max_stations = 4
+    assert TestClient(api.app).get("/api/form-settings").json() == {"max_stations": 4}
+
+
+def test_the_script_renders_the_step_table_as_text():
+    script = TestClient(api.app).get("/script.js").text
+    for header in ('"Step", "Bus", "Station", "Result checker", "New", "Worse", "Resolved", "Cost"',
+                   "Original feeder vs all stations: ", "Stations, step by step", "The sequence stopped at ",
+                   "Summary: ${seq.summary}", 'fo.connection_summary.split("\\n")',
+                   "runBlock(run, response.steps)"):
+        assert header in script, header
+    assert "innerHTML" not in script and "insertAdjacentHTML" not in script
+
+
+STATIONS_FORM = {"stations": [{"bus": "60", "station_profile": FORM["station_profile"]},
+                              {"bus": "67", "station_profile": FORM["station_profile"]}]}
+
+
+@pytest.mark.parametrize("form, where", [
+    ({**STATIONS_FORM, "load_levels": "standard"}, "stations can't be combined with load_levels 'standard'"),
+    ({"stations": [{"bus": "60", "station_profile": {**FORM["station_profile"], "ports": 0}}] * 2}, "ports"),
+])
+def test_sequence_forms_the_page_must_not_send_are_rejected(form, where, settings, monkeypatch):
+    async def unexpected(*a, **kw):
+        raise AssertionError("an invalid form must not start an evaluation")
+
+    monkeypatch.setattr(api, "run_evaluation", unexpected)
+    response = post(form)
+    assert response.status_code == 422 and where in response.text
+
+
+def test_a_stopped_sequence_returns_the_completed_steps(settings, monkeypatch):
+    """Step 2's Agent 4 blocks twice: the response names the failed step and keeps step 1's row."""
+    import agent1.testing.standins as standins
+
+    chain = standins.gr_chain(2)
+    broken2 = chain[1].model_copy(update={"with_charger": chain[1].with_charger.model_copy(
+        update={"v_max_pu": 1.06})})
+    agents = standins.make_agents(standins.ScriptedGrid(chain[0], broken2, broken2))
+    monkeypatch.setattr(standins, "standin_agents", lambda s: agents)
+    body = post(STATIONS_FORM, standin=True).json()
+    fo = body["runs"][0]["final_output"]
+    assert (fo["run_status"], fo["stop_reason"], fo["failed_step"]) == ("stopped", "blocked_by_checker",
+                                                                       {"step": 2, "bus": "67"})
+    assert fo["user_message"].startswith("Step 2 of 2 (bus 67) stopped the sequence.")
+    assert [r["step"] for r in body["steps"]["steps"]] == [1] and body["steps"]["combined"] is None
+    assert body["steps"]["failed_step"]["step"] == 2
 
 
 # --------------------------------------------------------------------------

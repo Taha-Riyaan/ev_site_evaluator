@@ -10,6 +10,15 @@ Pure functions, no I/O. Agent 5 evaluates them before its LLM is called; the Rev
   R-LIM states how it was connected (connection_text), and R-TX the assumed specs of any transformer the
   study added (with their sources, from Agent 3's connection plan).
 
+Several stations in sequence (stage 2, 2026-12-15): every function reads a study view (study_view.py), built from one
+station's GridResult or from a SequenceResult. The rule logic is unchanged; on a sequence:
+- V-A1 to V-A4 read the combined comparison (original vs final);
+- V-C2 and C-5 fire if any step's Agent 4 set needs_review, C-2 if any step had warnings (naming the steps and the
+  count for each); V-C3, C-1, C-3 and C-4 if any step's caveats include theirs (the caveat's steps are named);
+- the required statements name the stations by step and bus (R-B2, R-B3, R-C1, R-C2, R-C6, R-TX, R-LIM), R-B4 says
+  the verdict covers the listed stations in the order given, and R-SEQ is always required.
+RelativeFacts gains `stations` and `step_table` on a sequence (left out of the JSON for one station).
+
 The rules are about kinds of outcome, so they apply to any feeder. The values come in from
 outside: limits from `grid_result.request.limits`, feeder facts from Agent 3's caveats, thresholds
 from Agent 3's labels. Nothing feeder-specific is written here. No rounding: numbers are quoted
@@ -18,16 +27,18 @@ exactly as received.
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from agent3.models import (
     LEVELS_ASSESSED, THERMAL_WORSE_THRESHOLD_PCT, VOLTAGE_WORSE_THRESHOLD_PU, AssessedLevel, Caveat,
     Comparison, ConnectionPlan, GridResult, Label, TapChange, ViolationKind, ViolationRow, VoltageChange,
+    omit_when_empty,
 )
 from agent4.models import CheckResult
 from station import StationProfile
+from study_view import StudyStation, StudyView, and_list, as_view, from_grid, steps_text
 
 Verdict = Literal["good", "marginal", "bad"]
 Confidence = Literal["high", "limited", "low"]
@@ -74,8 +85,30 @@ class RuleEvaluation(_Strict):
         return self
 
 
+class StationFacts(_Strict):
+    """A sequence (stage 2): one station's bus voltages, code-built from the sequence result."""
+
+    step: int
+    bus: str = Field(description="The station's bus (the chosen bus).")
+    site_bus_delta_v_pu: dict[str, float] = Field(
+        description="Per node: the station's bus with every station (final) minus before any station (original).")
+    building_bus: Optional[str] = Field(default=None, description="The station's building bus.")
+    building_bus_v_pu: dict[str, float] = Field(description="Its building bus, per node, with every station (final).")
+
+
+class StepFacts(_Strict):
+    """A sequence (stage 2): what one step's own comparison labelled (its baseline: the earlier stations), by kind."""
+
+    step: int
+    bus: str
+    new: dict[ViolationKind, int]
+    made_worse: dict[ViolationKind, int]
+    resolved: dict[ViolationKind, int]
+
+
 class RelativeFacts(_Strict):
-    """Code-built changes from baseline to with-charger, supplied to the Interpreter and Reviewer."""
+    """Code-built changes from baseline to with-charger, supplied to the Interpreter and Reviewer. A sequence: from
+    the original grid to the grid with every station (the combined comparison)."""
 
     violation_counts: dict[Label, dict[ViolationKind, int]] = Field(
         description="All assessed violation counts by change label and kind; reused from Agent 3's comparison."
@@ -112,6 +145,17 @@ class RelativeFacts(_Strict):
     baseline_violation_counts_by_level: dict[
         AssessedLevel, dict[Literal["undervoltage", "overvoltage"], int]
     ] = Field(description="Baseline assessed voltage violation counts by service, primary and unknown level.")
+    stations: list[StationFacts] = Field(
+        default_factory=list, description="A sequence only: each station's site-bus voltage change from original to "
+                                          "final and its building-bus voltages in final (they replace "
+                                          "charger_bus_delta_v_pu, which is empty). Left out of the JSON when empty.")
+    step_table: list[StepFacts] = Field(
+        default_factory=list, description="A sequence only: per step, its bus and its own new, made-worse and resolved "
+                                          "counts by kind. Left out of the JSON when empty.")
+
+    @model_serializer(mode="wrap")
+    def _omit_sequence_fields(self, handler):
+        return omit_when_empty(handler(self), ("stations", "step_table"))
 
 
 # --------------------------------------------------------------------------
@@ -119,23 +163,32 @@ class RelativeFacts(_Strict):
 # --------------------------------------------------------------------------
 
 
-def caveats_with(gr: GridResult, code: str) -> list[Caveat]:
-    return [c for c in gr.caveats if c.code == code]
+def caveats_with(source: Any, code: str) -> list[Caveat]:
+    """The caveats with this code (`source`: a study view or a GridResult)."""
+    return [c for c in as_view(source).caveats if c.code == code]
 
 
-def _count(gr: GridResult, label: str, kind: str) -> int:
-    return gr.comparison.violation_counts.get(label, {}).get(kind, 0)
+def caveat_text(v: StudyView, c: Caveat) -> str:
+    """A caveat's detail; on a sequence, prefixed with where it comes from ('step 2: ...', 'original vs final: ...')."""
+    if not v.is_sequence:
+        return c.detail
+    steps = getattr(c, "steps", [])
+    return f"{steps_text(steps) if steps else 'original vs final'}: {c.detail}"
 
 
-def _worst(gr: GridResult, label: str, kind: str) -> ViolationRow:
+def _count(v: StudyView, label: str, kind: str) -> int:
+    return v.comparison.violation_counts.get(label, {}).get(kind, 0)
+
+
+def _worst(v: StudyView, label: str, kind: str) -> ViolationRow:
     """The worst listed row of one label and kind, by its with-charger value."""
-    rows = [r for r in gr.comparison.violation_table if r.label == label and r.kind == kind]
+    rows = [r for r in v.comparison.violation_table if r.label == label and r.kind == kind]
     pick = min if kind == "undervoltage" else max
     return pick(rows, key=lambda r: (r.with_charger_value, r.element))
 
 
-def _limit(gr: GridResult, kind: str) -> tuple[str, float, str]:
-    lim = gr.request.limits
+def _limit(v: StudyView, kind: str) -> tuple[str, float, str]:
+    lim = v.limits
     return {"overvoltage": ("v_max_pu", lim.v_max_pu, ">"),
             "undervoltage": ("v_min_pu", lim.v_min_pu, "<"),
             "thermal": ("thermal_limit_pct", lim.thermal_limit_pct, ">")}[kind]
@@ -161,13 +214,18 @@ def _worst_rows_by_kind(comparison: Comparison, label: Label) -> dict[ViolationK
     return result
 
 
-def build_relative_facts(gr: GridResult) -> RelativeFacts:
-    """Build relative facts from an ok GridResult without rounding or recomputing comparison values.
+def build_relative_facts(source: Any) -> RelativeFacts:
+    """Build relative facts from an ok GridResult (or a study view) without rounding or recomputing comparison values.
+    A sequence adds `stations` and `step_table` (code-built from the sequence result).
 
     Not-assessed voltage nodes stay outside these counts and remain context in the source snapshots.
     """
-    if gr.status != "ok" or gr.comparison is None or gr.baseline is None or gr.with_charger is None:
+    if isinstance(source, GridResult) and (source.status != "ok" or source.comparison is None
+                                           or source.baseline is None or source.with_charger is None):
         raise ValueError("relative facts need an 'ok' GridResult with both snapshots and a comparison")
+    v = as_view(source)
+    if v.comparison is None or v.baseline is None or v.with_station is None:
+        raise ValueError("relative facts need both snapshots and a comparison")
 
     baseline_counts: dict[ViolationKind, int] = {
         "undervoltage": 0, "overvoltage": 0, "thermal": 0,
@@ -175,41 +233,57 @@ def build_relative_facts(gr: GridResult) -> RelativeFacts:
     baseline_by_level: dict[AssessedLevel, dict[Literal["undervoltage", "overvoltage"], int]] = {
         level: {"undervoltage": 0, "overvoltage": 0} for level in LEVELS_ASSESSED
     }
-    for violation in gr.baseline.voltage_violations:
+    for violation in v.baseline.voltage_violations:
         if violation.level not in baseline_by_level:
             continue
         baseline_counts[violation.kind] += 1
         baseline_by_level[violation.level][violation.kind] += 1
-    baseline_counts["thermal"] = len(gr.baseline.thermal_violations)
+    baseline_counts["thermal"] = len(v.baseline.thermal_violations)
 
+    c = v.comparison
     return RelativeFacts(
-        violation_counts=gr.comparison.violation_counts,
-        violation_counts_by_level=gr.comparison.violation_counts_by_level,
-        worst_new_rows=_worst_rows_by_kind(gr.comparison, "new"),
-        worst_made_worse_rows=_worst_rows_by_kind(gr.comparison, "made_worse"),
-        charger_bus_delta_v_pu=gr.comparison.charger_bus_delta_v_pu,
-        building_bus_delta_v_pu=gr.comparison.building_bus_delta_v_pu,
-        largest_voltage_drop=gr.comparison.largest_voltage_drop,
-        tap_changes=gr.comparison.tap_changes,
-        capacitor_changes=gr.comparison.capacitor_changes,
-        delta_feeder_kw=gr.comparison.delta_feeder_kw,
-        delta_feeder_kvar=gr.comparison.delta_feeder_kvar,
-        delta_losses_kw=gr.comparison.delta_losses_kw,
-        delta_losses_kvar=gr.with_charger.losses_kvar - gr.baseline.losses_kvar,
+        violation_counts=c.violation_counts,
+        violation_counts_by_level=c.violation_counts_by_level,
+        worst_new_rows=_worst_rows_by_kind(c, "new"),
+        worst_made_worse_rows=_worst_rows_by_kind(c, "made_worse"),
+        charger_bus_delta_v_pu=c.charger_bus_delta_v_pu,
+        building_bus_delta_v_pu=c.building_bus_delta_v_pu,
+        largest_voltage_drop=c.largest_voltage_drop,
+        tap_changes=c.tap_changes,
+        capacitor_changes=c.capacitor_changes,
+        delta_feeder_kw=c.delta_feeder_kw,
+        delta_feeder_kvar=c.delta_feeder_kvar,
+        delta_losses_kw=c.delta_losses_kw,
+        delta_losses_kvar=v.with_station.losses_kvar - v.baseline.losses_kvar,
         baseline_violation_counts=baseline_counts,
         baseline_violation_counts_by_level=baseline_by_level,
+        stations=[_station_facts(s) for s in v.stations] if v.is_sequence else [],
+        step_table=[_step_facts(r) for r in v.step_table] if v.is_sequence else [],
     )
 
 
-def _violation_rule(gr: GridResult, rule_id: str, label: str, kinds: tuple[str, ...]) -> Optional[FiredRule]:
+def _station_facts(s: StudyStation) -> StationFacts:
+    before, after = s.site_bus_v_pu_original or {}, s.site_bus_v_pu_final or {}
+    return StationFacts(step=s.step, bus=s.bus,
+                        site_bus_delta_v_pu={n: after[n] - before[n] for n in after if n in before},
+                        building_bus=s.building_bus, building_bus_v_pu=dict(s.building_bus_v_pu_final or {}))
+
+
+def _step_facts(row) -> StepFacts:
+    counts = row.violation_counts
+    return StepFacts(step=row.step, bus=row.bus, new=dict(counts.get("new", {})),
+                     made_worse=dict(counts.get("made_worse", {})), resolved=dict(counts.get("resolved", {})))
+
+
+def _violation_rule(v: StudyView, rule_id: str, label: str, kinds: tuple[str, ...]) -> Optional[FiredRule]:
     """A rule that fires when any violation of these kinds carries this label."""
     parts, values = [], {}
     for kind in kinds:
-        n = _count(gr, label, kind)
+        n = _count(v, label, kind)
         if not n:
             continue
-        w = _worst(gr, label, kind)
-        limit_name, limit, sign = _limit(gr, kind)
+        w = _worst(v, label, kind)
+        limit_name, limit, sign = _limit(v, kind)
         u = _unit(kind)
         values[f"{label}_{kind}_count"] = n
         values[limit_name] = limit
@@ -228,12 +302,13 @@ def _violation_rule(gr: GridResult, rule_id: str, label: str, kinds: tuple[str, 
     return FiredRule(rule_id=rule_id, rules_out=["good"], reason="; ".join(parts), values=values)
 
 
-def _caveat_rule(gr: GridResult, rule_id: str, code: str, rules_out: list[str]) -> Optional[FiredRule]:
-    found = caveats_with(gr, code)
+def _caveat_rule(v: StudyView, rule_id: str, code: str, rules_out: list[str]) -> Optional[FiredRule]:
+    """On a sequence, a caveat from any step counts; the reason names its step(s)."""
+    found = caveats_with(v, code)
     if not found:
         return None
     return FiredRule(rule_id=rule_id, rules_out=rules_out,
-                     reason=f"{code} caveat: " + " | ".join(c.detail for c in found), values={})
+                     reason=f"{code} caveat: " + " | ".join(caveat_text(v, c) for c in found), values={})
 
 
 def _implausible_items(cr: CheckResult) -> str:
@@ -251,43 +326,65 @@ def _implausible_items(cr: CheckResult) -> str:
 # --------------------------------------------------------------------------
 
 
-def rule_v_a1(gr: GridResult) -> Optional[FiredRule]:
+def rule_v_a1(v: StudyView) -> Optional[FiredRule]:
     """A new voltage violation (outside the request's limits)."""
-    return _violation_rule(gr, "V-A1", "new", ("overvoltage", "undervoltage"))
+    return _violation_rule(v, "V-A1", "new", ("overvoltage", "undervoltage"))
 
 
-def rule_v_a2(gr: GridResult) -> Optional[FiredRule]:
+def rule_v_a2(v: StudyView) -> Optional[FiredRule]:
     """A voltage violation made worse by the charger (Agent 3's threshold: more than 0.001 pu)."""
-    return _violation_rule(gr, "V-A2", "made_worse", ("overvoltage", "undervoltage"))
+    return _violation_rule(v, "V-A2", "made_worse", ("overvoltage", "undervoltage"))
 
 
-def rule_v_a3(gr: GridResult) -> Optional[FiredRule]:
+def rule_v_a3(v: StudyView) -> Optional[FiredRule]:
     """A new thermal overload, only if the ratings are real (no placeholder_line_ratings caveat)."""
-    if caveats_with(gr, "placeholder_line_ratings"):
+    if caveats_with(v, "placeholder_line_ratings"):
         return None
-    return _violation_rule(gr, "V-A3", "new", ("thermal",))
+    return _violation_rule(v, "V-A3", "new", ("thermal",))
 
 
-def rule_v_a4(gr: GridResult) -> Optional[FiredRule]:
+def rule_v_a4(v: StudyView) -> Optional[FiredRule]:
     """A thermal overload made worse (more than 1 percentage point), only if the ratings are real."""
-    if caveats_with(gr, "placeholder_line_ratings"):
+    if caveats_with(v, "placeholder_line_ratings"):
         return None
-    return _violation_rule(gr, "V-A4", "made_worse", ("thermal",))
+    return _violation_rule(v, "V-A4", "made_worse", ("thermal",))
 
 
-def rule_v_c2(cr: CheckResult) -> Optional[FiredRule]:
-    """Agent 4 set needs_review (its LLM rated the numbers implausible). Assumption, not sourced."""
+def _flagged_steps(v: StudyView) -> str:
+    """A sequence: the steps whose Agent 4 set needs_review, e.g. 'step 2 (bus 67) and step 3 (bus 76)'."""
+    return and_list([_step_name(v, c.step) for c in v.step_checks if c.needs_review])
+
+
+def _step_name(v: StudyView, step: int) -> str:
+    s = v.station_of_step(step)
+    return s.name if s is not None else f"step {step}"
+
+
+def _needs_review_rule(v: StudyView, rule_id: str, rules_out: list[str]) -> Optional[FiredRule]:
+    if v.is_sequence:
+        if not any(c.needs_review for c in v.step_checks):
+            return None
+        return FiredRule(rule_id=rule_id, rules_out=rules_out,
+                         reason=f"the result checker flagged the numbers for review (needs_review) at "
+                                f"{_flagged_steps(v)}", values={})
+    cr = v.check_result
     if not cr.needs_review:
         return None
     detail = _implausible_items(cr)
-    return FiredRule(rule_id="V-C2", rules_out=["good"],
+    return FiredRule(rule_id=rule_id, rules_out=rules_out,
                      reason="the result checker flagged the numbers for review (needs_review)"
                             + (f": {detail}" if detail else ""), values={})
 
 
-def rule_v_c3(gr: GridResult) -> Optional[FiredRule]:
+def rule_v_c2(v: StudyView) -> Optional[FiredRule]:
+    """Agent 4 set needs_review (its LLM rated the numbers implausible); a sequence: at any step. Assumption, not
+    sourced."""
+    return _needs_review_rule(v, "V-C2", ["good"])
+
+
+def rule_v_c3(v: StudyView) -> Optional[FiredRule]:
     """Agent 3's caveat controls_not_settled: the results may not be final. Assumption, not sourced."""
-    return _caveat_rule(gr, "V-C3", "controls_not_settled", ["good"])
+    return _caveat_rule(v, "V-C3", "controls_not_settled", ["good"])
 
 
 # --------------------------------------------------------------------------
@@ -295,11 +392,20 @@ def rule_v_c3(gr: GridResult) -> Optional[FiredRule]:
 # --------------------------------------------------------------------------
 
 
-def rule_c_1(gr: GridResult) -> Optional[FiredRule]:
-    return _caveat_rule(gr, "C-1", "placeholder_line_ratings", ["high"])
+def rule_c_1(v: StudyView) -> Optional[FiredRule]:
+    return _caveat_rule(v, "C-1", "placeholder_line_ratings", ["high"])
 
 
-def rule_c_2(cr: CheckResult) -> Optional[FiredRule]:
+def rule_c_2(v: StudyView) -> Optional[FiredRule]:
+    if v.is_sequence:
+        warned = [c for c in v.step_checks if c.warnings]
+        if not warned:
+            return None
+        return FiredRule(rule_id="C-2", rules_out=["high"],
+                         reason="; ".join(f"{_step_name(v, c.step)}: {len(c.warnings)} result-checker warning(s): "
+                                          + ", ".join(w.check_id for w in c.warnings) for c in warned),
+                         values={f"step_{c.step}_checker_warnings": len(c.warnings) for c in warned})
+    cr = v.check_result
     if not cr.warnings:
         return None
     ids = ", ".join(w.check_id for w in cr.warnings)
@@ -308,21 +414,16 @@ def rule_c_2(cr: CheckResult) -> Optional[FiredRule]:
                      values={"checker_warnings": len(cr.warnings)})
 
 
-def rule_c_3(gr: GridResult) -> Optional[FiredRule]:
-    return _caveat_rule(gr, "C-3", "value_unavailable", ["high"])
+def rule_c_3(v: StudyView) -> Optional[FiredRule]:
+    return _caveat_rule(v, "C-3", "value_unavailable", ["high"])
 
 
-def rule_c_4(gr: GridResult) -> Optional[FiredRule]:
-    return _caveat_rule(gr, "C-4", "controls_not_settled", ["high"])
+def rule_c_4(v: StudyView) -> Optional[FiredRule]:
+    return _caveat_rule(v, "C-4", "controls_not_settled", ["high"])
 
 
-def rule_c_5(cr: CheckResult) -> Optional[FiredRule]:
-    if not cr.needs_review:
-        return None
-    detail = _implausible_items(cr)
-    return FiredRule(rule_id="C-5", rules_out=["high", "limited"],
-                     reason="the result checker flagged the numbers for review (needs_review)"
-                            + (f": {detail}" if detail else ""), values={})
+def rule_c_5(v: StudyView) -> Optional[FiredRule]:
+    return _needs_review_rule(v, "C-5", ["high", "limited"])
 
 
 VERDICT_RULE_IDS = ("V-A1", "V-A2", "V-A3", "V-A4", "V-C2", "V-C3")
@@ -330,9 +431,9 @@ VIOLATION_RULE_IDS = ("V-A1", "V-A2", "V-A3", "V-A4")  # the ones a rule-assigne
 CONFIDENCE_RULE_IDS = ("C-1", "C-2", "C-3", "C-4", "C-5")
 
 
-def fired_rules(gr: GridResult, cr: CheckResult) -> list[FiredRule]:
-    found = [rule_v_a1(gr), rule_v_a2(gr), rule_v_a3(gr), rule_v_a4(gr), rule_v_c2(cr), rule_v_c3(gr),
-             rule_c_1(gr), rule_c_2(cr), rule_c_3(gr), rule_c_4(gr), rule_c_5(cr)]
+def fired_rules(v: StudyView) -> list[FiredRule]:
+    found = [rule_v_a1(v), rule_v_a2(v), rule_v_a3(v), rule_v_a4(v), rule_v_c2(v), rule_v_c3(v),
+             rule_c_1(v), rule_c_2(v), rule_c_3(v), rule_c_4(v), rule_c_5(v)]
     return [f for f in found if f is not None]
 
 
@@ -341,7 +442,16 @@ def fired_rules(gr: GridResult, cr: CheckResult) -> list[FiredRule]:
 # --------------------------------------------------------------------------
 
 
-def required_statements(gr: GridResult, cr: CheckResult, sp: StationProfile) -> list[RequiredStatement]:
+def required_statements(source: Any, cr: Optional[CheckResult] = None,
+                        sp: Optional[StationProfile] = None) -> list[RequiredStatement]:
+    """The required statements for a study view, or (as before stage 2) for a GridResult, CheckResult and profile."""
+    v = source if isinstance(source, StudyView) else from_grid(source, cr, sp)
+    return _sequence_statements(v) if v.is_sequence else _single_statements(v)
+
+
+def _single_statements(v: StudyView) -> list[RequiredStatement]:
+    cr, station = v.check_result, v.stations[0]
+    sp = station.profile
     out: list[RequiredStatement] = []
     if sp.simultaneity == 1.0:
         out.append(RequiredStatement(
@@ -359,15 +469,9 @@ def required_statements(gr: GridResult, cr: CheckResult, sp: StationProfile) -> 
     out.append(RequiredStatement(
         statement_id="R-B4",
         template=(f"This verdict covers the requested station only ({sp.station_type}, {sp.total_kw} kW at bus "
-                  f"{gr.request.bus}). Other new loads or stations are not included."),
+                  f"{station.bus}). Other new loads or stations are not included."),
         must_cover=["the verdict covers the requested station only"]))
-    relative = build_relative_facts(gr)
-    baseline_voltage_counts = [
-        f"{level}: {count} {kind} violation(s)"
-        for level, counts in relative.baseline_violation_counts_by_level.items()
-        for kind, count in counts.items()
-        if count
-    ]
+    baseline_voltage_counts = _baseline_voltage_counts(v)
     if baseline_voltage_counts:
         out.append(RequiredStatement(
             statement_id="R-B5",
@@ -386,22 +490,12 @@ def required_statements(gr: GridResult, cr: CheckResult, sp: StationProfile) -> 
             template=("Important: the result checker flagged these numbers for review. Treat this verdict with "
                       "caution until they have been checked."),
             must_cover=["a prominent notice that the numbers were flagged for review"]))
-    missing, fell = caveats_with(gr, "value_unavailable"), caveats_with(gr, "losses_decreased")
-    if missing or fell:
-        text, cover = [], []
-        if missing:
-            text.append("Not every value could be obtained: " + " | ".join(c.detail for c in missing))
-            cover.append("what is missing")
-        if fell:
-            text.append("Losses fell with the charger: " + " | ".join(c.detail for c in fell))
-            cover.append("why losses fell")
-        out.append(RequiredStatement(statement_id="R-C6", template=" ".join(text), must_cover=cover))
-    plan = gr.run_facts.connection
+    r_c6 = _r_c6(v)
+    if r_c6 is not None:
+        out.append(r_c6)
+    plan = station.connection
     if plan is not None and plan.transformers:
-        specs = "; ".join(
-            f"{t.name}: {t.kva:g} kVA, {t.kv_hv_ll:g} kV to {t.kv_lv_ll:g} kV line-to-line, {t.xhl_pct:g}% impedance, "
-            f"winding connection {t.connection} (sizes: {t.size_basis}; impedance: {t.impedance_basis})"
-            for t in plan.transformers)
+        specs = "; ".join(_transformer_spec(t) for t in plan.transformers)
         out.append(RequiredStatement(
             statement_id="R-TX",
             template=(f"The station connects through a transformer added by the study, with assumed specs: {specs}. "
@@ -416,11 +510,131 @@ def required_statements(gr: GridResult, cr: CheckResult, sp: StationProfile) -> 
         how_item = "how the station was connected"
     out.append(RequiredStatement(
         statement_id="R-LIM",
-        template=(f"This is a single snapshot study ({loading_condition(gr)}) on a test "
+        template=(f"This is a single snapshot study ({loading_condition(v)}) on a test "
                   f"feeder, not a real utility network. {how}, at an assumed power factor of "
-                  f"{gr.request.charger.power_factor}. Distance to existing charging stations was not evaluated."),
+                  f"{station.power_factor}. Distance to existing charging stations was not evaluated."),
         must_cover=["one snapshot at the stated load level", "a test feeder", how_item,
                     "the assumed power factor", "distance to existing stations not evaluated"]))
+    return out
+
+
+def _baseline_voltage_counts(v: StudyView) -> list[str]:
+    relative = build_relative_facts(v)
+    return [f"{level}: {count} {kind} violation(s)"
+            for level, counts in relative.baseline_violation_counts_by_level.items()
+            for kind, count in counts.items()
+            if count]
+
+
+def _r_c6(v: StudyView) -> Optional[RequiredStatement]:
+    missing, fell = caveats_with(v, "value_unavailable"), caveats_with(v, "losses_decreased")
+    if not (missing or fell):
+        return None
+    text, cover = [], []
+    if missing:
+        text.append("Not every value could be obtained: " + " | ".join(caveat_text(v, c) for c in missing))
+        cover.append("what is missing")
+    if fell:
+        text.append("Losses fell with the charger: " + " | ".join(caveat_text(v, c) for c in fell))
+        cover.append("why losses fell")
+    return RequiredStatement(statement_id="R-C6", template=" ".join(text), must_cover=cover)
+
+
+def _transformer_spec(t) -> str:
+    return (f"{t.name}: {t.kva:g} kVA, {t.kv_hv_ll:g} kV to {t.kv_lv_ll:g} kV line-to-line, {t.xhl_pct:g}% impedance, "
+            f"winding connection {t.connection} (sizes: {t.size_basis}; impedance: {t.impedance_basis})")
+
+
+# --------------------------------------------------------------------------
+# Required statements for several stations in sequence (stage 2)
+# --------------------------------------------------------------------------
+
+R_SEQ_TEMPLATE = ("The stations were added one at a time, in the order listed. What each step added depends on that "
+                  "order; the comparison with the original grid covers all the stations together.")
+R_SEQ_MUST_COVER = ["stations added one at a time in the listed order", "what each step added depends on the order",
+                    "the comparison with the original grid covers all stations together"]
+
+
+def _station_load(s: StudyStation) -> str:
+    sp = s.profile
+    return f"{s.name}: {sp.ports} x {sp.kw_per_port} kW ({sp.total_kw} kW in total)"
+
+
+def _sequence_statements(v: StudyView) -> list[RequiredStatement]:
+    out: list[RequiredStatement] = []
+    full = [s for s in v.stations if s.profile.simultaneity == 1.0]
+    partial = [s for s in v.stations if s.profile.simultaneity != 1.0]
+    if full:
+        who = "every station" if not partial else and_list([s.name for s in full])
+        out.append(RequiredStatement(
+            statement_id="R-B2",
+            template=(f"This verdict assumes the worst case for {who}: every port drawing its full power at the same "
+                      f"time ({'; '.join(_station_load(s) for s in full)})."),
+            must_cover=["the verdict assumes the worst case", "every port drawing full power at once",
+                        "the stations it applies to, by step and bus"]))
+    if partial:
+        each = "; ".join(f"{s.name}: a simultaneity of {s.profile.simultaneity}, {s.profile.total_kw} kW of the "
+                         f"{s.profile.ports} x {s.profile.kw_per_port} kW installed" for s in partial)
+        out.append(RequiredStatement(
+            statement_id="R-B3",
+            template=(f"This study assumes a simultaneity below 1.0 for {and_list([s.name for s in partial])} "
+                      f"({each}). The real peak could be higher if more ports charge at the same time."),
+            must_cover=["the assumed simultaneity below 1.0", "the real peak could be higher if more ports charge at once",
+                        "the stations it applies to, by step and bus"]))
+    out.append(RequiredStatement(
+        statement_id="R-B4",
+        template="The verdict covers the listed stations only, added in the order given.",
+        must_cover=["the verdict covers the listed stations only", "added in the order given"]))
+    baseline_voltage_counts = _baseline_voltage_counts(v)
+    if baseline_voltage_counts:
+        out.append(RequiredStatement(
+            statement_id="R-B5",
+            template=("Voltage violations existed before any station was added: " + "; ".join(baseline_voltage_counts)
+                      + ". These stations did not cause them."),
+            must_cover=["violations existed before the stations", "the counts", "these stations did not cause them"]))
+    warned = [c for c in v.step_checks if c.warnings]
+    if warned:
+        sentences = [f"At {_step_name(v, c.step)}, the result checker raised {len(c.warnings)} warning(s): "
+                     + "; ".join(w.message.rstrip().rstrip(".") for w in c.warnings) + "." for c in warned]
+        out.append(RequiredStatement(
+            statement_id="R-C1", template=" ".join(sentences),
+            must_cover=["each warning, in plain words", "the step of each warning"]))
+    if any(c.needs_review for c in v.step_checks):
+        out.append(RequiredStatement(
+            statement_id="R-C2",
+            template=(f"Important: the result checker flagged the numbers of {_flagged_steps(v)} for review. Treat "
+                      "this verdict with caution until they have been checked."),
+            must_cover=["a prominent notice that the numbers were flagged for review", "the step(s) flagged"]))
+    r_c6 = _r_c6(v)
+    if r_c6 is not None:
+        out.append(r_c6)
+    added = [(s, t) for s in v.stations if s.connection is not None for t in s.connection.transformers]
+    if added:
+        sentences = " ".join(f"{s.name[:1].upper() + s.name[1:]}: {_transformer_spec(t)}." for s, t in added)
+        out.append(RequiredStatement(
+            statement_id="R-TX",
+            template=(f"The stations connect through transformers added by the study, with assumed specs. {sentences} "
+                      "A real site's transformer could differ."),
+            must_cover=["each transformer was added by the study, with its step",
+                        "each one's assumed size, voltages, impedance and connection", "the sources of those specs"]))
+    hows = []
+    for s in v.stations:
+        how = (connection_text(s.connection) if s.connection is not None
+               else "The charger is modelled directly on the primary feeder with no service transformer")
+        hows.append(f"Step {s.step}: {how}.")
+    factors = sorted({s.power_factor for s in v.stations})
+    if len(factors) == 1:
+        pf = f"Every station is modelled at an assumed power factor of {factors[0]}."
+    else:
+        pf = ("The stations are modelled at assumed power factors of "
+              + "; ".join(f"{s.power_factor} ({s.name})" for s in v.stations) + ".")
+    out.append(RequiredStatement(
+        statement_id="R-LIM",
+        template=(f"This is a single snapshot study ({loading_condition(v)}) on a test feeder, not a real utility "
+                  f"network. {' '.join(hows)} {pf} Distance to existing charging stations was not evaluated."),
+        must_cover=["one snapshot at the stated load level", "a test feeder", "how each station was connected, by step",
+                    "the assumed power factor", "distance to existing stations not evaluated"]))
+    out.append(RequiredStatement(statement_id="R-SEQ", template=R_SEQ_TEMPLATE, must_cover=list(R_SEQ_MUST_COVER)))
     return out
 
 
@@ -445,9 +659,10 @@ def connection_text(plan: ConnectionPlan) -> str:
     return how
 
 
-def loading_condition(gr: GridResult) -> str:
-    """R-LIM's load level, from the request (D4). A missing level (older results) means as modelled."""
-    level = gr.request.load_level
+def loading_condition(source: Any) -> str:
+    """R-LIM's load level, from the request (D4). A missing level (older results, and a sequence: load levels can't
+    be combined with one) means as modelled."""
+    level = as_view(source).load_level
     if level is None or level == "as_modelled":
         return "one loading condition: the model's own load level"
     return f"one loading condition: the model's loads scaled by {level}"
@@ -458,17 +673,25 @@ def loading_condition(gr: GridResult) -> str:
 # --------------------------------------------------------------------------
 
 
-def evaluate_rules(gr: GridResult, cr: CheckResult, sp: StationProfile) -> RuleEvaluation:
-    """Evaluate every rule for one case. Needs an 'ok' GridResult (with its comparison)."""
-    if gr.status != "ok" or gr.comparison is None:
-        raise ValueError(f"the rules need an 'ok' GridResult with a comparison; got status '{gr.status}'")
-    fired = fired_rules(gr, cr)
+def evaluate_rules(source: Any, cr: Optional[CheckResult] = None,
+                   sp: Optional[StationProfile] = None) -> RuleEvaluation:
+    """Evaluate every rule for one case: a study view, or (as before stage 2) an 'ok' GridResult with its CheckResult
+    and station profile."""
+    if isinstance(source, StudyView):
+        v = source
+    else:
+        if source.status != "ok" or source.comparison is None:
+            raise ValueError(f"the rules need an 'ok' GridResult with a comparison; got status '{source.status}'")
+        v = from_grid(source, cr, sp)
+    if v.comparison is None:
+        raise ValueError("the rules need a comparison")
+    fired = fired_rules(v)
     out = {o for f in fired for o in f.rules_out}
     return RuleEvaluation(
         fired_rules=fired,
-        allowed_verdicts=[v for v in VERDICTS if v not in out],
+        allowed_verdicts=[x for x in VERDICTS if x not in out],
         allowed_confidence=[c for c in CONFIDENCE_LEVELS if c not in out],
-        required_statements=required_statements(gr, cr, sp),
+        required_statements=required_statements(v),
     )
 
 

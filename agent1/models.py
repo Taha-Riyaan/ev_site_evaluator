@@ -11,10 +11,14 @@ from typing import Annotated, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
 
 from agent3.models import (
-    ConnectionPlan, Comparison, Label, Snapshot, TapChange, ViolationKind, ViolationRow, omit_when_empty,
+    Caveat, ConnectionPlan, Label, TapChange, ViolationKind, ViolationRow, omit_when_empty,
 )
 from agent4.models import CheckWarning
 from agent5.models import InterpretationResult
+# the sequence result and its parts live in sequence_models.py (stage 2: Agents 5 and 6 read them); re-exported here
+from sequence_models import (  # noqa: F401
+    Notice, SequenceCaveat, SequenceComparison, SequenceResult, SequenceRow, SequenceStation, StepCheck, StepRow,
+)
 from station import StationProfile
 
 AgentName = Literal["orchestrator", "agent3", "agent4", "agent5", "agent6"]
@@ -29,10 +33,7 @@ StopReason = Literal[
 FAILED_STOP_REASONS: frozenset[str] = frozenset(
     {"setup_problem", "service_unavailable", "interpretation_failed", "grid_study_failed"})
 
-# not_reviewed was removed with Agent 6 (2026-12-07); review_flagged_issue and review_unavailable came with it
-# sequence_facts_only (2026-12-15, stage 1 of several stations in sequence): temporary, removed in stage 2
-Notice = Literal["review_flagged_issue", "review_unavailable", "needs_review", "rule_assigned_verdict",
-                 "level2_power_above_208v", "sequence_facts_only"]
+# Notice (the final output's notices) is defined in sequence_models.py and imported above.
 
 
 class _Strict(BaseModel):
@@ -184,9 +185,9 @@ class FailedStep(_Strict):
 class FinalOutput(_Strict):
     """The envelope around the answer: Agent 5's response as reviewed by Agent 6. The envelope never rewrites it.
 
-    A sequence of stations (stage 1) has no interpretation and no verdict: a completed sequence carries the notice
-    sequence_facts_only, the steps' summary line and one connection line per station; a stopped one names the
-    failed step. These fields are left out of the JSON when empty."""
+    A sequence of stations (stage 2) follows the same rules as one station: one verdict on the whole set. It also
+    carries the steps' summary line and one connection line per station; a stopped one names the failed step. These
+    fields are left out of the JSON when empty."""
 
     run_id: str
     run_status: Literal["completed", "stopped", "failed"]
@@ -197,7 +198,7 @@ class FinalOutput(_Strict):
     assigned_verdict: Optional[Literal["bad"]] = None
     assigned_reason: Optional[str] = None
     assigned_confidence: Optional[Literal["low"]] = None
-    needs_review: bool = Field(description="From Agent 4.")
+    needs_review: bool = Field(description="From Agent 4 (a sequence: any step's Agent 4).")
     notices: list[Notice]
     stop_reason: Optional[StopReason] = None
     user_message: Optional[str] = Field(default=None, description="Plain language: what happened and what to do next.")
@@ -219,13 +220,7 @@ class FinalOutput(_Strict):
     @model_validator(mode="after")
     def _consistent(self) -> "FinalOutput":
         assigned = (self.assigned_verdict, self.assigned_reason, self.assigned_confidence)
-        if self.run_status == "completed" and "sequence_facts_only" in self.notices:
-            # a completed sequence (stage 1): facts only, no interpretation and no verdict
-            if (self.stop_reason is not None or self.verdict_source is not None or self.interpretation is not None
-                    or any(a is not None for a in assigned) or not self.steps_summary):
-                raise ValueError("a completed sequence has a steps_summary and no interpretation, verdict or "
-                                 "stop_reason")
-        elif self.run_status == "completed":
+        if self.run_status == "completed":
             if self.stop_reason is not None or self.verdict_source is None:
                 raise ValueError("a completed run has a verdict_source and no stop_reason")
             if self.verdict_source == "agent5" and (self.interpretation is None or self.interpretation.status != "ok"
@@ -301,62 +296,8 @@ class StepRecord(_Strict):
     grid_result_path: str = Field(description="Relative to the run folder: step_NN/agent3/grid_result.json.")
     check_result_path: str = Field(description="Relative to the run folder: step_NN/agent4/check_result.json.")
     usage: dict[str, AgentUsage] = Field(default_factory=dict, description="Per agent (agent3, agent4).")
+    caveats: list[Caveat] = Field(default_factory=list, description="Stage 2: Agent 3's caveats for this step.")
+    power_factor: float = Field(default=1.0, description="Stage 2: the power factor this step's study assumed.")
 
 
-class StepRow(_Strict):
-    """One row of steps.json and of the sequence result's step table."""
-
-    step: int
-    bus: str
-    station_type: str
-    total_kw: float
-    agent3_status: str
-    agent4_outcome: str
-    warnings: int
-    needs_review: bool
-    new: int
-    made_worse: int
-    resolved: int
-    notices: list[Notice] = Field(default_factory=list)
-    cost_usd: Optional[float] = None
-    cost_notes: list[str] = Field(default_factory=list)
-
-
-class SequenceRow(ViolationRow):
-    """A row of the original-vs-final comparison, with the step that first gave it."""
-
-    first_step: Optional[int] = Field(
-        default=None, description="new, made_worse and resolved rows: the first step whose own comparison gave the "
-                                  "same element (and node and kind) the same label. Empty when no single step did "
-                                  "(the change built up across steps), and for unchanged rows.")
-
-
-class SequenceComparison(Comparison):
-    violation_table: list[SequenceRow]
-
-
-class SequenceStation(_Strict):
-    """One station of a completed sequence, with its bus voltages before any station and after all of them."""
-
-    step: int
-    bus: str
-    connection: Optional[ConnectionPlan] = None
-    site_bus_v_pu_original: Optional[dict[str, float]] = Field(default=None, description="Before any station.")
-    site_bus_v_pu_final: Optional[dict[str, float]] = Field(default=None, description="With every station.")
-    building_bus_v_pu_final: Optional[dict[str, float]] = None
-    note: Optional[str] = Field(default=None, description="Why a value is empty (e.g. a voltage table that "
-                                                          "couldn't be read).")
-
-
-class SequenceResult(_Strict):
-    """runs/<run_id>/sequence/sequence_result.json: the original grid against the grid with every station."""
-
-    run_id: str
-    original: Snapshot = Field(description="Step 1's baseline: the feeder without any station.")
-    final: Snapshot = Field(description="The last step's with-station result: every station connected.")
-    comparison: SequenceComparison = Field(
-        description="Agent 3's comparison code on original and final, with the request's limits. Its chosen-bus and "
-                    "building-bus deltas are left empty (the two snapshots are at different stations' buses); "
-                    "`stations` holds each station's bus voltages.")
-    stations: list[SequenceStation]
-    step_table: list[StepRow]
+# StepRow, SequenceRow, SequenceComparison, SequenceStation and SequenceResult: sequence_models.py (above).

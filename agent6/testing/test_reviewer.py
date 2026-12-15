@@ -16,6 +16,7 @@ import pytest
 from pydantic import ValidationError
 
 from agent4.models import CheckRequest, CheckResult
+from agent5.runner import prompt_text
 from agent4.runner import run_result_checker
 from agent4.settings import load_settings as load_agent4_settings
 from agent4.testing.standin import ScriptedReviewer
@@ -428,7 +429,8 @@ def test_first_message_holds_the_response_statements_and_data(r600, check_result
     llm = ScriptedResponseReviewer()
     review(review_request(r600, check_results["ok_600", False], review_pass=2), llm, tmp_path)
     system, first = llm.prompts[0][0].content, llm.prompts[0][1].content
-    assert system == PROMPT_PATH.read_text(encoding="utf-8")
+    assert system == prompt_text(PROMPT_PATH, False)                  # one station: without the sequence section
+    assert "## Several stations" not in system
     assert "## This review: pass 2 (the last one)" in first and '"index": 2' in first
     assert "- **R-B4**: the verdict covers the requested station only" in first
     assert '"relative_facts"' in first and '"grid_result"' in first and '"check_result"' in first

@@ -26,8 +26,13 @@ review_unavailable.
 
 Several stations in sequence (stage 1, 2026-12-15): two rows with the condition `sequence` send the intake to the
 up-front check (node sequence_check) and Agent 4's proceed outcomes to the end of the step (node step_end), which
-starts the next step or ends the run. Everything else inside a step follows the existing rows; Agents 5 and 6 don't
-run on a sequence. The up-front check's stops use Agent 3's rows.
+starts the next step or ends the run. Everything else inside a step follows the existing rows. The up-front check's
+stops use Agent 3's rows.
+
+Stage 2 (2026-12-15): R-SEQ-COMPLETE (condition `last_step`): the last step passed, so the end of the step builds the
+sequence result (original vs final), resets the counters, and sends the run to Agent 5 on the whole sequence. From
+there Agents 5 and 6 follow their existing rows, once. The bounded LLM after Agent 5 or 6 in a sequence may only
+rerun Agent 5 or stop (agent1/nodes.py, route_llm): going back to Agent 3 or 4 would mean redoing a step.
 """
 
 from __future__ import annotations
@@ -74,6 +79,8 @@ CONDITIONS: dict[str, Callable[[dict], bool]] = {
     "review_pass_2": lambda facts: facts.get("review_pass") == 2,
     # the run is a sequence of stations (stage 1)
     "sequence": lambda facts: bool(facts.get("sequence")),
+    # the step that just ended was the sequence's last (stage 2)
+    "last_step": lambda facts: bool(facts.get("last_step")),
 }
 
 
@@ -96,6 +103,10 @@ ROUTING_TABLE: tuple[RouteRule, ...] = (
     _r("R-INTAKE-OK", "orchestrator", ["ok"], "next_agent", "agent3", note="normal path"),
     _r("R-INTAKE-INVALID", "orchestrator", ["invalid_input"], "stop", stop_reason="invalid_input",
        note="a field is invalid: stop before any agent runs"),
+    # The end of a sequence's last step (stage 2)
+    _r("R-SEQ-COMPLETE", "orchestrator", ["step_done"], "next_agent", "agent5", condition="last_step",
+       note="the last step passed: build the sequence result (original vs final), reset the counters, then Agent 5 "
+            "on the whole sequence (one verdict), then Agent 6"),
     # Agent 3
     _r("R-A3-OK", "agent3", ["ok"], "next_agent", "agent4", note="normal path"),
     _r("R-A3-MODEL-NOT-FOUND", "agent3", ["model_not_found"], "stop", stop_reason="setup_problem"),
@@ -122,8 +133,8 @@ ROUTING_TABLE: tuple[RouteRule, ...] = (
        note="not a service problem: a rerun costs about $3 and can't help"),
     # Agent 4
     _r("R-A4-PROCEED-STEP", "agent4", ["proceed", "proceed_with_warnings"], "next_agent", "step_end",
-       condition="sequence", note="a step of a sequence: record the step, then the next step or the end (stage 1: "
-                                  "no Agent 5 or 6)"),
+       condition="sequence", note="a step of a sequence: record the step, then the next step, or after the last "
+                                  "one the sequence result and Agent 5 (R-SEQ-COMPLETE)"),
     _r("R-A4-PROCEED", "agent4", ["proceed"], "next_agent", "agent5", note="normal path"),
     _r("R-A4-PROCEED-WITH-WARNINGS", "agent4", ["proceed_with_warnings"], "next_agent", "agent5",
        note="normal path; needs_review must appear in the final output"),

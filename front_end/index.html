@@ -13,7 +13,8 @@
       <main>
         <section class="form-card" aria-labelledby="form-title">
           <h2 id="form-title">Evaluate a new site</h2>
-          <p>Upload the feeder folder to study, choose its master file, then enter the bus to connect to and the station's details.</p>
+          <p>Upload the feeder folder to study, choose its master file, then enter the bus to connect to and the station's details,
+            or several stations to add one at a time.</p>
           <form>
             <label for="feeder_folder">Feeder folder</label>
             <input id="feeder_folder" name="feeder_folder" type="file" webkitdirectory multiple required>
@@ -21,29 +22,52 @@
             <select name="master_file" id="master_file" required disabled>
               <option value="" selected disabled hidden>Choose a feeder folder first</option>
             </select>
-            <label for="bus">Bus</label>
-            <input id="bus" name="bus" type="text" placeholder="e.g. 60" autocomplete="off" required>
-            <label for="station_type">Type of station</label>
-            <select name="station_type" id="station_type" required>
-              <option value="" selected disabled hidden></option>
-              <option value="dc_fast">DC fast charging (three-phase)</option>
-              <option value="level2_commercial">Level 2 commercial (three-phase)</option>
-            </select>
-            <label for="ports">Number of ports</label>
-            <input id="ports" name="ports" type="number" min="1" step="1" placeholder="e.g. 4" required>
-            <label for="kw_per_port">kW per port</label>
-            <input id="kw_per_port" name="kw_per_port" type="number" min="0" step="any" placeholder="e.g. 150" required>
+            <fieldset class="mode">
+              <legend>What to evaluate</legend>
+              <label class="checkbox" for="mode_single">
+                <input id="mode_single" name="mode" type="radio" value="single" checked>
+                One station
+              </label>
+              <label class="checkbox" for="mode_several">
+                <input id="mode_several" name="mode" type="radio" value="several">
+                Several stations, added one at a time in the order listed
+              </label>
+            </fieldset>
+
+            <fieldset id="single" class="plain">
+              <label for="bus">Bus</label>
+              <input id="bus" name="bus" type="text" placeholder="e.g. 60" autocomplete="off" required>
+              <label for="station_type">Type of station</label>
+              <select name="station_type" id="station_type" required>
+                <option value="" selected disabled hidden></option>
+                <option value="dc_fast">DC fast charging (three-phase)</option>
+                <option value="level2_commercial">Level 2 commercial (three-phase)</option>
+              </select>
+              <label for="ports">Number of ports</label>
+              <input id="ports" name="ports" type="number" min="1" step="1" placeholder="e.g. 4" required>
+              <label for="kw_per_port">kW per port</label>
+              <input id="kw_per_port" name="kw_per_port" type="number" min="0" step="any" placeholder="e.g. 150" required>
+            </fieldset>
+
+            <fieldset id="several" class="plain" hidden disabled>
+              <ol id="station_list" class="station-list"></ol>
+              <button type="button" id="add_station" class="secondary">Add a station</button>
+              <p class="note" id="station_limit"></p>
+            </fieldset>
 
             <details class="options">
               <summary>More options</summary>
-              <label for="simultaneity">Simultaneity (optional)</label>
-              <input id="simultaneity" name="simultaneity" type="number" min="0" max="1" step="any"
-                     placeholder="1.0: every port at full power (the worst case)">
+              <div id="single_options">
+                <label for="simultaneity">Simultaneity (optional)</label>
+                <input id="simultaneity" name="simultaneity" type="number" min="0" max="1" step="any"
+                       placeholder="1.0: every port at full power (the worst case)">
+              </div>
               <label for="load_levels">Load levels</label>
               <select name="load_levels" id="load_levels">
                 <option value="as_modelled" selected>As modelled (one study)</option>
                 <option value="standard">Standard: as modelled, 0.7 and 0.4 (three studies)</option>
               </select>
+              <p class="note" id="load_levels_note" hidden>Several stations are studied at the model's own load level only.</p>
             </details>
 
             <label class="checkbox" for="standin">
@@ -53,7 +77,7 @@
             <p class="note">A real study calls AI models and costs money; the actual cost is shown after each run.
               It takes a few minutes (three studies for standard load levels): keep this page open.</p>
 
-            <button type="submit">
+            <button type="submit" id="submit">
               Evaluate site
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M3.3 8h9.4m-4-4 4 4-4 4" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
@@ -61,6 +85,26 @@
             </button>
           </form>
         </section>
+        <template id="station_row">
+          <li class="station-row">
+            <p class="station-title"></p>
+            <label>Bus <input name="s_bus" type="text" placeholder="e.g. 60" autocomplete="off" required></label>
+            <label>Type of station
+              <select name="s_station_type" required>
+                <option value="" selected disabled hidden></option>
+                <option value="dc_fast">DC fast charging (three-phase)</option>
+                <option value="level2_commercial">Level 2 commercial (three-phase)</option>
+              </select>
+            </label>
+            <label>Number of ports <input name="s_ports" type="number" min="1" step="1" placeholder="e.g. 4" required></label>
+            <label>kW per port <input name="s_kw_per_port" type="number" min="0" step="any" placeholder="e.g. 150" required></label>
+            <label>Simultaneity (optional)
+              <input name="s_simultaneity" type="number" min="0" max="1" step="any"
+                     placeholder="1.0: every port at full power (the worst case)">
+            </label>
+            <button type="button" class="secondary remove-station">Remove this station</button>
+          </li>
+        </template>
         <section class="result-card" aria-labelledby="result-title">
           <h2 id="result-title">Results</h2>
           <div id="result" class="result-output" aria-live="polite"></div>

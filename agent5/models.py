@@ -7,17 +7,22 @@
   a subclass whose `verdict` and `confidence` are Literals of only the allowed values, so the
   schema the LLM sees can't express a forbidden choice. Code still checks every submission.
 - InterpretationResult is what Agent 5 returns: the accepted submission plus what code fills in.
+
+Several stations in sequence (stage 2, 2026-12-15): InterpretRequest takes either one station (grid_result,
+check_result, station_profile) or a sequence (sequence_result, step_checks, station_profiles): one verdict on the
+whole set of stations. The output (InterpretationResult) is unchanged.
 """
 
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_serializer, model_validator
 
-from agent3.models import GridResult
+from agent3.models import GridResult, omit_when_empty
 from agent4.models import CheckResult
 from rubric import Confidence, FiredRule, RequiredStatement, RuleEvaluation, Verdict
+from sequence_models import SequenceResult, StepCheck
 from station import StationProfile
 
 __all__ = [
@@ -38,19 +43,71 @@ class _Strict(BaseModel):
 # --------------------------------------------------------------------------
 
 
+SEQUENCE_FIELDS = ("sequence_result", "step_checks", "station_profiles")
+
+
+def check_one_kind(data) -> None:
+    """Exactly one of: one station (grid_result, check_result and station_profile), or a sequence (sequence_result,
+    with one step check and one station profile per station, in step order). Shared with Agent 6's ReviewRequest."""
+    single = [f for f in ("grid_result", "check_result", "station_profile") if getattr(data, f) is not None]
+    if data.sequence_result is None:
+        if data.step_checks or data.station_profiles:
+            raise ValueError("step_checks and station_profiles come only with a sequence_result")
+        missing = [f for f in ("grid_result", "check_result", "station_profile") if f not in single]
+        if missing:
+            raise ValueError(f"give one station (grid_result, check_result and station_profile; missing: "
+                             f"{', '.join(missing)}) or a sequence (sequence_result)")
+        return
+    if single:
+        raise ValueError(f"give either one station or a sequence_result, not both (also given: {', '.join(single)})")
+    n = len(data.sequence_result.stations)
+    if len(data.station_profiles) != n or len(data.step_checks) != n:
+        raise ValueError(f"a sequence of {n} stations needs {n} station_profiles and {n} step_checks (got "
+                         f"{len(data.station_profiles)} and {len(data.step_checks)})")
+    if [c.step for c in data.step_checks] != [s.step for s in data.sequence_result.stations]:
+        raise ValueError("step_checks must follow the sequence's steps in order")
+
+
 class InterpretRequest(_Strict):
-    """What Agent 5 receives. Built by the node wrapper from the run state's slots."""
+    """What Agent 5 receives. Built by the node wrapper from the run state's slots: one station, or (stage 2) a
+    completed sequence of stations."""
 
     run_id: str = Field(description="The run this belongs to.")
-    grid_result: GridResult = Field(description="Agent 3's output. Its status must be 'ok'.")
-    check_result: CheckResult = Field(description="Agent 4's output. Its outcome must be proceed or proceed_with_warnings.")
-    station_profile: StationProfile
+    grid_result: Optional[GridResult] = Field(
+        default=None, description="One station: Agent 3's output. Its status must be 'ok'.")
+    check_result: Optional[CheckResult] = Field(
+        default=None, description="One station: Agent 4's output. Its outcome must be proceed or proceed_with_warnings.")
+    station_profile: Optional[StationProfile] = Field(default=None, description="One station: its profile.")
+    sequence_result: Optional[SequenceResult] = Field(
+        default=None, description="A sequence: the original grid against the grid with every station "
+                                  "(runs/<run_id>/sequence/sequence_result.json). Not with the one-station fields.")
+    step_checks: list[StepCheck] = Field(
+        default_factory=list, description="A sequence: each step's Agent 4 result (outcome, warnings, needs_review), "
+                                          "in step order.")
+    station_profiles: list[StationProfile] = Field(
+        default_factory=list, description="A sequence: every station's profile, in step order.")
     guidance: Optional[str] = Field(
         default=None,
         description="The Orchestrator's corrective note for a rerun. It may only point to data already in the input.",
     )
     llm_model: Optional[str] = Field(
         default=None, description="A model override for this call. Without it: AGENT5_LLM_MODEL, then FLOW_LLM_MODEL.")
+
+    @model_validator(mode="after")
+    def _one_kind(self) -> "InterpretRequest":
+        check_one_kind(self)
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_sequence_fields(self, handler):
+        data = omit_when_empty(handler(self), SEQUENCE_FIELDS)
+        if self.sequence_result is not None:   # a sequence: the one-station fields are always empty
+            data = {k: v for k, v in data.items() if k not in ("grid_result", "check_result", "station_profile")}
+        return data
+
+    @property
+    def is_sequence(self) -> bool:
+        return self.sequence_result is not None
 
 
 # --------------------------------------------------------------------------
