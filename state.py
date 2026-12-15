@@ -8,6 +8,10 @@ counters, the history log and the final output.
 
 The fields under "routing bookkeeping" are the Orchestrator's own working values (where to go next,
 why the run stopped, the guidance for an Agent 5 rerun); they are not agent outputs.
+
+Several stations in sequence (stage 1, 2026-12-15): the fields under "sequence" hold the up-front check's plans,
+the current step and the completed steps' records. Going back within a step clears only that step's slots
+(`cleared_after`), never `steps` or `sequence_plans`. All empty for a single station.
 """
 
 from __future__ import annotations
@@ -17,8 +21,10 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agent1.models import Counters, EvaluationRequest, FinalOutput, HistoryEntry, Notice, RuleAssignment, StopReason
-from agent3.models import GridResult
+from agent1.models import (
+    Counters, EvaluationRequest, FinalOutput, HistoryEntry, Notice, RuleAssignment, StepRecord, StopReason,
+)
+from agent3.models import ConnectionPlan, GridResult, Snapshot
 from agent4.models import CheckResult
 from agent5.models import InterpretationResult
 from agent6.models import ReviewResult
@@ -96,6 +102,21 @@ class RunState(BaseModel):
     level_model_file: Optional[str] = Field(
         default=None, description="The generated master Agent 3 studies instead of the form's model file "
                                   "(a level other than as modelled).")
+
+    # --- sequence (several stations, stage 1): empty for a single station ---
+    sequence_plans: list[ConnectionPlan] = Field(default_factory=list, description="The up-front check's plans, "
+                                                                                    "one per station, in order.")
+    current_step: Optional[int] = Field(default=None, description="The step being studied (1-based). Empty: not a "
+                                                                  "sequence, or before step 1.")
+    steps: list[StepRecord] = Field(default_factory=list, description="The completed steps' records.")
+    previous_with_station: Optional[Snapshot] = Field(
+        default=None, description="The previous step's with-station result, for the consistency check.")
+    first_grid_result: Optional[GridResult] = Field(
+        default=None, description="Step 1's result: its baseline is the original grid (the sequence result).")
+    precheck_stop_station: Optional[int] = Field(
+        default=None, description="The station the up-front check stopped at (1-based), if it stopped.")
+    steps_json: Optional[dict[str, Any]] = Field(default=None, description="What runs/<run_id>/steps.json holds "
+                                                                           "(written when the run ends).")
 
 
 def cleared_after(target: str) -> dict[str, None]:

@@ -143,6 +143,14 @@ ROWS = [
     # (agent, outcome, kwargs, rule_id, action, target, stop_reason)
     ("orchestrator", "ok", {}, "R-INTAKE-OK", "next_agent", "agent3", None),
     ("orchestrator", "invalid_input", {}, "R-INTAKE-INVALID", "stop", None, "invalid_input"),
+    # several stations in sequence: the intake goes to the up-front check; Agent 4's proceed ends the step
+    ("orchestrator", "ok", dict(sequence=True), "R-INTAKE-SEQUENCE", "next_agent", "sequence_check", None),
+    ("orchestrator", "ok", dict(sequence=False), "R-INTAKE-OK", "next_agent", "agent3", None),
+    ("orchestrator", "invalid_input", dict(sequence=True), "R-INTAKE-INVALID", "stop", None, "invalid_input"),
+    ("agent4", "proceed", dict(sequence=True), "R-A4-PROCEED-STEP", "next_agent", "step_end", None),
+    ("agent4", "proceed_with_warnings", dict(sequence=True), "R-A4-PROCEED-STEP", "next_agent", "step_end", None),
+    ("agent4", "blocked", dict(sequence=True), "R-A4-BLOCKED", "back_to", "agent3", None),
+    ("agent3", "ok", dict(sequence=True), "R-A3-OK", "next_agent", "agent4", None),
     ("agent3", "ok", {}, "R-A3-OK", "next_agent", "agent4", None),
     ("agent3", "model_not_found", {}, "R-A3-MODEL-NOT-FOUND", "stop", None, "setup_problem"),
     ("agent3", "compile_failed", {}, "R-A3-COMPILE-FAILED", "stop", None, "setup_problem"),

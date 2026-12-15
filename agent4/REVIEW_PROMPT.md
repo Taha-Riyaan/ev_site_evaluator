@@ -2,7 +2,7 @@
 name: agent4-result-review
 description: Agent 4 (Result Checker), Layer 2. Rates whether a grid study's numbers are physically and electrically plausible. Sent as the system prompt of one structured-output call.
 metadata:
-  version: 0.2.0
+  version: 0.3.0
 ---
 
 # Review a grid study's results for plausibility
@@ -16,6 +16,7 @@ You review the results of one power-flow study on a distribution feeder. A new E
 - `connection`: how the station was connected: the chosen bus and its level, the action (`direct`, `existing_transformer` or `new_transformer`), the building bus, any new transformer (size, voltages, impedance) and the loads (a DC fast station is one three-phase load; business Level 2 is one single-phase load per wire pair, A-B, B-C or C-A, so the three wires can be unevenly loaded). The feeder kW change includes the new transformer's losses, so it is a little above `charger_kw`.
 - `baseline` and `with_charger`: each snapshot's feeder kW and kvar, losses, minimum and maximum voltage (pu, line-to-neutral), the chosen bus's voltage per node (`charger_bus_v_pu`), the building bus's voltage per node (`building_bus_v_pu`; empty in the baseline when the building bus is new), every voltage violation (node, kind, value), every thermal violation (element, % of its normal rating), regulator taps and capacitor states.
 - `comparison`: computed by code from the two snapshots. The changes in feeder kW, kvar and losses; the voltage change at each chosen-bus node (and at each building-bus node, when it existed before); the largest voltage drop on the feeder; the regulator tap and capacitor changes; the violation counts by label and kind; and a table of the worst 10 violations per label and kind. Labels: `new` (only with the charger), `made_worse` (worse by more than 0.001 pu, or more than 1 percentage point for thermal), `unchanged`, `resolved` (only in the baseline).
+- `prior_stations` (only when stations were studied one after another): the earlier stations' connection plans. **The baseline already includes them; their loads and transformers are not part of this step's change.**
 - `caveats`: factual flags from the study, each with a code and a detail.
 - `code_checks`: the code checks already run on these numbers (C01, C02: both snapshots exist; C04: voltages possible and within a sanity range; C09: the min/max agree with the violation lists; C10: the chosen-bus and building-bus voltages didn't rise when no control changed). Each has an outcome, a detail and the values it used.
 

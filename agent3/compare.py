@@ -63,9 +63,10 @@ def _beyond_limit(row: ViolationRow, limits: Limits) -> float:
     }[row.kind]
 
 
-def build_comparison(baseline: Snapshot, with_charger: Snapshot,
-                     largest_drop: Optional[LargestDropInput], limits: Limits) -> Comparison:
-    """Compare the two snapshots. Matching is by (node or element, kind)."""
+def all_rows(baseline: Snapshot, with_charger: Snapshot) -> list[ViolationRow]:
+    """Every violation of either snapshot as a labelled row (not just the worst N), sorted by (element, kind).
+    Matching is by (node or element, kind). v0.5.0: Agent 1 uses it to find the step that first gave a
+    sequence's combined change."""
     b, c = baseline, with_charger
     (v0, lv0), (v1, lv1) = _violations(b, "baseline"), _violations(c, "with_charger")
 
@@ -77,11 +78,18 @@ def build_comparison(baseline: Snapshot, with_charger: Snapshot,
             raise ValueError(f"{key[0]}: level '{l0}' in the baseline but '{l1}' with the charger")
         return l0 or l1
 
-    rows = [
+    return [
         ViolationRow(element=key[0], kind=key[1], baseline_value=v0.get(key), with_charger_value=v1.get(key),
                      label=_label(key[1], v0.get(key), v1.get(key)), level=level_of(key))
         for key in sorted(set(v0) | set(v1))
     ]
+
+
+def build_comparison(baseline: Snapshot, with_charger: Snapshot,
+                     largest_drop: Optional[LargestDropInput], limits: Limits) -> Comparison:
+    """Compare the two snapshots. Matching is by (node or element, kind)."""
+    b, c = baseline, with_charger
+    rows = all_rows(b, c)
 
     # violation_counts: all assessed levels together. violation_counts_by_level: voltage only, per level.
     # The worst-N table keeps N per label and kind, and for voltage rows per level too, so a flood of

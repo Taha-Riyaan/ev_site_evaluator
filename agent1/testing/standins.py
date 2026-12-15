@@ -4,6 +4,8 @@
 - Agents 4, 5 and 6 are their REAL runners, driven by their own scripted LLM stand-ins, so the graph
   exercises real outcomes, guidance and reruns. Agent 6's stand-in approves unless given a script.
 - The bounded LLM is scripted (ScriptedRouter).
+- Several stations in sequence: the up-front check is scripted (ScriptedPlanner), and gr_chain() builds GridResults
+  that chain (step k's baseline is step k-1's with-station result), so the consistency check passes.
 """
 
 from __future__ import annotations
@@ -13,7 +15,9 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from agent1.agents import Agents
-from agent3.models import GridRequest, GridResult, RunFacts
+from agent3.compare import build_comparison
+from agent3.models import ConnectionPlan, GridRequest, GridResult, RunFacts
+from agent3.runner import SequencePlan
 from agent4.models import CheckRequest, CheckResult
 from agent4.runner import run_result_checker
 from agent4.settings import load_settings as load_agent4_settings
@@ -66,8 +70,58 @@ class ScriptedGrid:
         out = self.outputs[len(self.calls) - 1]
         if isinstance(out, Exception):
             raise out
-        return out.model_copy(update={"request": out.request.model_copy(update={
-            "model_file": request.model_file, "bus": request.bus})})
+        update = {"request": out.request.model_copy(update={
+            "model_file": request.model_file, "bus": request.bus, "prior_stations": request.prior_stations,
+            "planned_connection": request.planned_connection})}
+        if request.planned_connection is not None and out.run_facts.connection is not None:
+            # a step of a sequence: the real Agent 3 studies the planned connection
+            update["run_facts"] = out.run_facts.model_copy(update={"connection": request.planned_connection})
+        return out.model_copy(update=update)
+
+
+def plan_for(bus: str, case: str = "ok_600") -> ConnectionPlan:
+    """The fixture's connection plan with its bus and names moved to `bus` (plumbing only: no grid behind it)."""
+    plan = gr_ok(case).run_facts.connection
+    return ConnectionPlan.model_validate_json(plan.model_dump_json().replace('"60"', f'"{bus}"')
+                                              .replace("_60", f"_{bus}").replace('"60.', f'"{bus}.'))
+
+
+def gr_chain(n: int, case: str = "ok_600", worse_pct: float = 10.0) -> list[GridResult]:
+    """n GridResults that chain like a sequence: step 1 is the fixture; step k's baseline is step k-1's with-station
+    snapshot, and its with-station snapshot adds step 1's rise in feeder power and losses and `worse_pct` to every
+    overloaded element's loading (so every thermal row is made worse). The comparison is rebuilt by Agent 3's code
+    from the snapshots; the largest voltage drop is step 1's (the LN tables aren't synthesised)."""
+    first = gr_ok(case)
+    d_kw = first.with_charger.feeder_kw - first.baseline.feeder_kw
+    d_losses = first.with_charger.losses_kw - first.baseline.losses_kw
+    out, prev = [first], first.with_charger
+    for _ in range(2, n + 1):
+        wc = prev.model_copy(update={
+            "feeder_kw": prev.feeder_kw + d_kw, "losses_kw": prev.losses_kw + d_losses,
+            "thermal_violations": [v.model_copy(update={"loading_pct": v.loading_pct + worse_pct})
+                                   for v in prev.thermal_violations]})
+        comparison = build_comparison(prev, wc, first.largest_voltage_drop, first.request.limits)
+        out.append(GridResult.model_validate({**first.model_dump(), "baseline": prev.model_dump(),
+                                              "with_charger": wc.model_dump(),
+                                              "comparison": comparison.model_dump()}))
+        prev = wc
+    return out
+
+
+class ScriptedPlanner:
+    """The up-front check's stand-in: plans every station (plan_for its bus), or stops at station `stop_at` with
+    `stop` (status, stage, reason). Records each call; never calls an LLM or the grid."""
+
+    def __init__(self, stop_at: Optional[int] = None, stop: tuple = ("bus_not_found", "bus_check", "x")):
+        self.stop_at, self.stop = stop_at, stop
+        self.calls: list[dict] = []
+
+    async def __call__(self, requests: list[GridRequest], *, run_dir: Path) -> SequencePlan:
+        self.calls.append({"requests": requests, "run_dir": run_dir})
+        if self.stop_at is not None:
+            return SequencePlan(plans=[plan_for(r.bus) for r in requests[:self.stop_at - 1]], stop=self.stop,
+                                failed_index=self.stop_at)
+        return SequencePlan(plans=[plan_for(r.bus) for r in requests])
 
 
 class ScriptedRouter:
@@ -95,14 +149,17 @@ class Sleeps:
 
 def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = None,
                 interpreter: Optional[ScriptedInterpreter] = None, router: Optional[ScriptedRouter] = None,
-                agent4: Any = None, response_reviewer: Optional[ScriptedResponseReviewer] = None) -> Agents:
-    """`reviewer` is Agent 4's scripted LLM; `response_reviewer` is Agent 6's (approves every time by default)."""
+                agent4: Any = None, response_reviewer: Optional[ScriptedResponseReviewer] = None,
+                planner: Optional[ScriptedPlanner] = None) -> Agents:
+    """`reviewer` is Agent 4's scripted LLM; `response_reviewer` is Agent 6's (approves every time by default);
+    `planner` is the up-front check of a sequence (plans every station by default)."""
     reviewer = reviewer or ScriptedReviewer()
     response_reviewer = response_reviewer or ScriptedResponseReviewer()
 
-    async def run4(request: CheckRequest, *, runs_root: Path, attempt: int) -> CheckResult:
+    async def run4(request: CheckRequest, *, runs_root: Path, attempt: int,
+                   run_dir: Optional[Path] = None) -> CheckResult:
         return await run_result_checker(request, runs_root=runs_root, settings=load_agent4_settings(), llm=reviewer,
-                                        attempt=attempt)
+                                        attempt=attempt, run_dir=run_dir)
 
     async def run5(request, *, runs_root: Path, attempt: int):
         return await run_interpreter(request, runs_root=runs_root, settings=load_agent5_settings(), llm=interpreter,
@@ -113,7 +170,7 @@ def make_agents(grid: ScriptedGrid, *, reviewer: Optional[ScriptedReviewer] = No
                                   attempt=attempt)
 
     return Agents(agent3=grid, agent4=agent4 or run4, agent5=run5, agent6=run6,
-                  router=router or ScriptedRouter(), sleep=Sleeps())
+                  router=router or ScriptedRouter(), sleep=Sleeps(), sequence_check=planner or ScriptedPlanner())
 
 
 def auto_answer(request) -> dict:

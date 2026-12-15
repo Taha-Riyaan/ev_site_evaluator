@@ -4,6 +4,8 @@
     plus: escalate (Agent 5's ladder), route_llm (the bounded LLM), reruns and back_to moves (including the
     review-driven Agent 5 rerun after Agent 6's first review)
 
+    intake -> sequence_check -> [agent3 -> agent4 -> step_end] x N -> finish     (several stations, stage 1)
+
 Every node sets `next_node`; one conditional edge per node follows it. The run ID (Agent 3's format,
 <UTC stamp>_<6 hex>) is the checkpoint thread ID, so a run interrupted by a failure can resume with
 `resume_evaluation(run_id)` from its last completed step, without paying for Agent 3 again.
@@ -42,7 +44,8 @@ import rubric
 import state as st
 import station
 
-NODES = ("intake", "agent3", "agent4", "agent5", "agent6", "escalate", "route_llm", "finish")
+NODES = ("intake", "sequence_check", "agent3", "agent4", "agent5", "agent6", "escalate", "route_llm", "step_end",
+         "finish")
 RECURSION_LIMIT = 100  # LangGraph's own step cap; the run's real limits are the counters (§2.6)
 
 # Our model classes, allowed when a checkpoint is loaded (everything else is refused, not just warned about).
@@ -50,6 +53,11 @@ _CHECKPOINT_CLASSES = [
     m1.EvaluationRequest, m1.Counters, m1.HistoryEntry, m1.ModelTokens, m1.RuleAssignment, m1.FinalOutput,
     m3.GridResult, m4.CheckResult, m5.InterpretationResult, m6.ReviewResult, m6.Edit, m6.MajorIssue,
     st.RunState, st.StopInfo, st.PendingChoice, station.StationProfile, rubric.FiredRule,
+    # several stations in sequence (stage 1)
+    m1.StationEntry, m1.FailedStep, m1.StepRecord, m1.StepComparison, m1.ChangedRow, m1.AgentUsage, m1.StepRow,
+    m1.SequenceResult, m1.SequenceComparison, m1.SequenceRow, m1.SequenceStation,
+    m3.ConnectionPlan, m3.PlannedTransformer, m3.PlannedLoad, m3.PriorStation, m3.Snapshot, m3.ViolationRow,
+    m3.TapChange, m4.CheckWarning,
 ]
 CHECKPOINT_SERDE = JsonPlusSerializer(
     allowed_msgpack_modules=[(c.__module__, c.__name__) for c in _CHECKPOINT_CLASSES])
@@ -136,8 +144,18 @@ class LevelsOutcome:
     stopped: Optional[tuple[m1.FinalOutput, list[m1.HistoryEntry]]] = None
 
 
+def wants_sequence(form: Any) -> bool:
+    """True when the form lists several stations (`stations`): one run through the graph, step after step."""
+    if isinstance(form, m1.EvaluationRequest):
+        return form.stations is not None
+    return isinstance(form, dict) and form.get("stations") is not None
+
+
 def wants_levels(form: Any) -> bool:
-    """True when the form asks for more than one load level (the single-level path stays exactly as it was)."""
+    """True when the form asks for more than one load level (the single-level path stays exactly as it was).
+    A sequence of stations never takes this path: with load_levels 'standard' its intake stops it (invalid_input)."""
+    if wants_sequence(form):
+        return False
     if isinstance(form, m1.EvaluationRequest):
         choice = form.load_levels
     elif isinstance(form, dict):

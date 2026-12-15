@@ -12,6 +12,15 @@ SAME connection with its OWN copy of the rules (build plan §3-§5): its own siz
 its own station model (a derived master with a relative Redirect, the station's elements, MakeBusList and
 SetkVBase), written to the `_derived` folder next to the feeder as <model stem>__reference_<case>.dss. It never imports agent3.connection, so the two
 check each other. The baseline is solved on the feeder file itself; the with-station run on the derived master.
+
+v0.5.0: several stations in sequence (SEQ_CASES). The key holds a sequence's LAST step: its baseline is solved on
+a combined model of the earlier stations, its with-station run on a combined model of every station. The
+reference has its own copy of the combining rules (one Redirect, each station's elements in order, one MakeBusList,
+then each new bus's SetkVBase) and of the naming rule (a name an earlier station took gets _2, _3 ...), written
+as <model stem>__reference_<case>_baseline.dss and <model stem>__reference_<case>.dss.
+
+    # only some cases, merged into an existing key (the other cases are kept as they are)
+    ... -m agent3.testing.reference ... --cases seq_60_67 seq_60_60 --merge
 """
 
 from __future__ import annotations
@@ -45,6 +54,13 @@ PAD_480 = (500, 750, 1000, 1500, 2000, 2500)        # Con Edison EO-6229 §4.8.6
 DRY = (15, 30, 45, 75, 112.5, 150, 225, 300, 500, 750, 1000)  # US DOE 10 CFR 431.196
 XHL = 5.75                                          # EO-5015 App. D top of range; DOE normal range (dry-type)
 PAIR_NODES = [("ab", "1.2"), ("bc", "2.3"), ("ca", "3.1")]  # port 1 A-B, port 2 B-C, port 3 C-A, repeat
+
+# v0.5.0: case -> the stations in step order, (bus, station type, ports, kW per port) each. The key holds the last
+# step (here step 2): another 4.16 kV bus, and the same bus twice.
+SEQ_CASES = {
+    "seq_60_67": [("60", "dc_fast", 4, 150.0), ("67", "dc_fast", 4, 150.0)],
+    "seq_60_60": [("60", "dc_fast", 4, 150.0), ("60", "dc_fast", 4, 150.0)],
+}
 
 
 def key_snapshot(snap) -> dict:
@@ -86,16 +102,46 @@ def reference_connection(bus: str, kv_ll: float, station: str, ports: int, kw_pe
             "transformer": {"name": tx, "kva": kva, "kvs": [kv_ll, lv], "xhl": XHL}, "loads": loads}
 
 
-def master_lines(model: Path, bus: str, conn: dict) -> list[str]:
+def renamed(conn: dict, taken: dict[str, set]) -> dict:
+    """The reference's own naming rule (v0.5.0): a transformer, building bus or load name an earlier station took
+    gets _2, _3 ... (case-insensitive); a load's bus1 follows its building bus."""
+    def free(name: str, kind: str) -> str:
+        new, k = name, 1
+        while new.lower() in taken[kind]:
+            k += 1
+            new = f"{name}_{k}"
+        taken[kind].add(new.lower())
+        return new
+    old_bldg = conn["building_bus"]
+    tx, bldg = free(conn["transformer"]["name"], "transformer"), free(old_bldg, "bus")
+    loads = [{**ld, "name": free(ld["name"], "load"), "bus1": bldg + ld["bus1"][len(old_bldg):]}
+             for ld in conn["loads"]]
+    return {**conn, "building_bus": bldg, "transformer": {**conn["transformer"], "name": tx}, "loads": loads}
+
+
+def element_lines(bus: str, conn: dict) -> list[str]:
     t = conn["transformer"]
-    lines = [f'Redirect "../{model.name}"',   # the file is in <feeder folder>/_derived/
-             f"New Transformer.{t['name']} phases=3 windings=2 buses=[{bus}.1.2.3 {conn['building_bus']}.1.2.3] "
+    lines = [f"New Transformer.{t['name']} phases=3 windings=2 buses=[{bus}.1.2.3 {conn['building_bus']}.1.2.3] "
              f"kVs=[{t['kvs'][0]!r} {t['kvs'][1]!r}] kVAs=[{t['kva']!r} {t['kva']!r}] XHL={t['xhl']!r}"]
     for ld in conn["loads"]:
         lines.append(f"New Load.{ld['name']} phases={ld['phases']} bus1={ld['bus1']} kV={ld['kv']!r} "
                      f"kW={ld['kw']!r} pf=1.0 model=1 status=fixed")
-    lines += ["MakeBusList", f"SetkVBase bus={conn['building_bus']} kVLL={conn['building_bus_kv_ll']!r}"]
     return lines
+
+
+def combined_master_lines(model: Path, stations: list[tuple[str, dict]]) -> list[str]:
+    """One Redirect (the file is in <feeder folder>/_derived/), each station's elements in order, one MakeBusList,
+    then each station's new bus's SetkVBase."""
+    lines = [f'Redirect "../{model.name}"']
+    for bus, conn in stations:
+        lines += element_lines(bus, conn)
+    lines.append("MakeBusList")
+    lines += [f"SetkVBase bus={conn['building_bus']} kVLL={conn['building_bus_kv_ll']!r}" for _, conn in stations]
+    return lines
+
+
+def master_lines(model: Path, bus: str, conn: dict) -> list[str]:
+    return combined_master_lines(model, [(bus, conn)])
 
 
 def main():
@@ -103,6 +149,9 @@ def main():
     ap.add_argument("--powermcp", required=True, help="Path to the PowerMCP repo root (or its OpenDSS server's parent)")
     ap.add_argument("--feeder", required=True, help="Path to IEEE123Master.dss")
     ap.add_argument("--out", default=str(HERE / "answer_key.json"))
+    ap.add_argument("--cases", nargs="*", choices=[*CASES, *SEQ_CASES], help="only these study cases (default: all)")
+    ap.add_argument("--merge", action="store_true", help="keep the other cases of the existing key at --out (with "
+                    "its tolerances and header); only the cases run here are replaced or added")
     ap.add_argument("--max-control-iter", type=int, help="max_control_iter for every solve. Default: Agent 3's setting "
                     "AGENT3_MAX_CONTROL_ITER, when agent3.settings can be imported (the PowerMCP Python usually lacks "
                     "pydantic-settings: then pass the value)")
@@ -157,27 +206,28 @@ def main():
                        "Static control, solver defaults, LN 0.95-1.05, norm_amps 100%",
            "tolerances": {"kw": 3.0, "losses_kw": 2.0, "pu": 0.002, "pct": 1.0},
            "cases": {}}
-    for case, (bus, station, ports, kpp) in CASES.items():
+    def study(case, bus, station, ports, kpp, base_file: Path, conn: dict, with_lines: list[str],
+              building_before=None) -> dict:
+        """One key entry: the baseline solved on `base_file`, the with-station run on a derived master holding
+        `with_lines`; `conn` is the studied station's connection."""
         req = GridRequest(model_file=str(feeder), bus=bus, charger=ChargerSpec(
             kw=ports * kpp, station_type=station, ports=ports, kw_per_port=kpp))
         lim = req.limits
-        CF.compile_opendss_file(str(feeder), force_recompile=True)
+        CF.compile_opendss_file(str(base_file), force_recompile=True)
         summ = P(M.get_model_summary_records())
         b = P(M.get_buses_records())
         i = b["name"].index(bus)
-        kv_ll = b["kv_base"][i] * SQRT3
-        conn = reference_connection(bus, kv_ll, station, ports, kpp)
         regs = {r.lower() for r in P(M.get_regcontrols_records())["transformer"]}  # names differ in case between tables (8500)
         caps = [n.split(".", 1)[1] for n in P(M.get_pd_elements_records())["name"] if n.startswith("capacitor.")]
         s0 = solve()
-        b0, v0, ln0, _, _ = record(bus, regs, caps, lim)
+        b0, v0, ln0, _, _ = record(bus, regs, caps, lim, building_before)
 
         master = derived / f"{feeder.stem}__reference_{case}.dss"
-        master.write_text("\n".join(master_lines(feeder, bus, conn)) + "\n", encoding="utf-8")
+        master.write_text("\n".join(with_lines) + "\n", encoding="utf-8")
         CF.compile_opendss_file(str(master), force_recompile=True)
         summ1 = P(M.get_model_summary_records())
         b1_tab = P(M.get_buses_records())
-        j = [n.lower() for n in b1_tab["name"]].index(conn["building_bus"])
+        j = [n.lower() for n in b1_tab["name"]].index(conn["building_bus"].lower())
         s1 = solve()
         b1, v1, ln1, tr1, lp1 = record(bus, regs, caps, lim, conn["building_bus"])
         comp = C.compare(b0, b1, v0, v1, ln0, ln1, lim)
@@ -188,11 +238,11 @@ def main():
                                             ln0, ln1, lim).violation_table)
             labels.setdefault(row.label, {}).setdefault(kind, []).append(el)
         tname = conn["transformer"]["name"]
-        trow = {k: tr1[k][[n.lower() for n in tr1["name"]].index(tname)] for k in ("buses", "conns", "kvs", "kvas",
-                                                                                  "xhl", "%rs")}
-        k_tx = [x.lower() for x in lp1["records"]["index"]].index(f"transformer.{tname}")
+        trow = {k: tr1[k][[n.lower() for n in tr1["name"]].index(tname.lower())] for k in ("buses", "conns", "kvs",
+                                                                                          "kvas", "xhl", "%rs")}
+        k_tx = [x.lower() for x in lp1["records"]["index"]].index(f"transformer.{tname}".lower())
         tx_loading = {c: lp1["records"][c][k_tx] for c in lp1["records"] if c != "index"}
-        key["cases"][case] = {
+        return {
             "bus": bus, "kw": ports * kpp, "station_type": station, "ports": ports, "kw_per_port": kpp,
             "run_facts": {"bus_nodes": b["nodes"][i], "bus_kv_base_ln": b["kv_base"][i],
                           "charger_kv_ll": conn["loads"][0]["kv"],
@@ -208,6 +258,35 @@ def main():
                            "violation_counts": comp.violation_counts,
                            "violations_by_label": {l: {k: sorted(v) for k, v in d.items()} for l, d in labels.items()}},
         }
+
+    def kv_ll_of(bus: str) -> float:
+        CF.compile_opendss_file(str(feeder), force_recompile=True)
+        b = P(M.get_buses_records())
+        return b["kv_base"][b["name"].index(bus)] * SQRT3
+
+    wanted = set(a.cases) if a.cases else None
+    for case, (bus, station, ports, kpp) in CASES.items():
+        if wanted is not None and case not in wanted:
+            continue
+        conn = reference_connection(bus, kv_ll_of(bus), station, ports, kpp)
+        key["cases"][case] = study(case, bus, station, ports, kpp, feeder, conn, master_lines(feeder, bus, conn))
+
+    # v0.5.0: the last step of each sequence, after the earlier stations (planned on the original feeder, in order)
+    for case, stations in SEQ_CASES.items():
+        if wanted is not None and case not in wanted:
+            continue
+        taken = {"transformer": set(), "bus": set(), "load": set()}
+        planned = [(bus, renamed(reference_connection(bus, kv_ll_of(bus), st, n, kpp), taken))
+                   for bus, st, n, kpp in stations]
+        base = derived / f"{feeder.stem}__reference_{case}_baseline.dss"
+        base.write_text("\n".join(combined_master_lines(feeder, planned[:-1])) + "\n", encoding="utf-8")
+        bus, st, n, kpp = stations[-1]
+        entry = study(case, bus, st, n, kpp, base, planned[-1][1], combined_master_lines(feeder, planned))
+        entry["prior_stations"] = [{"bus": b_, "station_type": s_, "ports": n_, "kw_per_port": k_, "connection": c_}
+                                   for (b_, s_, n_, k_), (_, c_) in zip(stations[:-1], planned[:-1])]
+        entry["step"] = len(stations)
+        key["cases"][case] = entry
+
     # the failure cases (each stops in Agent 3's preflight, before any LLM call)
     key["cases"]["bad_bus"] = {"bus": "999", "kw": 600.0, "station_type": "dc_fast", "ports": 4, "kw_per_port": 150.0,
                                "expect_status": "bus_not_found", "expect_stage": "bus_check"}
@@ -224,11 +303,20 @@ def main():
     key["cases"]["missing_file"] = {"bus": "60", "kw": 600.0, "station_type": "dc_fast", "ports": 4,
                                     "kw_per_port": 150.0, "model_file": "does_not_exist.dss",
                                     "expect_status": "model_not_found", "expect_stage": "compile"}
+    if wanted is not None:  # only the study cases asked for (the failure cases come with a full run)
+        key["cases"] = {c: v for c, v in key["cases"].items() if c in wanted}
     out_path = Path(a.out)
+    if a.merge and out_path.is_file():
+        old = json.loads(out_path.read_text())
+        key = {**old, "cases": {**old["cases"], **key["cases"]},
+               "merged": {"generated": key["generated"], "procedure_version": key["procedure_version"],
+                          "cases": sorted(key["cases"])}}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(key, indent=2))
     print("wrote", a.out)
-    for c in CASES:
+    for c in [*CASES, *SEQ_CASES]:
+        if c not in key["cases"] or (wanted is not None and c not in wanted):
+            continue
         k = key["cases"][c]
         print(c, k["connection"]["transformer"]["kva"], "kVA, dP", round(k["comparison"]["delta_feeder_kw"], 1),
               "counts", k["comparison"]["violation_counts"])

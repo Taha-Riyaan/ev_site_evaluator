@@ -69,12 +69,15 @@ def decide(code_checks: list[CheckItem], review: Optional[LLMReview], llm_error:
 
 
 async def run_result_checker(request: CheckRequest, *, runs_root: Optional[Path] = None,
-                             settings: Optional[Agent4Settings] = None, llm=None, attempt: int = 1) -> CheckResult:
+                             settings: Optional[Agent4Settings] = None, llm=None, attempt: int = 1,
+                             run_dir: Optional[Path] = None) -> CheckResult:
     """Check one Agent 3 result.
 
     `runs_root` defaults to settings.runs_dir (tests and checklists pass their own folder).
     `llm` is any LangChain chat model, or a test stand-in; if None, one is built from settings.
     `attempt` > 1 writes to agent4/attempt_N/, so a rerun never overwrites the first transcript.
+    `run_dir`, if given, is the exact folder to write to instead (like Agent 3's: the Orchestrator passes
+    runs/<run_id>/step_NN/agent4/[attempt_N/] for a step of a sequence).
     """
     gr = request.grid_result
     if gr.status != "ok":
@@ -85,7 +88,8 @@ async def run_result_checker(request: CheckRequest, *, runs_root: Optional[Path]
                                         sanity_v_max_pu=settings.sanity_v_max_pu,
                                         v_rise_tolerance_pu=settings.v_rise_tolerance_pu)
 
-    run_dir = agent_dir(runs_root or settings.runs_dir, request.run_id, "agent4", attempt)
+    run_dir = Path(run_dir) if run_dir is not None else agent_dir(runs_root or settings.runs_dir, request.run_id,
+                                                                  "agent4", attempt)
     run_dir.mkdir(parents=True, exist_ok=True)
     with (run_dir / "transcript.jsonl").open("a", encoding="utf-8") as f:  # append: never overwrite
         def log(kind: str, data: Any) -> None:

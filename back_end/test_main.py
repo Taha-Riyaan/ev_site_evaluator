@@ -177,6 +177,47 @@ def test_the_real_graph_through_the_api(settings, monkeypatch):
     assert fo["notices"] == []                                         # not_reviewed is gone
 
 
+
+def test_a_sequence_in_test_mode_returns_its_steps(settings, monkeypatch):
+    """Several stations in sequence through the endpoint: the real graph with scripted agents; the response
+    carries the content of steps.json. A single-station response has no `steps` key."""
+    import json as _json
+    import agent1.testing.standins as standins
+
+    agents = standins.make_agents(standins.ScriptedGrid(*standins.gr_chain(2)))
+    monkeypatch.setattr(standins, "standin_agents", lambda s: agents)
+    form = {"stations": [{"bus": "60", "station_profile": FORM["station_profile"]},
+                         {"bus": "67", "station_profile": FORM["station_profile"]}]}
+    response = post(form, standin=True)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    fo = body["runs"][0]["final_output"]
+    assert body["test_mode"] is True and fo["run_status"] == "completed" and fo["notices"] == ["sequence_facts_only"]
+    assert [r["step"] for r in body["steps"]["steps"]] == [1, 2] and body["steps"]["summary"] == fo["steps_summary"]
+    saved = _json.loads((settings.runs_dir / body["run_id"] / "steps.json").read_text(encoding="utf-8"))
+    assert saved == body["steps"]
+
+
+def test_a_single_station_response_has_no_steps_key(settings, monkeypatch):
+    async def fake_run_evaluation(form, *, settings, agents, run_id):
+        return SimpleNamespace(final_output=stopped(run_id), history=history())
+
+    monkeypatch.setattr(api, "run_evaluation", fake_run_evaluation)
+    assert "steps" not in post().json()
+
+
+@pytest.mark.parametrize("form", [
+    {**FORM, "stations": [{"bus": "60", "station_profile": FORM["station_profile"]}] * 2},     # both forms
+    {"stations": [{"bus": "60", "station_profile": FORM["station_profile"], "mode": "x"}] * 2},  # unknown field
+])
+def test_invalid_sequence_forms_are_rejected_before_any_run(form, settings, monkeypatch):
+    async def unexpected(*a, **kw):
+        raise AssertionError("an invalid form must not start an evaluation")
+
+    monkeypatch.setattr(api, "run_evaluation", unexpected)
+    assert post(form).status_code == 422
+
+
 def test_the_form_lists_the_review_notices():
     """The web form's notice texts match the Orchestrator's, and not_reviewed is gone (Agent 6)."""
     from agent1.final_output import NOTICE_TEXT

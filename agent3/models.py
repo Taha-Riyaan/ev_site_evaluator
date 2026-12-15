@@ -30,6 +30,12 @@ Code builds the connection plan in the preflight (agent3/connection.py: Connecti
 the station model, a derived master holding the station's elements; the LLM compiles it for the
 with-station run. The baseline still uses the request's own model file.
 
+v0.5.0 (2026-12-15): several stations in sequence. GridRequest.prior_stations lists the stations already
+studied in earlier steps (each with its connection plan); they are part of this step's baseline, a combined
+model code writes (agent3/connection.py). GridRequest.planned_connection is this station's plan from the
+up-front check; the preflight's re-plan must equal it. Both are empty for a single station and are then left
+out of the JSON, so single-station results are unchanged.
+
 Scope: three-phase sites only; constant power (OpenDSS model=1), power factor 1.0, LN voltage
 limits 0.95-1.05 pu, thermal limit 100% of the normal rating.
 """
@@ -38,9 +44,11 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_serializer, model_validator,
+)
 
-PROCEDURE_VERSION = "0.4.0"  # fallback only: the runner reads the version from SKILL.md's metadata
+PROCEDURE_VERSION = "0.5.0"  # fallback only: the runner reads the version from SKILL.md's metadata
 
 # Thresholds for the "made_worse" label.
 VOLTAGE_WORSE_THRESHOLD_PU = 0.001
@@ -120,10 +128,28 @@ class Limits(_Strict):
     )
 
 
+class PriorStation(_Strict):
+    """A station studied in an earlier step of a sequence (v0.5.0). It is part of this step's baseline."""
+
+    bus: str = Field(description="The bus from the form, as entered.")
+    charger: ChargerSpec
+    connection: "ConnectionPlan" = Field(description="Its plan from the up-front check, used unchanged.")
+
+
+def omit_when_empty(data: dict, fields: tuple[str, ...]) -> dict:
+    """Serialization helper: drop the named fields when they are empty, so JSON written before they existed is
+    unchanged (a single-station result has no prior stations)."""
+    for f in fields:
+        if f in data and not data[f]:
+            del data[f]
+    return data
+
+
 class GridRequest(_Strict):
     """What the orchestrator sends Agent 3."""
 
-    model_file: str = Field(description="Path to the master .dss file, under the configured allowed roots.")
+    model_file: str = Field(description="Path to the master .dss file, under the configured allowed roots. In a "
+                                        "sequence: the original feeder (the combined models are built from it).")
     bus: str = Field(description="Bus from the user's form. The runner's preflight checks it is in the model "
                                  "and three-phase before any LLM call.")
     charger: ChargerSpec
@@ -133,6 +159,18 @@ class GridRequest(_Strict):
         description="For tracing and for Agent 5 only; Agent 3 doesn't act on it. 'as_modelled', or the multiplier "
                     "the model's loads were scaled by (e.g. '0.7'; model_file is then a generated master). "
                     "Empty (older results) = as modelled.")
+    prior_stations: list[PriorStation] = Field(
+        default_factory=list,
+        description="v0.5.0: the earlier stations of a sequence, in order. Empty for a single station (and then left "
+                    "out of the JSON).")
+    planned_connection: Optional["ConnectionPlan"] = Field(
+        default=None,
+        description="v0.5.0: this station's plan from the up-front check. The preflight's re-plan must equal it. "
+                    "Empty for a single station (and then left out of the JSON).")
+
+    @model_serializer(mode="wrap")
+    def _omit_sequence_fields(self, handler):
+        return omit_when_empty(handler(self), ("prior_stations", "planned_connection"))
 
 
 # --------------------------------------------------------------------------
@@ -293,6 +331,10 @@ class ConnectionPlan(_Strict):
                                      description="Planned names that were taken, as 'old -> new'.")
     station_master: Optional[str] = Field(
         default=None, description="The derived master holding the station (written by the runner).")
+
+
+PriorStation.model_rebuild()
+GridRequest.model_rebuild()
 
 
 class RunFacts(_Strict):

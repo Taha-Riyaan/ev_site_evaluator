@@ -27,7 +27,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer
 
 from agent1.agents import Agents
 from agent1.graph import LevelsOutcome, new_run_id, run_evaluation, run_evaluation_levels, wants_levels
@@ -35,6 +35,7 @@ from agent1.history import run_cost_detail, step_cost_detail
 from agent1.load_levels import level_name
 from agent1.models import EvaluationRequest, FinalOutput, HistoryEntry
 from agent1.settings import Agent1Settings, load_settings
+from agent3.models import omit_when_empty
 from config import ModelPrice
 from derived_models import _under
 
@@ -90,6 +91,13 @@ class EvaluationResponse(_Strict):
     levels_summary: Optional[str] = Field(default=None, description="The code-built summary line, for load levels.")
     total_cost_usd: Optional[float] = Field(default=None, description="Empty if any LLM step can't be priced.")
     total_cost_notes: list[str] = Field(default_factory=list, description="Why total_cost_usd is empty.")
+    steps: Optional[dict] = Field(default=None, description=(
+        "Several stations in sequence: the content of runs/<run_id>/steps.json (the step table, the original-vs-"
+        "final counts, the summary line, the failed step if any). Left out for one station."))
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_steps(self, handler):
+        return omit_when_empty(handler(self), ("steps",))
 
 
 def _steps(history: list[HistoryEntry], prices: dict[str, ModelPrice]) -> list[Step]:
@@ -141,7 +149,7 @@ def _evaluate(request: EvaluationRequest, run_id: str, settings: Agent1Settings,
         raise RuntimeError("the evaluation finished without a final output")
     run = _run_result(run_id, state.final_output, state.history, settings)
     return EvaluationResponse(run_id=run_id, test_mode=test_mode, runs=[run], total_cost_usd=run.cost_usd,
-                              total_cost_notes=run.cost_notes)
+                              total_cost_notes=run.cost_notes, steps=getattr(state, "steps_json", None))
 
 
 @app.post("/api/evaluations", response_model=EvaluationResponse)
@@ -158,8 +166,9 @@ async def _run(request: EvaluationRequest, standin: bool, settings: Agent1Settin
     if standin:
         from agent1.testing.standins import standin_agents
         agents = standin_agents(settings)
-    log.info("evaluation %s started (bus %s, %s%s)", run_id, request.bus, request.load_levels,
-             ", stand-in" if standin else "")
+    where = (f"bus {request.bus}" if request.stations is None
+             else f"{len(request.stations)} stations: " + ", ".join(s.bus for s in request.stations))
+    log.info("evaluation %s started (%s, %s%s)", run_id, where, request.load_levels, ", stand-in" if standin else "")
     try:
         response = await asyncio.to_thread(_evaluate, request, run_id, settings, agents, standin)
     except Exception as e:  # the run itself failed: say what happened and where its files are

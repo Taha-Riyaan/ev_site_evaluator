@@ -7,6 +7,11 @@ from the routing table, and appends a HistoryEntry. The agents stay stateless.
 Each node returns a partial state update, including `next_node`, which the graph's conditional
 edges follow. Token use is captured around every agent call with LangChain's usage-metadata
 callback, without changing any agent.
+
+Several stations in sequence (stage 1, 2026-12-15): `sequence_check` runs Agent 3's up-front check (code, no LLM)
+after the intake; each step is Agent 3 then Agent 4 for the step's station (folders runs/<run_id>/step_NN/...);
+`step_end` records a completed step, checks it against the previous one, resets the step's limits and starts the
+next step, or ends the run. History entries inside a step carry `site_step`.
 """
 
 from __future__ import annotations
@@ -23,13 +28,21 @@ from agent1.agents import Agents, RouteQuestion, choice_schema
 from agent1.escalation import (
     guidance_for, guidance_numbers_not_in_input, note_numbers_not_in_run, review_guidance, rule_assignment,
 )
-from agent1.final_output import build_final_output, connection_summary, describe_failure
-from agent1.intake import grid_request, intake
+from agent1.final_output import (
+    build_final_output, connection_summary, describe_failure, sequence_connection_summary, sequence_output,
+    sequence_stop_output,
+)
+from agent1.intake import charger_spec, grid_request, intake
 from agent1.limits import count_move
 from agent1.models import HistoryEntry, ModelTokens
 from agent1.rounding import round_sentences
 from agent1.routing import lookup, route_text
+from agent1.sequence import (
+    CHECK_FOLDER, SEQUENCE_FOLDER, combined_counts, sequence_result, snapshot_differences, step_agent_dir,
+    step_record, steps_record, write_json, write_step_files,
+)
 from agent1.settings import Agent1Settings
+from agent3.models import GridRequest, PriorStation
 from agent4.models import CheckRequest
 from agent5.models import InterpretationResult, InterpretRequest
 from agent6.models import ReviewRequest
@@ -108,7 +121,8 @@ class Nodes:
     def _entry(state: RunState, agent: str, attempt: int, started: datetime, outcome: str, route: str,
                tokens: Optional[dict] = None, note: Optional[str] = None) -> HistoryEntry:
         return HistoryEntry(step=len(state.history) + 1, agent=agent, attempt=attempt, started_at=started,
-                            ended_at=_now(), outcome=outcome, route=route, note=note, **(tokens or {}))
+                            ended_at=_now(), outcome=outcome, route=route, note=note,
+                            site_step=state.current_step, **(tokens or {}))
 
     @staticmethod
     def _attempt(state: RunState, agent: str) -> tuple[int, dict[str, int]]:
@@ -174,18 +188,60 @@ class Nodes:
             pass
         # -----------------------------------------------------------------------------------------------
 
-        moves, route = await self._follow_table(state, "orchestrator", outcome, ctx=ctx, detail=result.detail)
+        moves, route = await self._follow_table(state, "orchestrator", outcome, ctx=ctx, detail=result.detail,
+                                                sequence=bool(result.ok and result.request.is_sequence))
         return {**updates, **moves,
                 "history": state.history + [self._entry(state, "orchestrator", 1, started, outcome, route)]}
+
+    # ------------------------------------------------------------------ the up-front check of a sequence
+
+    def _step_request(self, state: RunState, step: int) -> GridRequest:
+        """Step `step`'s request: its station, with the earlier stations and its own plan from the up-front check."""
+        entries, plans = state.request.stations, state.sequence_plans
+        prior = [PriorStation(bus=entries[i].bus, charger=charger_spec(entries[i].station_profile),
+                              connection=plans[i]) for i in range(step - 1)]
+        entry = entries[step - 1]
+        return grid_request(state.request, entry.station_profile, self.settings, bus=entry.bus, prior_stations=prior,
+                            planned_connection=plans[step - 1] if len(plans) >= step else None)
+
+    async def sequence_check(self, state: RunState) -> dict:
+        """Agent 3's up-front check (code, no LLM): every station's connection planned in order on the original
+        feeder. Any stop ends the run before any step, with the station's normal stop reason and routing rule
+        (Agent 3's rows)."""
+        started = _now()
+        entries = state.request.stations
+        requests = [grid_request(state.request, e.station_profile, self.settings, bus=e.bus) for e in entries]
+        sp = await self.agents.sequence_check(requests, run_dir=Path(self.settings.runs_dir) / state.run_id /
+                                              CHECK_FOLDER)
+        if sp.ok:
+            route = f"-> agent3 (sequence check: {len(sp.plans)} stations planned; step 1)"
+            return {"sequence_plans": sp.plans, "current_step": 1, "station_profile": entries[0].station_profile,
+                    "attempts": {}, "next_node": "agent3",
+                    "history": state.history + [self._entry(state, "agent3", 1, started, "ok", route)]}
+        status, stage, reason = sp.stop
+        k = sp.failed_index
+        rule = lookup("agent3", status)
+        if rule is not None and rule.action == "stop":
+            stop_reason, route = rule.stop_reason, f"{route_text(rule)}; sequence check, station {k}"
+        else:  # nothing in the preflight is worth a rerun: report it as a failed study
+            stop_reason, route = "grid_study_failed", f"stop: grid_study_failed (sequence check, station {k})"
+        ctx = {"detail": reason, "bus": entries[k - 1].bus}
+        return {"stop": StopInfo(stop_reason=stop_reason, context=ctx), "precheck_stop_station": k,
+                "next_node": "finish", "history": state.history + [
+                    self._entry(state, "agent3", 1, started, status, route, note=f"station {k}: {reason}")]}
 
     # ------------------------------------------------------------------ Agent 3 (async)
 
     async def agent3(self, state: RunState) -> dict:
         started = _now()
         attempt, attempts = self._attempt(state, "agent3")
-        request = grid_request(state.request, state.station_profile, self.settings, load_level=state.load_level,
-                               level_model_file=state.level_model_file)
-        run_dir = agent_dir(self.settings.runs_dir, state.run_id, "agent3", attempt)
+        if state.current_step is not None:  # a step of a sequence: its station, after the earlier ones
+            request = self._step_request(state, state.current_step)
+            run_dir = step_agent_dir(self.settings.runs_dir, state.run_id, state.current_step, "agent3", attempt)
+        else:
+            request = grid_request(state.request, state.station_profile, self.settings, load_level=state.load_level,
+                                   level_model_file=state.level_model_file)
+            run_dir = agent_dir(self.settings.runs_dir, state.run_id, "agent3", attempt)
         with token_usage() as usage:
             gr = await self.agents.agent3(request, run_id=state.run_id, run_dir=run_dir)
         ctx = {"detail": gr.reason, "bus": request.bus}
@@ -201,10 +257,13 @@ class Nodes:
         started = _now()
         attempt, attempts = self._attempt(state, "agent4")
         request = CheckRequest(run_id=state.run_id, grid_result=state.grid_result, station_profile=state.station_profile)
+        step = {} if state.current_step is None else {"run_dir": step_agent_dir(
+            self.settings.runs_dir, state.run_id, state.current_step, "agent4", attempt)}
         with token_usage() as usage:
-            cr = await self.agents.agent4(request, runs_root=self.settings.runs_dir, attempt=attempt)
+            cr = await self.agents.agent4(request, runs_root=self.settings.runs_dir, attempt=attempt, **step)
         detail = cr.block.reason if cr.block else None
-        moves, route = await self._follow_table(state, "agent4", cr.outcome, ctx={"detail": detail}, detail=detail)
+        moves, route = await self._follow_table(state, "agent4", cr.outcome, ctx={"detail": detail}, detail=detail,
+                                                sequence=state.current_step is not None)
         return {"check_result": cr, "attempts": attempts, **moves,
                 "history": state.history + [
                     self._entry(state, "agent4", attempt, started, cr.outcome, route, usage.tokens)]}
@@ -370,9 +429,51 @@ class Nodes:
             self._entry(state, "orchestrator", 1, started, f"llm_choice: {choice.action}", route, usage.tokens,
                         choice.reason)]}
 
+    # ------------------------------------------------------------------ the end of a step (a sequence)
+
+    async def step_end(self, state: RunState) -> dict:
+        """Agent 4 let step k through: write its results in full, check its baseline against step k-1's
+        with-station result (exact match; a mismatch stops the sequence with grid_study_failed), record the step,
+        then reset the step's limits and slots and start step k+1, or end the run after the last step."""
+        started = _now()
+        k, gr, cr = state.current_step, state.grid_result, state.check_result
+        entries = state.request.stations
+        write_step_files(self.settings.runs_dir, state.run_id, k, gr, cr)
+        consistent = None
+        if k >= 2:
+            diffs = snapshot_differences(state.previous_with_station, gr.baseline)
+            consistent = not diffs
+            if diffs:
+                detail = (f"step {k}'s baseline isn't step {k - 1}'s with-station result, so the steps don't chain: "
+                          + "; ".join(diffs))[:600]
+                route = f"stop: grid_study_failed (consistency check, step {k})"
+                return {"stop": StopInfo(stop_reason="grid_study_failed", context={"detail": detail}),
+                        "next_node": "finish", "history": state.history + [
+                            self._entry(state, "orchestrator", 1, started, "consistency_failed", route, note=detail)]}
+        record = step_record(k, entries[k - 1], gr, cr, consistent=consistent, history=state.history,
+                             prices=self.settings.llm_prices)
+        updates: dict = {"steps": state.steps + [record], "previous_with_station": gr.with_charger}
+        if k == 1:
+            updates["first_grid_result"] = gr
+        if k == len(entries):
+            route = f"-> end (step {k} of {len(entries)} was the last)"
+            updates["next_node"] = "finish"
+        else:
+            # the next step: its own limits, attempts and slots (the counters are per step)
+            route = f"-> agent3 (step {k + 1} of {len(entries)}; limits reset)"
+            updates.update(current_step=k + 1, station_profile=entries[k].station_profile, attempts={},
+                           counters=state.counters.model_copy(update={"agent3_reruns": 0, "reroutes": 0}),
+                           grid_result=None, check_result=None, next_node="agent3")
+        note = "consistency check passed" if consistent else None   # None: step 1 has no previous step
+        return {**updates, "history": state.history + [
+            self._entry(state, "orchestrator", 1, started, "step_done", route, note=note)]}
+
     # ------------------------------------------------------------------ the end of the run
 
     async def finish(self, state: RunState) -> dict:
+        if state.request is not None and state.request.is_sequence and (
+                state.current_step is not None or state.precheck_stop_station is not None):
+            return self._finish_sequence(state)
         stop = state.stop
         answer = delivered_answer(state)
         if stop is None and answer is not None and answer.status == "ok":
@@ -390,3 +491,39 @@ class Nodes:
         (folder / "history.json").write_text(
             json.dumps([e.model_dump(mode="json") for e in state.history], indent=2), encoding="utf-8")
         return {"final_output": out, "next_node": None}
+
+    def _finish_sequence(self, state: RunState) -> dict:
+        """The end of a sequence: steps.json always; after the last step, the sequence result and a facts-only
+        final output (no interpretation, no verdict); after a stop, the stop envelope with the failed step."""
+        stop = state.stop
+        entries = state.request.stations
+        records = state.steps
+        folder = Path(self.settings.runs_dir) / state.run_id
+        needs_review = any(r.needs_review for r in records)
+        plans = [(r.step, r.connection) for r in records]
+        if stop is None:  # every step completed
+            result = sequence_result(state.run_id, folder, entries, records, state.first_grid_result,
+                                     state.grid_result, state.grid_result.request.limits)
+            write_json(folder / SEQUENCE_FOLDER / "sequence_result.json", result)
+            record = steps_record(state.run_id, records, combined_counts(result.comparison))
+            out = sequence_output(run_id=state.run_id, steps=len(state.history), needs_review=needs_review,
+                                  extra_notices=tuple(state.intake_notices), steps_summary=record["summary"],
+                                  connection_summary=sequence_connection_summary(plans))
+        else:
+            before = state.precheck_stop_station is not None
+            k = state.precheck_stop_station if before else state.current_step
+            failed = {"step": k, "bus": entries[k - 1].bus, "stop_reason": stop.stop_reason, "before_steps": before}
+            record = steps_record(state.run_id, records, None, failed)
+            if not before and state.grid_result is not None and state.grid_result.run_facts.connection is not None:
+                plans.append((k, state.grid_result.run_facts.connection))
+            base = build_final_output(run_id=state.run_id, steps=len(state.history), check_result=state.check_result,
+                                      extra_notices=state.intake_notices, stop_reason=stop.stop_reason,
+                                      **stop.context)
+            out = sequence_stop_output(base, step=k, bus=entries[k - 1].bus, total=len(entries), before_steps=before,
+                                       needs_review=needs_review, steps_summary=record["summary"],
+                                       connection_summary=sequence_connection_summary(plans))
+        write_json(folder / "steps.json", record)
+        write_json(folder / "orchestrator" / "final_output.json", out)
+        (folder / "orchestrator" / "history.json").write_text(
+            json.dumps([e.model_dump(mode="json") for e in state.history], indent=2), encoding="utf-8")
+        return {"final_output": out, "steps_json": record, "next_node": None}

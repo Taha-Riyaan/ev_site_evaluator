@@ -29,6 +29,11 @@ class Agent1Settings(FlowSettings):
     max_agent5_reruns: int = Field(default=2, ge=0, validation_alias="AGENT1_MAX_AGENT5_RERUNS")
     max_reroutes: int = Field(default=3, ge=0, validation_alias="AGENT1_MAX_REROUTES")
 
+    # --- Several stations in sequence: at most this many stations in one request (at least 2; one station uses the
+    #     single-station form). A convention, not a sourced number. In a sequence the limits above apply per step ---
+    max_stations: int = Field(default=5, ge=2, validation_alias="AGENT1_MAX_STATIONS",
+                              description="Convention (not sourced): the most stations one sequence may hold.")
+
     # --- Service problems: how long to hold off before a retry (Agent 3's LLM call, Agent 5's service failure).
     #     10 s is a placeholder convention, not a sourced number ---
     retry_wait_seconds: float = Field(

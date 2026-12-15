@@ -31,7 +31,7 @@ from pydantic import ValidationError
 from agent3.artifacts import (
     BASELINE_SOLVED, WITH_CHARGER_SOLVED, ArtifactStore, payload, row_count, same_file,
 )
-from agent3.connection import StationModel, count_problems, master_problems, model_hashes
+from agent3.connection import StationModel, as_plans, count_problems, master_problems, model_hashes, new_buses_of
 from agent3.models import (
     DEFAULT_PRIMARY_MAX_KV_LL, DEFAULT_SERVICE_MAX_KV_LL,
     AgentSubmission, ArtifactRef, Caveat, ConnectionPlan, GridFacts, GridRequest, LargestDropInput, Level, Limits,
@@ -404,6 +404,7 @@ def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest,
     model; the with-station pointers are checked against it."""
     errs: list[str] = []
     plan = station.plan if station is not None else None
+    baseline_file = station.baseline_model if station is not None and station.baseline_model else req.model_file
 
     def art(where: str, art_id: str, tool: str, cls: Optional[str] = None) -> Optional[dict]:
         a = store.get(art_id)
@@ -459,10 +460,12 @@ def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest,
             errs.append(f"{which}.solve: {sp.solve} gave the state '{store.labels.get(sp.solve, solve['state'])}', "
                         f"not '{want}'; point to the converged {which.replace('_', ' ')} solve")
             solve = None
-        # check (d): the baseline is solved on the request's model file, the with-station run on the station model
-        if solve is not None and which == "baseline" and not same_file(solve.get("model_file"), req.model_file):
+        # check (d): the baseline is solved on the baseline model (the request's model file, or in a sequence the
+        # combined model of the earlier stations: v0.5.0), the with-station run on the station model
+        if solve is not None and which == "baseline" and not same_file(solve.get("model_file"), baseline_file):
+            what = "baseline model" if baseline_file != req.model_file else "request's model file"  # one station: as v0.4.0
             errs.append(f"baseline.solve: {solve['id']} was solved on the model {solve.get('model_file')!r}, not the "
-                        f"request's model file {req.model_file!r}; compile that file, solve, and record the baseline")
+                        f"{what} {baseline_file!r}; compile that file, solve, and record the baseline")
             solve = None
         if (solve is not None and which == "with_charger" and store.station_master is not None
                 and not same_file(solve.get("model_file"), store.station_master)):
@@ -525,7 +528,7 @@ def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest,
             if sub.with_charger is not None:
                 tr = store.get(sub.with_charger.transformers)
                 if tr is not None and tr["tool"] == SNAPSHOT_TOOLS["transformers"] and tr["ok"]:
-                    errs += _transformer_mismatches(tr, plan)
+                    errs += _transformer_mismatches(tr, station.all_plans)  # v0.5.0: every station's
     return errs
 
 
@@ -625,18 +628,22 @@ def _bus_nodes(text: str) -> tuple[str, str]:
     return name.lower(), nodes
 
 
-def _transformer_mismatches(tr_art: dict, plan: Optional[ConnectionPlan]) -> list[str]:
+def _transformer_mismatches(tr_art: dict, plans) -> list[str]:
     """Each new transformer read back from the with-station transformers table (its row) against the plan.
     The transformer can only be read after a solve (get_element_data on a new transformer before a solve stops
-    the PowerMCP server), so the with-station table is its read-back."""
-    if plan is None or not plan.transformers:
+    the PowerMCP server), so the with-station table is its read-back. `plans`: one plan, or (v0.5.0) every
+    station of the with-station model, the earlier ones included."""
+    if plans is None:
+        return []
+    transformers = [t for p in as_plans(plans) for t in p.transformers]
+    if not transformers:
         return []
     try:
         table = transformer_table(payload(tr_art))
     except Exception:
         return []  # a table code can't parse is reported by extraction
     out = []
-    for t in plan.transformers:
+    for t in transformers:
         pre = f"station transformer {t.name}: {tr_art['id']} says"
         fix = "fix the transformer with edit_element, solve again, and record the run with the station again"
         row = table.get(t.name.lower())
@@ -772,12 +779,21 @@ def station_integrity(sub: AgentSubmission, store: ArtifactStore, station: Stati
     (a) the station model is exactly what code wrote, holding only the allowed lines;
     (b) the request's model files are unchanged since the preflight (SHA-256);
     (c) the model summary's counts with the station = the original's + exactly the station's elements;
-    and the new buses carry their planned kV base, so OpenDSS reports true per-unit values at them."""
+    and the new buses carry their planned kV base, so OpenDSS reports true per-unit values at them.
+
+    v0.5.0, a step of a sequence (`station.prior_plans`): (a) also holds for the baseline model (a Redirect to the
+    original feeder plus exactly the earlier stations' elements); (c) compares both models with the original
+    feeder's summary, read in the preflight: baseline = original + the earlier stations' elements, with the
+    station = original + every station's elements; and every new bus, in both models, carries its planned kV base.
+    (d), the baseline solved on the baseline model, is a pointer check (check_pointers)."""
     plan = station.plan
     out: list[str] = []
     if station.master_path and station.master_text:  # empty text: an offline replay with no station model on disk
-        out += [f"(a) {m}" for m in master_problems(station.master_path, station.master_text, plan,
+        out += [f"(a) {m}" for m in master_problems(station.master_path, station.master_text, station.all_plans,
                                                     station.model_file)]
+    if station.baseline_model and station.baseline_text:
+        out += [f"(a) {m}" for m in master_problems(station.baseline_model, station.baseline_text,
+                                                    station.prior_plans, station.model_file, "the baseline model")]
     if station.hashes is not None:
         now = model_hashes(station.hashes)
         changed = [f for f, h in station.hashes.items() if now.get(f) != h]
@@ -785,21 +801,41 @@ def station_integrity(sub: AgentSubmission, store: ArtifactStore, station: Stati
             out.append(f"(b) the model's files changed during the run: {changed}")
     if sub.station is not None and sub.feeder is not None and sub.feeder.model_summary:
         try:
-            out += [f"(c) {m}" for m in count_problems(payload(store.get(sub.feeder.model_summary)),
-                                                       payload(store.get(sub.station.model_summary)), plan)]
+            baseline_summary = payload(store.get(sub.feeder.model_summary))
+            station_summary = payload(store.get(sub.station.model_summary))
+            if station.prior_plans:
+                if station.original_summary is None:
+                    out.append("(c) the original feeder's model summary wasn't read in the preflight")
+                else:
+                    out += [f"(c) {m}" for m in count_problems(station.original_summary, baseline_summary,
+                                                               station.prior_plans, "in the baseline model")]
+                    out += [f"(c) {m}" for m in count_problems(station.original_summary, station_summary,
+                                                               station.all_plans)]
+            else:
+                out += [f"(c) {m}" for m in count_problems(baseline_summary, station_summary, plan)]
         except Exception as e:
             out.append(f"(c) the model summaries couldn't be read: {type(e).__name__}: {e}")
-    if sub.station is not None and plan.new_buses:
+
+    def kv_problems(buses_id: str, new_buses: dict[str, float], whose: str) -> list[str]:
         try:
-            kv_map = bus_kv_base_map(payload(store.get(sub.station.buses)))
-            for bus, kv_ll in plan.new_buses.items():
-                got = kv_map.get(bus.lower())
-                if got is None or not _rel_close(got * math.sqrt(3), kv_ll):
-                    out.append(f"new bus {bus}: kv_base {got!r} in {sub.station.buses}, but the plan's "
-                               f"{kv_ll!r} kV line-to-line needs {kv_ll / math.sqrt(3)!r}: its per-unit values "
-                               "wouldn't be true")
+            kv_map = bus_kv_base_map(payload(store.get(buses_id)))
         except Exception as e:
-            out.append(f"the station's buses table couldn't be read: {type(e).__name__}: {e}")
+            return [f"{whose} buses table couldn't be read: {type(e).__name__}: {e}"]
+        problems = []
+        for bus, kv_ll in new_buses.items():
+            got = kv_map.get(bus.lower())
+            if got is None or not _rel_close(got * math.sqrt(3), kv_ll):
+                problems.append(f"new bus {bus}: kv_base {got!r} in {buses_id}, but the plan's "
+                                f"{kv_ll!r} kV line-to-line needs {kv_ll / math.sqrt(3)!r}: its per-unit values "
+                                "wouldn't be true")
+        return problems
+
+    all_new = new_buses_of(station.all_plans)
+    if sub.station is not None and all_new:
+        out += kv_problems(sub.station.buses, all_new, "the station's")   # one station: as in v0.4.0
+    earlier_new = new_buses_of(station.prior_plans)
+    if sub.feeder is not None and sub.feeder.buses and earlier_new:
+        out += kv_problems(sub.feeder.buses, earlier_new, "the baseline model's")
     return out
 
 

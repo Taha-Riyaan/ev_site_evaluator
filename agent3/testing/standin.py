@@ -1,7 +1,7 @@
 """Scripted stand-ins for the LLM, so the runner can be tested without an API key.
 
 - ProcedureStandIn follows SKILL.md (v0.4.0: the station model and the connection plan from the
-  first message) step by step through the REAL PowerMCP tools
+  first message; v0.5.0: the baseline model too) step by step through the REAL PowerMCP tools
   (via the runner's stateful MCP session), or through recorded outputs (testing/replay.py).
   It reads what an LLM would read: the artifact ID from each header and the views, and
   submits pointers plus the 8 headline numbers. It tests the plumbing end to end: server
@@ -26,6 +26,7 @@ _ids = itertools.count(1)
 _HEADER = re.compile(r"^\[(A\d+) · (\S+) · state: (.*)\]$")
 _MAX_CONTROL_ITER = re.compile(r"max_control_iter=(\d+)")
 _PLAN_HEAD = "Connection plan (built by code; the station model holds exactly these elements):\n"
+_BASELINE = re.compile(r"^Baseline model for this run \(compile it in step 1\): (.+)$", re.M)  # v0.5.0
 
 
 def _call(name: str, **args) -> dict:
@@ -74,6 +75,7 @@ class _GeneratorStandIn:
         self.tools = []
         self.max_control_iter = None  # from the first message; None: not stated, solve_snapshot's default
         self.plan = None              # the connection plan from the first message (v0.4.0)
+        self.baseline_model = None    # the baseline model from the first message (v0.5.0)
 
     def bind_tools(self, tools):
         self.tools = tools
@@ -88,6 +90,8 @@ class _GeneratorStandIn:
             m = _MAX_CONTROL_ITER.search(messages[1].content)  # the solver setting, read as an LLM would
             self.max_control_iter = int(m.group(1)) if m else None
             first = messages[1].content
+            b = _BASELINE.search(first)  # v0.5.0: the baseline model (the combined model in a sequence)
+            self.baseline_model = b.group(1).strip() if b else None
             if _PLAN_HEAD in first:  # v0.4.0: the connection plan, as an LLM reads it
                 self.plan = json.loads(first.split(_PLAN_HEAD, 1)[1].split("\n\nGridRequest:\n", 1)[0])
             req_json = first.split("GridRequest:\n", 1)[1]
@@ -116,8 +120,8 @@ class ProcedureStandIn(_GeneratorStandIn):
             return _call("submit_result", status=status, failed_stage=stage, reason=reason,
                          feeder=feeder or None, caveats=caveats, recovery_actions=recovery, **extra)
 
-        # 1. Load the model
-        yield _call("compile_opendss_file", dss_file=req.model_file, force_recompile=True)
+        # 1. Load the baseline model (v0.5.0: its path is in the first message; the request's model file if not)
+        yield _call("compile_opendss_file", dss_file=self.baseline_model or req.model_file, force_recompile=True)
         summ = yield _call("get_model_summary_records")
         feeder["model_summary"] = summ["id"]
         if not (summ["payload"] or {}).get("buses"):

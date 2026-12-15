@@ -29,6 +29,12 @@ How it works:
   failure; a call that still fails stops the run. Code then writes the station model
   (a derived master in the `_derived` folder next to the model). The LLM's procedure reloads the
   model itself (its step 1), and later compiles the station model (its step 5).
+- v0.5.0, a step of a sequence (`request.prior_stations`): code writes the baseline model (the combined
+  model of the earlier stations) and the with-station model (all the stations so far); the preflight first
+  reads the original feeder's model summary (for check c), then checks the bus and re-plans this station on the
+  baseline model, using the earlier plans unchanged; the re-plan must equal `request.planned_connection`
+  (else unexpected_error, stage bus_check). `plan_sequence` is the up-front check: every station's plan, in
+  order, on the original feeder, before any study.
 
 Not in this version: enforcing the don't-change-the-grid rule in code. Tool calls are
 logged, so tests (the checklist's K10) can check them.
@@ -236,16 +242,15 @@ PREFLIGHT_TRIES = 2            # each bus-preflight call: the call, plus one ret
 PREFLIGHT_CALL = 0             # ToolCallRecord.n of a preflight call: code's, outside the LLM's tool-call budget
 
 
-async def bus_preflight(request: GridRequest, tools_by_name: dict, log, service_max_kv_ll: float = 1.0
-                        ) -> tuple[Optional[tuple[str, str, str]], list[ToolCallRecord], Optional[ConnectionPlan]]:
-    """Load the model, check the bus and build the connection plan, in code. Returns ((status, failed_stage,
-    reason) or None, the calls made, the plan or None). Same bus rule as the extraction (`bus_row`:
-    case-insensitive name)."""
-    records: list[ToolCallRecord] = []
+StopTuple = tuple[str, str, str]   # (status, failed_stage, reason)
+
+
+def _preflight_caller(tools_by_name: dict, log, records: list[ToolCallRecord]):
+    """The preflight's tool call: (ok, the result's payload, the last result text), retried once if it fails.
+    Every try is recorded in `records` (outside the LLM's tool-call budget) and logged."""
     null_ok = {"get_transformers_records", "get_loads_records"}  # a model with none: the payload is null
 
     async def call(name: str, **args) -> tuple[bool, Any, str]:
-        """(ok, the result's payload, the last result text); retried once if it fails."""
         for attempt in range(1, PREFLIGHT_TRIES + 1):
             try:
                 out = await tools_by_name[name].ainvoke(
@@ -265,55 +270,121 @@ async def bus_preflight(request: GridRequest, tools_by_name: dict, log, service_
                 return True, data, text
         return False, None, text
 
-    def failed(name: str, text: str) -> str:
-        return f"{name} failed {PREFLIGHT_TRIES} times: " + " ".join(text.split())[:300]
+    return call
 
-    ok, _, text = await call("compile_opendss_file", dss_file=request.model_file, force_recompile=True)
+
+def _failed(name: str, text: str) -> str:
+    return f"{name} failed {PREFLIGHT_TRIES} times: " + " ".join(text.split())[:300]
+
+
+async def _compile_and_summary(call, model_file: str) -> tuple[Optional[StopTuple], Optional[dict]]:
+    """Compile a model and read its summary: (stop or None, the summary)."""
+    ok, _, text = await call("compile_opendss_file", dss_file=model_file, force_recompile=True)
     if not ok:
-        return ("compile_failed", "compile", failed("compile_opendss_file", text)), records, None
+        return ("compile_failed", "compile", _failed("compile_opendss_file", text)), None
     ok, summary, text = await call("get_model_summary_records")
     if not ok:
-        return ("compile_failed", "compile", failed("get_model_summary_records", text)), records, None
+        return ("compile_failed", "compile", _failed("get_model_summary_records", text)), None
     if not summary.get("buses"):
         return ("model_not_found", "compile", "model summary shows 0 buses: the model file was not found or is "
-                                              "empty"), records, None
-    ok, buses, text = await call("get_buses_records")
-    if not ok:
-        return ("unexpected_error", "bus_check", failed("get_buses_records", text)), records, None
+                                              "empty"), None
+    return None, summary
+
+
+def _bus_check(request: GridRequest, buses: dict) -> Optional[StopTuple]:
+    """The bus check on the buses table. Same bus rule as the extraction (`bus_row`: case-insensitive name)."""
     try:
         row = bus_row(buses, request.bus)
         if row is not None:
             [int(n) for n in row["nodes"]]
     except (KeyError, TypeError, ValueError) as e:
-        return ("unexpected_error", "bus_check", f"get_buses_records couldn't be read: {type(e).__name__}: {e}"), \
-            records, None
+        return "unexpected_error", "bus_check", f"get_buses_records couldn't be read: {type(e).__name__}: {e}"
     if row is None:
-        return ("bus_not_found", "bus_check",
-                f"bus '{request.bus}' not found among {len(buses['name'])} buses"), records, None
-    # the connection plan (v0.4.0): the feeder's transformers (existing ones a station may use) and loads (names)
+        return "bus_not_found", "bus_check", f"bus '{request.bus}' not found among {len(buses['name'])} buses"
+    return None
+
+
+async def _plan_tables(call) -> tuple[Optional[StopTuple], Any, Any]:
+    """The connection plan's tables (v0.4.0): the feeder's transformers (existing ones a station may use) and
+    loads (names). (stop or None, transformers, loads)."""
     ok, transformers, text = await call("get_transformers_records")
     if not ok:
-        return ("unexpected_error", "bus_check", failed("get_transformers_records", text)), records, None
+        return ("unexpected_error", "bus_check", _failed("get_transformers_records", text)), None, None
     ok, loads, text = await call("get_loads_records")
     if not ok:
-        return ("unexpected_error", "bus_check", failed("get_loads_records", text)), records, None
+        return ("unexpected_error", "bus_check", _failed("get_loads_records", text)), None, None
+    return None, transformers, loads
+
+
+def _plan(request: GridRequest, buses: dict, transformers: Any, loads: Any, service_max_kv_ll: float,
+          prior_plans=()) -> tuple[Optional[StopTuple], Optional[ConnectionPlan]]:
     try:
-        outcome = plan_connection(request, buses, transformers, (loads or {}).get("name") or [], service_max_kv_ll)
+        outcome = plan_connection(request, buses, transformers, (loads or {}).get("name") or [], service_max_kv_ll,
+                                  prior_plans=prior_plans)
     except Exception as e:  # a table code can't read
         return ("unexpected_error", "bus_check", f"the connection plan couldn't be built: {type(e).__name__}: "
-                                                 f"{' '.join(str(e).split())[:300]}"), records, None
+                                                 f"{' '.join(str(e).split())[:300]}"), None
     if isinstance(outcome, Stop):
-        return outcome.as_tuple(), records, None
-    return None, records, outcome
+        return outcome.as_tuple(), None
+    return None, outcome
+
+
+async def bus_preflight(request: GridRequest, tools_by_name: dict, log, service_max_kv_ll: float = 1.0, *,
+                        model_file: Optional[str] = None, prior_plans=()
+                        ) -> tuple[Optional[StopTuple], list[ToolCallRecord], Optional[ConnectionPlan]]:
+    """Load the model, check the bus and build the connection plan, in code. Returns ((status, failed_stage,
+    reason) or None, the calls made, the plan or None). Same bus rule as the extraction (`bus_row`:
+    case-insensitive name).
+
+    v0.5.0: `model_file` is the model to check against (a sequence step's baseline model: the original feeder
+    plus the earlier stations; default the request's model file), and `prior_plans` the earlier stations' plans,
+    used unchanged by the connection rule."""
+    records: list[ToolCallRecord] = []
+    call = _preflight_caller(tools_by_name, log, records)
+    stop, _ = await _compile_and_summary(call, model_file or request.model_file)
+    if stop is not None:
+        return stop, records, None
+    ok, buses, text = await call("get_buses_records")
+    if not ok:
+        return ("unexpected_error", "bus_check", _failed("get_buses_records", text)), records, None
+    stop = _bus_check(request, buses)
+    if stop is not None:
+        return stop, records, None
+    stop, transformers, loads = await _plan_tables(call)
+    if stop is not None:
+        return stop, records, None
+    stop, plan = _plan(request, buses, transformers, loads, service_max_kv_ll, prior_plans)
+    return stop, records, plan
+
+
+BASELINE_HEAD = "Baseline model for this run (compile it in step 1): "
+EARLIER_HEAD = ("Earlier stations (already in the baseline model: part of the feeder for this study, not the new "
+                "station; don't confirm or change them):\n")
+
+
+def earlier_station_line(k: int, prior) -> str:
+    """One line per earlier station for the first message: bus, building bus, transformer and loads."""
+    p = prior.connection
+    tx = ", ".join(f"{t.name} ({t.kva:g} kVA)" for t in p.transformers) or (
+        f"existing {p.existing_transformer}" if p.existing_transformer else "none (connected directly)")
+    loads = ", ".join(ld.name for ld in p.loads)
+    return f"- Station {k}: bus {prior.bus}, building bus {p.building_bus}, transformer {tx}, loads {loads}"
 
 
 def _first_message(request: GridRequest, max_tool_calls: int, max_control_iter: Optional[int] = None,
-                   plan: Optional[ConnectionPlan] = None) -> str:
+                   plan: Optional[ConnectionPlan] = None, baseline_model: Optional[str] = None) -> str:
+    """v0.5.0: with a plan, both model paths (the baseline model: the request's model file, or in a sequence the
+    combined model of the earlier stations; and the station model), and the earlier stations, one line each."""
     solver = ("" if max_control_iter is None else
               f"Solver setting for this run: max_control_iter={max_control_iter} on every solve_snapshot call.\n\n")
     station = ""
     if plan is not None:
-        station = (f"Station model for this run (written by code; compile it in step 5): {plan.station_master}\n\n"
+        earlier = ""
+        if request.prior_stations:
+            earlier = EARLIER_HEAD + "\n".join(earlier_station_line(k, p) for k, p in
+                                                enumerate(request.prior_stations, start=1)) + "\n\n"
+        station = (f"{BASELINE_HEAD}{baseline_model or request.model_file}\n\n" + earlier +
+                   f"Station model for this run (written by code; compile it in step 5): {plan.station_master}\n\n"
                    "Connection plan (built by code; the station model holds exactly these elements):\n"
                    + plan.model_dump_json(indent=2) + "\n\n")
     return (
@@ -321,8 +392,10 @@ def _first_message(request: GridRequest, max_tool_calls: int, max_control_iter: 
         "Finish by calling submit_result.\n\n"
         f"Tool-call budget for this run: {max_tool_calls} calls in total, including submit_result.\n\n"
         + solver + station +
-        # load_level is for tracing only: Agent 3 doesn't act on it, so its LLM doesn't see it
-        "GridRequest:\n" + request.model_dump_json(indent=2, exclude={"load_level"})
+        # load_level is for tracing only: Agent 3 doesn't act on it, so its LLM doesn't see it. The earlier stations
+        # are listed above, and the planned connection is the plan above, so neither is repeated here
+        "GridRequest:\n" + request.model_dump_json(indent=2, exclude={"load_level", "prior_stations",
+                                                                      "planned_connection"})
     )
 
 
@@ -355,7 +428,8 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                                           submit_tool_spec()])
     plan = station.plan if station is not None else None
     messages = [SystemMessage(content=skill_text), HumanMessage(content=_first_message(
-        request, settings.max_tool_calls, settings.max_control_iter, plan))]
+        request, settings.max_tool_calls, settings.max_control_iter, plan,
+        station.baseline_model if station is not None else None))]
     store = ArtifactStore(run_dir=run_dir, ref_base=ref_base, station_master=station.master_path if station else None)
     run = AgentRun(result=None, store=store)  # type: ignore[arg-type]
     n_calls = n_submits = failed_submits = 0
@@ -487,7 +561,9 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                               service_max_kv_ll=settings.service_max_kv_ll,
                               primary_max_kv_ll=settings.primary_max_kv_ll,
                               building_bus=plan.building_bus if plan else None,
-                              station_transformers=tuple(t.name for t in plan.transformers) if plan else ())
+                              # every station's transformers (v0.5.0: the earlier ones too, all confirmed in step 8)
+                              station_transformers=tuple(t.name for p in station.all_plans
+                                                         for t in p.transformers) if plan else ())
             sent = views.message(art, store.labels[art["id"]], call_caveats(art, store), ctx)
             reply(tc, tc["name"], sent)
             run.tool_calls.append(ToolCallRecord(n_calls, tc["name"], args, art["ok"], len(text),
@@ -564,6 +640,20 @@ async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings
         if bad:
             log("preflight", bad)
             return AgentRun(_failure(request, "unexpected_error", "agent_loop", bad, settings), run_dir=run_dir)
+
+        # v0.5.0: a sequence step's baseline is the combined model of the earlier stations, written by code
+        prior_plans = [p.connection.model_copy(update={"station_master": None}) for p in request.prior_stations]
+        baseline_model, baseline_text = None, ""
+        if prior_plans:
+            try:
+                path, baseline_text = write_station_master(request.model_file, prior_plans, settings.allowed_roots)
+            except StationModelError as e:
+                log("preflight", str(e))
+                return AgentRun(_failure(request, "unexpected_error", "compile", f"the baseline model (the earlier "
+                                         f"stations) couldn't be written: {e}", settings), run_dir=run_dir)
+            baseline_model = str(path)
+            log("baseline_model", {"path": baseline_model, "stations": len(prior_plans)})
+
         command, args = settings.mcp_command, list(settings.mcp_args)
         if settings.filter_server_stdout:  # OpenDSS prints plain text on the MCP channel
             command, args = sys.executable, [str(FILTER_SCRIPT), command, *args]
@@ -577,22 +667,45 @@ async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings
                 reason = f"PowerMCP server is missing tools: {sorted(missing)}"
                 log("preflight", reason)
                 return AgentRun(_failure(request, "unexpected_error", "agent_loop", reason, settings), run_dir=run_dir)
-            stop, preflight_calls, plan = await bus_preflight(request, {t.name: t for t in tools}, log,
-                                                              settings.service_max_kv_ll)
+            tools_by_name = {t.name: t for t in tools}
+            original_calls: list[ToolCallRecord] = []
+            original_summary = None
+            if prior_plans:  # check (c) needs the original feeder's counts: compile it and read its summary
+                stop, original_summary = await _compile_and_summary(
+                    _preflight_caller(tools_by_name, log, original_calls), request.model_file)
+                if stop is not None:
+                    status, stage, reason = stop
+                    log("preflight", reason)
+                    return AgentRun(_failure(request, status, stage, reason, settings), tool_calls=original_calls,
+                                    run_dir=run_dir)
+            stop, preflight_calls, plan = await bus_preflight(request, tools_by_name, log, settings.service_max_kv_ll,
+                                                              model_file=baseline_model, prior_plans=prior_plans)
+            preflight_calls = original_calls + preflight_calls
             if stop is not None:
                 status, stage, reason = stop
                 log("preflight", reason)
                 return AgentRun(_failure(request, status, stage, reason, settings), tool_calls=preflight_calls,
                                 run_dir=run_dir)
-            try:  # the station model: a derived master in the _derived folder next to the model
-                path, text = write_station_master(request.model_file, plan, settings.allowed_roots)
+            if request.planned_connection is not None:  # v0.5.0: the re-plan must equal the up-front check's plan
+                differs = plan_differences(plan, request.planned_connection)
+                if differs:
+                    reason = ("the connection re-planned on the baseline model differs from the up-front check's "
+                              f"plan (a code bug): {'; '.join(differs)}"[:600])
+                    log("preflight", reason)
+                    log("connection_plan", plan.model_dump(mode="json"))
+                    return AgentRun(_failure(request, "unexpected_error", "bus_check", reason, settings),
+                                    tool_calls=preflight_calls, run_dir=run_dir)
+            try:  # the station model: a derived master in the _derived folder next to the model (v0.5.0: combined)
+                path, text = write_station_master(request.model_file, [*prior_plans, plan], settings.allowed_roots)
             except StationModelError as e:
                 log("preflight", str(e))
                 return AgentRun(_failure(request, "unexpected_error", "charger_add", f"the station model couldn't be "
                                          f"written: {e}", settings, plan=plan), tool_calls=preflight_calls,
                                 run_dir=run_dir)
             plan = plan.model_copy(update={"station_master": str(path)})
-            station = StationModel(plan=plan, master_text=text, model_file=request.model_file, hashes=hashes)
+            station = StationModel(plan=plan, master_text=text, model_file=request.model_file, hashes=hashes,
+                                   prior_plans=prior_plans, baseline_model=baseline_model,
+                                   baseline_text=baseline_text, original_summary=original_summary)
             log("connection_plan", plan.model_dump(mode="json"))
             if llm is None:
                 from langchain.chat_models import init_chat_model
@@ -610,3 +723,109 @@ async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings
 
 def run_sync(request: GridRequest, settings: Optional[Agent3Settings] = None, llm=None) -> AgentRun:
     return asyncio.run(run_grid_agent(request, settings, llm))
+
+
+# --------------------------------------------------------------------------
+# v0.5.0: the up-front check of a sequence (code only, no LLM)
+# --------------------------------------------------------------------------
+
+
+def plan_differences(got: ConnectionPlan, want: ConnectionPlan) -> list[str]:
+    """The fields where two connection plans differ (the station model's path is not compared)."""
+    a, b = got.model_dump(exclude={"station_master"}), want.model_dump(exclude={"station_master"})
+    return [f"{k}: {a.get(k)!r} vs {b.get(k)!r}"[:200] for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+
+
+@dataclass
+class SequencePlan:
+    """The up-front check's answer: every station's plan, in order, or the first stop and its station (1-based)."""
+
+    plans: list[ConnectionPlan] = field(default_factory=list)
+    stop: Optional[StopTuple] = None
+    failed_index: Optional[int] = None
+    tool_calls: list[ToolCallRecord] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.stop is None
+
+
+async def plan_sequence(requests: list[GridRequest], settings: Optional[Agent3Settings] = None,
+                        run_dir: Optional[Path] = None) -> SequencePlan:
+    """Plan every station's connection, in order, on the original feeder, in ONE PowerMCP session and before any
+    study (v0.5.0). Code only: the same checks as Agent 3's preflight (the model file, the server, the compile,
+    then per station the bus check and the connection rule), with each station's names taking account of the
+    earlier stations' planned names, and the earlier stations' transformers excluded from the existing-transformer
+    rule. Every request uses the first request's model file. Returns the plans, or the first stop with the
+    station's number. Logs to `run_dir`/transcript.jsonl and writes the plans to `run_dir`/plans.json."""
+    from langchain_mcp_adapters.client import MultiServerMCPClient
+    from langchain_mcp_adapters.tools import load_mcp_tools
+
+    settings = settings or load_settings()
+    out = SequencePlan()
+    log_file = None
+    if run_dir is not None:
+        run_dir = Path(run_dir)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        log_file = (run_dir / "transcript.jsonl").open("a", encoding="utf-8")
+
+    def log(kind: str, data: Any) -> None:
+        if log_file is not None:
+            log_file.write(json.dumps({"kind": kind, "data": data}, default=str) + "\n")
+            log_file.flush()
+
+    def stop_at(index: int, stop: StopTuple) -> SequencePlan:
+        out.stop, out.failed_index = stop, index
+        log("stop", {"station": index, "status": stop[0], "stage": stop[1], "reason": stop[2]})
+        return out
+
+    try:
+        log("request", [r.model_dump(mode="json") for r in requests])
+        first = requests[0]
+        reason = preflight_model(first, settings)
+        if reason:
+            return stop_at(1, ("model_not_found", "compile", reason))
+        bad = server_command_problem(settings)
+        if bad:
+            return stop_at(1, ("unexpected_error", "agent_loop", bad))
+        command, args = settings.mcp_command, list(settings.mcp_args)
+        if settings.filter_server_stdout:
+            command, args = sys.executable, [str(FILTER_SCRIPT), command, *args]
+        client = MultiServerMCPClient({
+            "opendss": {"transport": "stdio", "command": command, "args": args, "env": settings.server_env()}
+        })
+        async with client.session("opendss") as session:
+            tools = await load_mcp_tools(session)
+            missing = REQUIRED_TOOLS - {t.name for t in tools}
+            if missing:
+                return stop_at(1, ("unexpected_error", "agent_loop", f"PowerMCP server is missing tools: "
+                                                                     f"{sorted(missing)}"))
+            call = _preflight_caller({t.name: t for t in tools}, log, out.tool_calls)
+            stop, _ = await _compile_and_summary(call, first.model_file)
+            if stop is not None:
+                return stop_at(1, stop)
+            ok, buses, text = await call("get_buses_records")
+            if not ok:
+                return stop_at(1, ("unexpected_error", "bus_check", _failed("get_buses_records", text)))
+            tables = None
+            for k, request in enumerate(requests, start=1):
+                stop = _bus_check(request, buses)
+                if stop is not None:
+                    return stop_at(k, stop)
+                if tables is None:
+                    stop, transformers, loads = await _plan_tables(call)
+                    if stop is not None:
+                        return stop_at(k, stop)
+                    tables = (transformers, loads)
+                stop, plan = _plan(request, buses, *tables, settings.service_max_kv_ll, prior_plans=out.plans)
+                if stop is not None:
+                    return stop_at(k, stop)
+                out.plans.append(plan)
+        log("plans", [p.model_dump(mode="json") for p in out.plans])
+        if run_dir is not None:
+            (run_dir / "plans.json").write_text(json.dumps([p.model_dump(mode="json") for p in out.plans], indent=2),
+                                                encoding="utf-8")
+        return out
+    finally:
+        if log_file is not None:
+            log_file.close()

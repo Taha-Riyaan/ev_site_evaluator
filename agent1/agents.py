@@ -2,11 +2,14 @@
 
 Each entry has one fixed shape, and the default adapters call the real agents:
 - agent3(GridRequest, run_id=..., run_dir=...) -> GridResult        (Agent 3's run_grid_agent)
-- agent4(CheckRequest, runs_root=..., attempt=...) -> CheckResult  (Agent 4's run_result_checker)
+- agent4(CheckRequest, runs_root=..., attempt=...[, run_dir=...]) -> CheckResult  (Agent 4's run_result_checker;
+  run_dir only in a sequence step: runs/<run_id>/step_NN/agent4/[attempt_N/])
 - agent5(InterpretRequest, runs_root=..., attempt=...) -> InterpretationResult
 - agent6(ReviewRequest, runs_root=..., attempt=...) -> ReviewResult   (Agent 6's run_reviewer)
 - router(RouteQuestion, schema) -> a `schema` instance (or dict)   (the bounded LLM, §2.7)
 - sleep(seconds): the wait before a service retry
+- sequence_check(list[GridRequest], run_dir=...) -> SequencePlan  (Agent 3's plan_sequence: the up-front check of a
+  sequence of stations, code only, no LLM)
 The agents stay stateless; only the node wrappers (agent1/nodes.py) touch the run state.
 """
 
@@ -22,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from agent1.settings import Agent1Settings
 from agent3.models import GridRequest, GridResult
+from agent3.runner import SequencePlan
 from agent4.models import CheckRequest, CheckResult
 from agent5.models import InterpretationResult, InterpretRequest
 from agent6.models import ReviewRequest, ReviewResult
@@ -70,11 +74,12 @@ class Agents:
     agent6: Callable[..., Awaitable[ReviewResult]]
     router: Callable[[RouteQuestion, type], Awaitable[Any]]
     sleep: Callable[[float], Awaitable[None]] = field(default=asyncio.sleep)
+    sequence_check: Optional[Callable[..., Awaitable[SequencePlan]]] = None
 
 
 def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, llm6=None, router_llm=None) -> Agents:
     """The real agents (each with its own settings). The optional llmN are passed through, e.g. stand-ins."""
-    from agent3.runner import run_grid_agent
+    from agent3.runner import plan_sequence, run_grid_agent
     from agent3.settings import load_settings as load3
     from agent4.runner import run_result_checker
     from agent4.settings import load_settings as load4
@@ -87,8 +92,10 @@ def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, ll
         run = await run_grid_agent(request, load3(), llm=llm3, run_id=run_id, run_dir=run_dir)
         return run.result
 
-    async def agent4(request: CheckRequest, *, runs_root: Path, attempt: int) -> CheckResult:
-        return await run_result_checker(request, runs_root=runs_root, settings=load4(), llm=llm4, attempt=attempt)
+    async def agent4(request: CheckRequest, *, runs_root: Path, attempt: int,
+                     run_dir: Optional[Path] = None) -> CheckResult:
+        return await run_result_checker(request, runs_root=runs_root, settings=load4(), llm=llm4, attempt=attempt,
+                                        run_dir=run_dir)
 
     async def agent5(request: InterpretRequest, *, runs_root: Path, attempt: int) -> InterpretationResult:
         return await run_interpreter(request, runs_root=runs_root, settings=load5(), llm=llm5, attempt=attempt)
@@ -105,4 +112,8 @@ def default_agents(settings: Agent1Settings, llm3=None, llm4=None, llm5=None, ll
         return await model.with_structured_output(schema, method="json_schema").ainvoke(
             [SystemMessage(content=ROUTER_PROMPT), HumanMessage(content=json.dumps(question.model_dump(), indent=1))])
 
-    return Agents(agent3=agent3, agent4=agent4, agent5=agent5, agent6=agent6, router=router)
+    async def sequence_check(requests: list[GridRequest], *, run_dir: Path) -> SequencePlan:
+        return await plan_sequence(requests, load3(), run_dir=run_dir)
+
+    return Agents(agent3=agent3, agent4=agent4, agent5=agent5, agent6=agent6, router=router,
+                  sequence_check=sequence_check)

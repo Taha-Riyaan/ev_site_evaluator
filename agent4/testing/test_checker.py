@@ -339,7 +339,7 @@ def test_decide_is_pure_and_matches_the_runner(tmp_path):
 
 def test_settings_used_and_version(tmp_path):
     r = run(gr_of("ok_600"), tmp_path)
-    assert r.checker_version == "0.2.0"
+    assert r.checker_version == "0.3.0"
     assert r.settings_used.model_dump() == {"llm_model": S.llm_model, "sanity_v_min_pu": 0.8,
                                             "sanity_v_max_pu": 1.2, "v_rise_tolerance_pu": 0.001}
 
@@ -359,6 +359,31 @@ def test_llm_input_is_exactly_the_contract_list(tmp_path):
     assert "station_master" not in sent["connection"]   # a machine path the reviewer doesn't need
     assert "run_facts" not in json.dumps(sent) and "transcript" not in json.dumps(sent)
     assert "No verdict on the site" in llm.messages[0].content
+
+
+def test_a_sequence_step_sends_the_earlier_stations_without_file_paths(tmp_path):
+    """Checker 0.3.0: a step of a sequence adds the earlier stations' connection plans (no station_master); the
+    baseline already includes them. The code checks are unchanged."""
+    from agent3.models import PriorStation
+    gr = gr_of("ok_600")
+    prior = PriorStation(bus="67", charger=gr.request.charger, connection=gr.run_facts.connection)
+    gr2 = gr.model_copy(update={"request": gr.request.model_copy(update={"prior_stations": [prior]})})
+    llm = ScriptedReviewer()
+    r = run(gr2, tmp_path, llm)
+    sent = json.loads(llm.messages[1].content.split("\n\n", 1)[1])
+    assert set(sent) == {"station_profile", "charger_kw", "connection", "baseline", "with_charger", "comparison",
+                         "caveats", "code_checks", "prior_stations"}
+    assert sent["prior_stations"][0]["chosen_bus"] == "60" and "station_master" not in sent["prior_stations"][0]
+    assert "IEEE123Master" not in json.dumps(sent["prior_stations"])
+    assert "The baseline already includes them" in llm.messages[0].content
+    assert r.code_checks == run(gr, tmp_path / "one").code_checks                # the same code checks
+
+
+def test_run_dir_is_the_exact_folder(tmp_path):
+    target = tmp_path / "runs" / "x" / "step_02" / "agent4"
+    asyncio.run(run_result_checker(check_request(gr_of("ok_600")), runs_root=tmp_path / "elsewhere", settings=S,
+                                   llm=ScriptedReviewer(), run_dir=target))
+    assert (target / "transcript.jsonl").is_file() and not (tmp_path / "elsewhere").exists()
 
 
 def test_review_input_keeps_full_precision():

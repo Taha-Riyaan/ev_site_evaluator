@@ -6,8 +6,13 @@
     # the form as a JSON file (the EvaluationRequest fields)
     python -m agent1.run --form my_site.json
 
-    # resume an interrupted run from its checkpoint
+    # resume an interrupted run from its checkpoint (also in the middle of a sequence of stations)
     python -m agent1.run --resume 20261109T090000Z_1a2b3c
+
+    # several stations in sequence (2 to AGENT1_MAX_STATIONS): a JSON list of {"bus", "station_profile"}, in step
+    # order; one feeder for all (--model-file, else FLOW_DEFAULT_MODEL_FILE). Agents 3 and 4 per step, no
+    # interpretation (Agents 5 and 6 don't run); prints the step table and the original-vs-final counts.
+    python -m agent1.run --stations-file my_stations.json
 
     # load levels: 'standard' runs the whole pipeline three times, as modelled and with the
     # model's loads scaled by 0.7 and 0.4 (generated in the feeder's _derived folder); default 'as_modelled' (one run)
@@ -57,6 +62,11 @@ def form_from_args(a: argparse.Namespace) -> dict:
 def _form_without_levels(a: argparse.Namespace) -> dict:
     if a.form:
         return json.loads(Path(a.form).read_text(encoding="utf-8"))
+    if a.stations_file:
+        form = {"stations": json.loads(Path(a.stations_file).read_text(encoding="utf-8"))}
+        if a.model_file:
+            form["model_file"] = a.model_file
+        return form
     profile = {"station_type": a.station_type, "ports": a.ports, "kw_per_port": a.kw_per_port}
     if a.simultaneity is not None:
         profile["simultaneity"] = a.simultaneity
@@ -133,6 +143,72 @@ def render(final: FinalOutput, history: list[HistoryEntry], settings: Agent1Sett
     return "\n".join(out)
 
 
+def render_sequence(final: FinalOutput, history: list[HistoryEntry], steps: Optional[dict],
+                    settings: Agent1Settings) -> str:
+    """A sequence of stations: the status, each station's connection, the notices (the Level 2 warning names its
+    steps), the step table and the original-vs-final counts (or the stop), then the history with each entry's step."""
+    out = [f"Run {final.run_id}: {final.run_status.upper()} (several stations in sequence)"]
+    if final.connection_summary:
+        out.append("Connections:")
+        out += [_wrap(line) for line in final.connection_summary.splitlines()]
+    rows = (steps or {}).get("steps", [])
+    if final.notices:
+        out.append("Notices: " + ", ".join(final.notices))
+        for n in final.notices:
+            if n in ("needs_review", "rule_assigned_verdict"):
+                continue
+            named = [str(r["step"]) for r in rows if n in r.get("notices", [])]
+            where = f"(step {', '.join(named)}) " if named else ""
+            out.append(_wrap(f"- {where}{NOTICE_TEXT[n]}"))
+    if rows:
+        out.append("\nSteps:")
+        out.append(f"  {'step':>4}  {'bus':<10} {'type':<18} {'kW':>8}  {'agent 3':<8} {'agent 4':<22} "
+                   f"{'new':>4} {'worse':>5} {'resolved':>8}  {'cost':>9}")
+        for r in rows:
+            out.append(f"  {r['step']:>4}  {r['bus']:<10} {r['station_type']:<18} {r['total_kw']:>8g}  "
+                       f"{r['agent3_status']:<8} {r['agent4_outcome']:<22} {r['new']:>4} {r['made_worse']:>5} "
+                       f"{r['resolved']:>8}  {_usd(r['cost_usd']):>9}")
+    combined = (steps or {}).get("combined")
+    if combined:
+        out.append(f"\nOriginal feeder vs all stations: {combined['new']} new, {combined['made_worse']} made worse, "
+                   f"{combined['resolved']} resolved, {combined['unchanged']} unchanged")
+        for label, counts in combined["violation_counts"].items():
+            out.append(f"  {label}: " + ", ".join(f"{kind} {n}" for kind, n in counts.items()))
+    if steps:
+        out.append(_wrap("Summary: " + steps["summary"], ""))
+    if final.user_message:
+        out.append("")
+        out.append(_wrap(final.user_message, ""))
+    if final.needs_review:
+        out.append("\n!! The result checker flagged a step's numbers for review.")
+
+    prices = settings.llm_prices
+    out.append("\nHistory:")
+    out.append(f"  {'#':>2} {'step':>4}  {'agent':<12} {'try':>3}  {'outcome':<26} {'in tok':>9} {'out tok':>8} "
+               f"{'cost':>9}  route")
+    for e in history:
+        tin = "-" if e.input_tokens is None else str(e.input_tokens)
+        tout = "-" if e.output_tokens is None else str(e.output_tokens)
+        site = "-" if e.site_step is None else str(e.site_step)
+        out.append(f"  {e.step:>2} {site:>4}  {e.agent:<12} {e.attempt:>3}  {e.outcome[:26]:<26} {tin:>9} {tout:>8} "
+                   f"{_usd(step_cost(e, prices)):>9}  {e.route}")
+    total, notes = run_cost_detail(history, prices)
+    out.append(f"  Total cost: {_usd(total)}")
+    out += [f"  Cost note: {n}" for n in notes]
+    out.append(f"\nRun folder: {Path(settings.runs_dir) / final.run_folder}")
+    if steps is not None:
+        out.append(f"Steps file: {Path(settings.runs_dir) / final.run_id / 'steps.json'}")
+    return "\n".join(out)
+
+
+def render_state(state, settings: Agent1Settings) -> str:
+    """A finished run in readable form: a sequence's own layout once it reached the up-front check, else render()."""
+    if state.request is not None and state.request.is_sequence and (
+            state.current_step is not None or state.precheck_stop_station is not None):
+        return render_sequence(state.final_output, state.history, state.steps_json, settings)
+    return render(state.final_output, state.history, settings)
+
+
 def render_levels(outcome: LevelsOutcome, settings: Agent1Settings) -> str:
     """Each level's normal block, then the summary line and the total cost (or the stop before any level ran)."""
     levels_file = Path(settings.runs_dir) / outcome.run_id / "levels.json"
@@ -169,6 +245,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     where.add_argument("--bus", help="the bus to test, e.g. 60")
     where.add_argument("--form", metavar="FILE", help="the form as a JSON file")
     where.add_argument("--resume", metavar="RUN_ID", help="resume an interrupted run from its checkpoint")
+    where.add_argument("--stations-file", metavar="FILE",
+                       help="several stations in sequence: a JSON list of {\"bus\", \"station_profile\"}, in step "
+                            "order (not with the station options)")
     ap.add_argument("--model-file", help="the feeder's master .dss (default FLOW_DEFAULT_MODEL_FILE)")
     ap.add_argument("--station-type", choices=["dc_fast", "level2_commercial"])
     ap.add_argument("--ports", type=int)
@@ -179,7 +258,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                          "model's loads scaled by 0.7 and 0.4 (three complete runs)")
     ap.add_argument("--run-id", help="use this run ID (default: a new one)")
     ap.add_argument("--standin", action="store_true", help="free: scripted stand-ins, no LLM call")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    if a.stations_file:
+        given = [f"--{n.replace('_', '-')}" for n in ("station_type", "ports", "kw_per_port", "simultaneity")
+                 if getattr(a, n) is not None]
+        if given:
+            ap.error(f"--stations-file can't be combined with {', '.join(given)}: each station's profile is in the "
+                     "file")
+    return a
 
 
 def main(argv: Optional[list[str]] = None, *, agents: Optional[Agents] = None,
@@ -198,7 +284,7 @@ def main(argv: Optional[list[str]] = None, *, agents: Optional[Agents] = None,
             print(render_levels(outcome, settings))
             return levels_exit_code(outcome)
         state = asyncio.run(run_evaluation(form, settings=settings, agents=agents, run_id=a.run_id))
-    print(render(state.final_output, state.history, settings))
+    print(render_state(state, settings))
     return EXIT_CODES[state.final_output.run_status]
 
 

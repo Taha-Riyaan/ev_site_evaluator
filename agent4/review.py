@@ -1,6 +1,7 @@
 """Agent 4, Layer 2: one LLM review in a fresh context (contract §7).
 
 The LLM gets the station profile, the charger kW, the connection (Agent 3's connection plan, v0.4.0),
+in a sequence the earlier stations' connection plans (checker 0.3.0; the baseline already includes them),
 both snapshots, the computed comparison, the caveats and the Layer 1 results, and nothing else (not
 Agent 3's transcript or its other run facts).
 It answers Q1-Q3 plus an overall rating through structured output (LLMReviewSubmission).
@@ -35,6 +36,9 @@ def review_input(request: CheckRequest, code_checks: list[CheckItem]) -> dict:
         "comparison": gr.comparison.model_dump(mode="json") if gr.comparison else None,
         "caveats": [c.model_dump(mode="json") for c in gr.caveats],
         "code_checks": [c.model_dump(mode="json") for c in code_checks],
+        # v0.3.0: a sequence step's earlier stations (their plans, without file paths); left out for one station
+        **({"prior_stations": [p.connection.model_dump(mode="json", exclude={"station_master"})
+                               for p in gr.request.prior_stations]} if gr.request.prior_stations else {}),
     }
 
 

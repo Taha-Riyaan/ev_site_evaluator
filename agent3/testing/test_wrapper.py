@@ -155,7 +155,7 @@ def test_snapshot_values_are_the_tools_values_unrounded(ok_runs, case):
     assert plan.chosen_bus_kv_ll == kv_base * math.sqrt(3) and plan.action == "new_transformer"
     assert (f.baseline_converged, f.charger_converged, f.charger_confirmed_in_model) == (True, True, True)
     assert (f.baseline_max_iterations, f.charger_max_iterations, f.control_mode) == (15, 15, "Static")
-    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.4.0"
+    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.5.0"
 
 
 @pytest.mark.parametrize("dump,case", [("dc600", "ok_600"), ("dc2400", "ok_2400"), ("l2_35", "ok_l2_35"),

@@ -9,6 +9,11 @@ Notices: review_flagged_issue / review_unavailable when the review couldn't sett
 not_reviewed was removed with Agent 6); needs_review when Agent 4 set it; rule_assigned_verdict for a
 rule-assigned verdict; level2_power_above_208v from the intake (a warning: the run continued).
 connection_summary: one line from Agent 3's connection plan (where and how the station was connected).
+
+Several stations in sequence (stage 1, 2026-12-15): a completed sequence has no interpretation and no verdict
+(`sequence_output`: the notice sequence_facts_only, the steps' summary line, one connection line per station,
+'Step k: ...'); a stopped one (`sequence_stop_output`) is the usual stop envelope with failed_step, and its
+user_message names the step and bus and says where the earlier steps' results are.
 """
 
 from __future__ import annotations
@@ -16,8 +21,8 @@ from __future__ import annotations
 from typing import Optional
 
 from agent1.intake import LEVEL2_MAX_KW_PER_PORT_208V
-from agent1.models import FAILED_STOP_REASONS, FinalOutput, RuleAssignment
-from agent3.models import GridResult
+from agent1.models import FAILED_STOP_REASONS, FailedStep, FinalOutput, RuleAssignment
+from agent3.models import ConnectionPlan, GridResult
 from agent4.models import CheckResult
 from agent5.models import InterpretationResult
 
@@ -83,12 +88,19 @@ NOTICE_TEXT: dict[str, str] = {
     "rule_assigned_verdict": "The verdict was assigned by the rules, not by the interpreter.",
     "level2_power_above_208v": (f"kW per port is above what Level 2 can deliver at 208 V (80 A x 208 V = "
                                 f"{LEVEL2_MAX_KW_PER_PORT_208V} kW). The study used the kW entered."),
+    "sequence_facts_only": ("The stations were studied in sequence and each step was checked, but no overall verdict "
+                            "was produced. See the step table and the comparison with the original grid."),
 }
 
 
 def connection_summary(gr: Optional[GridResult]) -> Optional[str]:
     """One line from Agent 3's connection plan, or None if there is none."""
     plan = gr.run_facts.connection if gr is not None else None
+    return plan_summary(plan)
+
+
+def plan_summary(plan: Optional[ConnectionPlan]) -> Optional[str]:
+    """One line from a connection plan, or None without one."""
     if plan is None:
         return None
     level = "feeder bus" if plan.chosen_bus_level == "feeder" else "low-voltage bus"
@@ -166,3 +178,44 @@ def build_final_output(*, run_id: str, steps: int,
                        interpretation=interpretation, stop_reason=stop_reason,
                        user_message=user_message(stop_reason, **message_context),
                        notices=notices(needs_review, False, extra), **common)
+
+
+# --------------------------------------------------------------------------
+# Several stations in sequence (stage 1)
+# --------------------------------------------------------------------------
+
+
+def sequence_connection_summary(plans: list[tuple[int, Optional[ConnectionPlan]]]) -> Optional[str]:
+    """One line per station, 'Step k: ...', for the stations that have a plan."""
+    lines = [f"Step {k}: {plan_summary(p)}" for k, p in plans if p is not None]
+    return "\n".join(lines) or None
+
+
+def sequence_output(*, run_id: str, steps: int, needs_review: bool, extra_notices: tuple = (),
+                    steps_summary: str, connection_summary: Optional[str]) -> FinalOutput:
+    """A completed sequence: no interpretation and no verdict; the notice sequence_facts_only (temporary, removed
+    in stage 2), needs_review if any step set it, the intake's warnings."""
+    return FinalOutput(run_id=run_id, run_status="completed", needs_review=needs_review,
+                       notices=notices(needs_review, False, ("sequence_facts_only", *extra_notices)),
+                       run_folder=f"{run_id}/", steps=steps, steps_summary=steps_summary,
+                       connection_summary=connection_summary)
+
+
+def sequence_stop_output(out: FinalOutput, *, step: int, bus: str, total: int, before_steps: bool,
+                         needs_review: bool, steps_summary: str, connection_summary: Optional[str]) -> FinalOutput:
+    """A stopped sequence: the usual stop envelope (`out`, from build_final_output) with failed_step, the step (or
+    the station the up-front check stopped at) and its bus named in the user message, and where the earlier steps'
+    results are."""
+    if before_steps:
+        message = f"Station {step} of {total} (bus {bus}) stopped the up-front check, before any step ran. " + \
+            out.user_message
+    else:
+        message = f"Step {step} of {total} (bus {bus}) stopped the sequence. " + out.user_message
+        if step > 1:
+            done = "step 1" if step == 2 else f"steps 1 to {step - 1}"
+            message += f" The results of the earlier {'step' if step == 2 else 'steps'} ({done}) are in the run folder."
+    data = {**out.model_dump(), "user_message": message, "failed_step": FailedStep(step=step, bus=bus).model_dump(),
+            "steps_summary": steps_summary, "connection_summary": connection_summary,
+            "needs_review": needs_review or out.needs_review}
+    data["notices"] = notices(data["needs_review"], False, tuple(n for n in out.notices if n != "needs_review"))
+    return FinalOutput.model_validate(data)

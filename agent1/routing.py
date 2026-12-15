@@ -23,6 +23,11 @@ The Reviewer (Agent 6, contract §10) adds two fields:
   notice (the review-driven Agent 5 rerun when the limits are already used up).
 review_flagged_issue only follows a real major issue; when the review itself failed, the notice is
 review_unavailable.
+
+Several stations in sequence (stage 1, 2026-12-15): two rows with the condition `sequence` send the intake to the
+up-front check (node sequence_check) and Agent 4's proceed outcomes to the end of the step (node step_end), which
+starts the next step or ends the run. Everything else inside a step follows the existing rows; Agents 5 and 6 don't
+run on a sequence. The up-front check's stops use Agent 3's rows.
 """
 
 from __future__ import annotations
@@ -34,7 +39,7 @@ from pydantic import BaseModel, ConfigDict
 from agent1.models import AgentName, Notice, StopReason
 
 Action = Literal["next_agent", "rerun", "back_to", "wait_and_retry", "stop", "escalate"]
-Target = Literal["agent3", "agent4", "agent5", "agent6", "end"]
+Target = Literal["agent3", "agent4", "agent5", "agent6", "end", "sequence_check", "step_end"]
 
 
 class RouteRule(BaseModel):
@@ -67,6 +72,8 @@ CONDITIONS: dict[str, Callable[[dict], bool]] = {
     # which review Agent 6 just did (ReviewResult.review_pass)
     "review_pass_1": lambda facts: facts.get("review_pass") == 1,
     "review_pass_2": lambda facts: facts.get("review_pass") == 2,
+    # the run is a sequence of stations (stage 1)
+    "sequence": lambda facts: bool(facts.get("sequence")),
 }
 
 
@@ -84,6 +91,8 @@ def _r(rule_id, agent, outcomes, action, target=None, stop_reason=None, conditio
 
 ROUTING_TABLE: tuple[RouteRule, ...] = (
     # Intake (the orchestrator itself)
+    _r("R-INTAKE-SEQUENCE", "orchestrator", ["ok"], "next_agent", "sequence_check", condition="sequence",
+       note="several stations: plan every station's connection before any step (code, no LLM)"),
     _r("R-INTAKE-OK", "orchestrator", ["ok"], "next_agent", "agent3", note="normal path"),
     _r("R-INTAKE-INVALID", "orchestrator", ["invalid_input"], "stop", stop_reason="invalid_input",
        note="a field is invalid: stop before any agent runs"),
@@ -112,6 +121,9 @@ ROUTING_TABLE: tuple[RouteRule, ...] = (
     _r("R-A3-UNEXPECTED-OTHER", "agent3", ["unexpected_error"], "stop", stop_reason="grid_study_failed",
        note="not a service problem: a rerun costs about $3 and can't help"),
     # Agent 4
+    _r("R-A4-PROCEED-STEP", "agent4", ["proceed", "proceed_with_warnings"], "next_agent", "step_end",
+       condition="sequence", note="a step of a sequence: record the step, then the next step or the end (stage 1: "
+                                  "no Agent 5 or 6)"),
     _r("R-A4-PROCEED", "agent4", ["proceed"], "next_agent", "agent5", note="normal path"),
     _r("R-A4-PROCEED-WITH-WARNINGS", "agent4", ["proceed_with_warnings"], "next_agent", "agent5",
        note="normal path; needs_review must appear in the final output"),

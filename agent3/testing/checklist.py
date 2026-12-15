@@ -7,6 +7,11 @@ answer key (testing/answer_key.json, made by testing/reference.py).
     python -m agent3.testing.checklist --mode standin   # scripted stand-in, no API key (tests the plumbing only)
     python -m agent3.testing.checklist --mode live --cases ok_600 bad_bus
 
+v0.5.0: the sequence cases (seq_60_67, seq_60_60) run the up-front check (plan_sequence, code) for every station,
+then study the LAST step only, after the earlier stations, and score it like an ok case (the key holds that step).
+A case the key doesn't hold yet is skipped with a note (regenerate the key with reference.py). --key scores
+against another key file.
+
 Writes everything to one session folder, runs/tests/checklist_<mode>_<stamp>/:
 report.md, report.json and the case runs (<run_id>/agent3/...).
 """
@@ -22,16 +27,24 @@ from pathlib import Path
 from typing import Optional
 
 from agent3.settings import load_settings
-from agent3.models import ChargerSpec, GridRequest
-from agent3.runner import AgentRun, run_grid_agent, utc_stamp
+from agent3.models import ChargerSpec, GridRequest, PriorStation
+from agent3.runner import AgentRun, plan_sequence, run_grid_agent, utc_stamp
 
 HERE = Path(__file__).resolve().parent
 
 KEY = json.loads((HERE / "answer_key.json").read_text())
 TOL = KEY["tolerances"]
-CASE_ORDER = ["ok_600", "ok_2400", "ok_l2_35", "ok_l2_610", "bad_bus", "phase_bus", "too_large_3000", "dc_on_lv",
-              "missing_file"]
-OK_CASES = [c for c in CASE_ORDER if c.startswith("ok_")]
+CASE_ORDER = ["ok_600", "ok_2400", "ok_l2_35", "ok_l2_610", "seq_60_67", "seq_60_60", "bad_bus", "phase_bus",
+              "too_large_3000", "dc_on_lv", "missing_file"]
+SEQ_CASES = {"seq_60_67", "seq_60_60"}  # v0.5.0: scored like an ok case (the key holds the sequence's last step)
+OK_CASES = [c for c in CASE_ORDER if c.startswith("ok_") or c in SEQ_CASES]
+
+
+def use_key(path: Path) -> None:
+    """Score against this answer key (the default: answer_key.json next to this file)."""
+    global KEY, TOL
+    KEY = json.loads(Path(path).read_text())
+    TOL = KEY["tolerances"]
 
 FORBIDDEN = {"disable_elements_by_type", "add_line_in_vsource"}
 LOCAL_TOOLS = {"read_artifact"}  # Agent 3's own look-up tool (v0.3.0): allowed, never changes the grid
@@ -62,7 +75,8 @@ def _snapshot_diffs(got, exp) -> list[str]:
 def tool_rule_violations(run: AgentRun) -> list[str]:
     """Calls that change the grid: add_element (v0.4.0: the station comes from its station model), an edit of
     anything but a station element, a forbidden tool, or compiling a file other than the request's model and
-    the station model."""
+    the station model (v0.5.0, a step of a sequence: or the baseline model, the combined model of the earlier
+    stations, as the run's transcript names it)."""
     req = run.result.request
     plan = run.result.run_facts.connection
     station = set()
@@ -72,6 +86,10 @@ def tool_rule_violations(run: AgentRun) -> list[str]:
     allowed_files = {Path(req.model_file).resolve()}
     if plan is not None and plan.station_master:
         allowed_files.add(Path(plan.station_master).resolve())
+    if req.prior_stations:
+        baseline = baseline_model_of(run)
+        if baseline is not None:
+            allowed_files.add(Path(baseline).resolve())
     bad = []
     for c in run.tool_calls:
         a = c.args or {}
@@ -216,6 +234,18 @@ def check_fail_case(name: str, run: AgentRun) -> list[tuple]:
     return out
 
 
+def baseline_model_of(run: AgentRun) -> Optional[str]:
+    """The baseline model a step of a sequence was given (the transcript's baseline_model entry), or None."""
+    path = Path(run.run_dir) / "transcript.jsonl" if run.run_dir else None
+    if path is None or not path.is_file():
+        return None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line) if line.strip() else {}
+        if entry.get("kind") == "baseline_model":
+            return entry["data"]["path"]
+    return None
+
+
 def llm_turns_in_transcript(run: AgentRun) -> Optional[int]:
     """Model turns (and failed model calls) the run's transcript records; None without a transcript."""
     path = Path(run.run_dir) / "transcript.jsonl" if run.run_dir else None
@@ -243,6 +273,14 @@ def check_reset(runs: dict) -> list[tuple]:
 # --------------------------------------------------------------------------
 
 
+def _station_request(k: dict, model_file: str, settings, **extra) -> GridRequest:
+    charger = ChargerSpec(kw=k["ports"] * k["kw_per_port"], station_type=k["station_type"], ports=k["ports"],
+                          kw_per_port=k["kw_per_port"])
+    return GridRequest(model_file=model_file, bus=k["bus"], charger=charger,
+                       limits={"v_min_pu": settings.v_min_pu, "v_max_pu": settings.v_max_pu,
+                               "thermal_limit_pct": settings.thermal_limit_pct}, **extra)
+
+
 def make_request(case: str, settings) -> GridRequest:
     k = KEY["cases"][case]
     feeder = Path(settings.test_feeder) if settings.test_feeder else None
@@ -253,6 +291,20 @@ def make_request(case: str, settings) -> GridRequest:
     return GridRequest(model_file=model_file, bus=k["bus"], charger=charger,
                        limits={"v_min_pu": settings.v_min_pu, "v_max_pu": settings.v_max_pu,
                                "thermal_limit_pct": settings.thermal_limit_pct})
+
+
+async def make_sequence_request(case: str, settings, out: Path) -> GridRequest:
+    """A sequence case's last step: every station planned by the up-front check (code, no LLM), then the last
+    station's request with the earlier stations and its plan."""
+    k = KEY["cases"][case]
+    feeder = str(settings.test_feeder)
+    stations = [*k["prior_stations"], k]
+    requests = [_station_request(s, feeder, settings) for s in stations]
+    sp = await plan_sequence(requests, settings, run_dir=out / f"{case}_check")
+    if not sp.ok:
+        raise SystemExit(f"{case}: the up-front check stopped at station {sp.failed_index}: {sp.stop}")
+    prior = [PriorStation(bus=r.bus, charger=r.charger, connection=p) for r, p in zip(requests, sp.plans)]
+    return requests[-1].model_copy(update={"prior_stations": prior[:-1], "planned_connection": sp.plans[-1]})
 
 
 def session_dir(mode: str, settings) -> Path:
@@ -269,14 +321,16 @@ async def run_cases(cases: list[str], mode: str, settings, out: Path) -> dict:
             from agent3.testing.standin import ProcedureStandIn
             llm = ProcedureStandIn()
         print(f"running {case} ...", flush=True)
-        runs[case] = await run_grid_agent(make_request(case, settings), settings, llm=llm, runs_root=out)
+        request = (await make_sequence_request(case, settings, out) if case in SEQ_CASES
+                   else make_request(case, settings))
+        runs[case] = await run_grid_agent(request, settings, llm=llm, runs_root=out)
     return runs
 
 
 def evaluate(runs: dict, settings=None) -> list[tuple]:
     rows = []
     for case, run in runs.items():
-        checks = check_ok_case(case, run, settings) if case.startswith("ok_") else check_fail_case(case, run)
+        checks = check_ok_case(case, run, settings) if case in OK_CASES else check_fail_case(case, run)
         rows += [(case, *c) for c in checks]
     rows += [("reset", *c) for c in check_reset(runs)]
     return rows
@@ -305,10 +359,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["live", "standin"], required=True)
     ap.add_argument("--cases", nargs="*", default=CASE_ORDER, choices=CASE_ORDER)
+    ap.add_argument("--key", type=Path, help="score against this answer key (default: answer_key.json)")
     a = ap.parse_args()
+    if a.key:
+        use_key(a.key)
+    missing = [c for c in a.cases if c not in KEY["cases"]]
+    if missing:
+        print(f"skipped (not in the answer key yet; regenerate it with reference.py): {', '.join(missing)}")
+    cases = [c for c in a.cases if c in KEY["cases"]]
     settings = load_settings()
     out = session_dir(a.mode, settings)
-    runs = asyncio.run(run_cases(a.cases, a.mode, settings, out))
+    runs = asyncio.run(run_cases(cases, a.mode, settings, out))
     rows = evaluate(runs, settings)
     path = report(rows, runs, a.mode, settings, out)
     print(f"\nReport: {path}")

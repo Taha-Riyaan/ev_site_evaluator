@@ -11,6 +11,14 @@
    The LLM compiles it for the with-station run; the baseline uses the request's model file, untouched.
 3. The integrity checks on it (`master_problems`, `model_hashes`, `count_problems`).
 
+v0.5.0 (several stations in sequence): `plan_connection` takes the earlier stations' plans (`prior_plans`):
+their names count as taken, and their transformers are never "existing" ones a later station may use (by their
+exact planned names). The station model is a COMBINED model for a list of plans: one Redirect to the original
+feeder, then each station's elements in order, then MakeBusList and SetkVBase for all their new buses. One plan
+gives exactly the single-station text, so its file name (a hash of the text) is unchanged. A step's baseline is
+the combined model of the earlier stations, the same text (so the same file) as the previous step's
+with-station model.
+
 Values and their sources (build plan §7). Nothing here is feeder-specific.
 """
 
@@ -19,9 +27,9 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Optional, Union
+from typing import Iterable, Optional, Sequence, Union
 
 from agent3.models import ConnectionPlan, GridRequest, PlannedLoad, PlannedTransformer
 from derived_models import DerivedFolderError, derived_folder, relative_ref
@@ -135,10 +143,16 @@ def _rows(table: Optional[dict]) -> list[dict]:
     return [{k: (v[i] if isinstance(v, list) and i < len(v) else None) for k, v in table.items()} for i in range(n)]
 
 
-def suitable_transformers(transformers: Optional[dict], bus: str) -> list[tuple[str, str]]:
-    """(transformer name, building bus) for each suitable existing transformer on `bus` (build plan §3.1)."""
+def suitable_transformers(transformers: Optional[dict], bus: str,
+                          exclude: Iterable[str] = ()) -> list[tuple[str, str]]:
+    """(transformer name, building bus) for each suitable existing transformer on `bus` (build plan §3.1).
+    `exclude`: transformer names that are never suitable (v0.5.0: the earlier stations' planned transformers,
+    matched by their exact names; OpenDSS reports names in lower case, so the match ignores case)."""
+    skip = {str(n).lower() for n in exclude}
     out = []
     for row in _rows(transformers):
+        if str(row.get("name")).lower() in skip:
+            continue
         try:
             if int(float(row.get("phases"))) != 3:
                 continue
@@ -172,12 +186,14 @@ def _free(name: str, taken: set[str], changed: list[str]) -> str:
 
 
 def plan_connection(request: GridRequest, buses: dict, transformers: Optional[dict], load_names: Iterable[str],
-                    service_max_kv_ll: float = 1.0) -> Union[ConnectionPlan, Stop]:
+                    service_max_kv_ll: float = 1.0,
+                    prior_plans: Sequence[ConnectionPlan] = ()) -> Union[ConnectionPlan, Stop]:
     """The connection rule (build plan §3.2-§3.3) for one request. Pure: tables in, a plan or a Stop out.
 
     `buses` and `transformers` are the payloads of get_buses_records and get_transformers_records (taken right
     after the compile); `load_names` are the model's load names (for name clashes). The chosen bus is known to be
-    in the buses table (the preflight checked it)."""
+    in the buses table (the preflight checked it). `prior_plans` (v0.5.0): the earlier stations of a sequence;
+    their names count as taken, and their transformers are excluded from the existing-transformer rule."""
     names = [str(n) for n in buses["name"]]
     i = [n.lower() for n in names].index(request.bus.lower())
     bus = names[i]
@@ -212,9 +228,10 @@ def plan_connection(request: GridRequest, buses: dict, transformers: Optional[di
     if not three:
         return Stop("phase_mismatch", f"bus '{request.bus}' has nodes {sorted(nodes)}; a three-phase site needs 1, 2, 3")
 
-    taken_tx = {str(r["name"]).lower() for r in _rows(transformers)}
-    taken_bus = {n.lower() for n in names}
-    taken_load = {str(n).lower() for n in load_names}
+    prior_tx = [t.name for p in prior_plans for t in p.transformers]
+    taken_tx = {str(r["name"]).lower() for r in _rows(transformers)} | {n.lower() for n in prior_tx}
+    taken_bus = {n.lower() for n in names} | {b.lower() for p in prior_plans for b in p.new_buses}
+    taken_load = {str(n).lower() for n in load_names} | {ld.name.lower() for p in prior_plans for ld in p.loads}
     changed: list[str] = []
     prefix = c.name or f"ev_charger_{bus}"
     common = dict(chosen_bus=bus, chosen_bus_kv_ll=kv_ll, chosen_bus_level=level)
@@ -269,7 +286,7 @@ def plan_connection(request: GridRequest, buses: dict, transformers: Optional[di
                         "(US DOE 10 CFR 431.192)")
         return with_tx(new_tx("building_to_208v", LEVEL2_KV_LL, DRY_TYPE_SIZES_KVA, DRY_TYPE_SIZE_BASIS,
                               DRY_TYPE_IMPEDANCE_BASIS, f"ev_tx208_{bus}", f"ev_bldg208_{bus}"))
-    found = suitable_transformers(transformers, bus)
+    found = suitable_transformers(transformers, bus, exclude=prior_tx)
     if len(found) > 1:
         listed = ", ".join(sorted({b for _, b in found}))
         return Stop("multiple_service_transformers",
@@ -305,24 +322,45 @@ def load_line(ld: PlannedLoad) -> str:
             f"model={ld.model} status={ld.status}")
 
 
-def _master_text(model_ref: str, plan: ConnectionPlan) -> str:
-    """The station model with `model_ref` where the model's path goes (in the comment and the Redirect)."""
-    lines = [HEADER, f"! Model: {model_ref}", f"! Station at bus {plan.chosen_bus}: {plan.action}, building bus "
-                                                f"{plan.building_bus}.",
-             f'Redirect "{model_ref}"']
-    lines += [transformer_line(t) for t in plan.transformers]
-    lines += [load_line(ld) for ld in plan.loads]
-    if plan.new_buses:
+Plans = Union[ConnectionPlan, Sequence[ConnectionPlan]]
+
+
+def as_plans(plans: Plans) -> list[ConnectionPlan]:
+    """One plan or a list of plans (v0.5.0: the stations of a sequence, in order) as a list."""
+    return [plans] if isinstance(plans, ConnectionPlan) else list(plans)
+
+
+def new_buses_of(plans: Plans) -> dict[str, float]:
+    """Every new bus of the plans, in order, with its kV line-to-line."""
+    out: dict[str, float] = {}
+    for p in as_plans(plans):
+        out.update(p.new_buses)
+    return out
+
+
+def _master_text(model_ref: str, plans: Plans) -> str:
+    """The station model with `model_ref` where the model's path goes (in the comment and the Redirect). For
+    several plans (a combined model, v0.5.0): each station's comment line and elements, in order, then one
+    MakeBusList and every new bus's SetkVBase. One plan gives exactly the single-station text."""
+    plans = as_plans(plans)
+    lines = [HEADER, f"! Model: {model_ref}"]
+    lines += [f"! Station at bus {p.chosen_bus}: {p.action}, building bus {p.building_bus}." for p in plans]
+    lines.append(f'Redirect "{model_ref}"')
+    for p in plans:
+        lines += [transformer_line(t) for t in p.transformers]
+        lines += [load_line(ld) for ld in p.loads]
+    new_buses = new_buses_of(plans)
+    if new_buses:
         lines.append("MakeBusList")
-        lines += [f"SetkVBase bus={b} kVLL={kv!r}" for b, kv in plan.new_buses.items()]
+        lines += [f"SetkVBase bus={b} kVLL={kv!r}" for b, kv in new_buses.items()]
     return "\n".join(lines) + "\n"
 
 
-def station_master_text(model_file: Union[str, Path], plan: ConnectionPlan, folder: Union[str, Path]) -> str:
+def station_master_text(model_file: Union[str, Path], plans: Plans, folder: Union[str, Path]) -> str:
     """Only: comments, one Redirect to the model (relative to `folder`, where the station model goes), the
-    station's elements, and for new buses MakeBusList (OpenDSS adds a new bus to its bus list only then; without
+    stations' elements, and for new buses MakeBusList (OpenDSS adds a new bus to its bus list only then; without
     it SetkVBase does nothing) plus SetkVBase. No machine-specific path."""
-    return _master_text(relative_ref(model_file, folder), plan)
+    return _master_text(relative_ref(model_file, folder), plans)
 
 
 def station_master_path(folder: Path, model_file: Union[str, Path], text: str) -> Path:
@@ -337,16 +375,18 @@ class StationModelError(ValueError):
     """The station model can't be written (its `_derived` folder: outside the allowed roots, or not writable)."""
 
 
-def write_station_master(model_file: Union[str, Path], plan: ConnectionPlan,
+def write_station_master(model_file: Union[str, Path], plans: Plans,
                          allowed_roots: list[str]) -> tuple[Path, str]:
     """Write the station model into the `_derived` folder next to the model (derived_models.py: created if
     missing, inside FLOW_ALLOWED_ROOTS, writable). For a load level, the model is that level's generated master,
-    already in a `_derived` folder: the station model goes next to it. Returns (path, text)."""
+    already in a `_derived` folder: the station model goes next to it. `plans`: one plan, or (v0.5.0) the
+    stations of a sequence for a combined model. A file whose content is unchanged isn't rewritten. Returns
+    (path, text)."""
     try:
         folder = derived_folder(model_file, allowed_roots)
     except DerivedFolderError as e:
         raise StationModelError(str(e)) from e
-    text = station_master_text(model_file, plan, folder)
+    text = station_master_text(model_file, plans, folder)
     path = station_master_path(folder, model_file, text)
     try:
         if not path.is_file() or path.read_text(encoding="utf-8") != text:
@@ -364,36 +404,39 @@ _ALLOWED = (re.compile(r'(?i)^redirect\s+"[^"]+"$'), re.compile(r"(?i)^new\s+(tr
             re.compile(r"(?i)^makebuslist$"), re.compile(r"(?i)^setkvbase\s+bus=\S+\s+kvll=\S+$"))
 
 
-def master_problems(path: Union[str, Path], expected_text: str, plan: ConnectionPlan,
-                    model_file: Union[str, Path]) -> list[str]:
+def master_problems(path: Union[str, Path], expected_text: str, plans: Plans,
+                    model_file: Union[str, Path], what: str = "the station model") -> list[str]:
     """Check (a): the station model on disk is exactly what code wrote, and holds only a Redirect to the model
     (relative to the station model's folder), the planned elements, MakeBusList and SetkVBase for the planned
-    new buses."""
+    new buses. `plans`: one plan, or (v0.5.0) the stations of a combined model; `what` names the file in the
+    messages (e.g. 'the baseline model')."""
+    plans = as_plans(plans)
     p = Path(path)
     try:
         text = p.read_text(encoding="utf-8")
     except OSError as e:
-        return [f"the station model {p.as_posix()} can't be read: {e}"]
+        return [f"{what} {p.as_posix()} can't be read: {e}"]
     out = []
     if text != expected_text:
-        out.append(f"the station model {p.as_posix()} changed since code wrote it")
+        out.append(f"{what} {p.as_posix()} changed since code wrote it")
     body = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("!")]
     bad = [ln for ln in body if not any(rx.match(ln) for rx in _ALLOWED)]
     if bad:
-        out.append(f"the station model has lines that aren't a Redirect, a planned element, MakeBusList or "
+        out.append(f"{what} has lines that aren't a Redirect, a planned element, MakeBusList or "
                    f"SetkVBase: {bad[:3]}")
     redirects = [ln for ln in body if ln.lower().startswith("redirect")]
     want = f'Redirect "{relative_ref(model_file, p.parent)}"'
     if redirects != [want]:
-        out.append(f"the station model must Redirect only to the request's model ({want}); it has {redirects}")
+        out.append(f"{what} must Redirect only to the request's model ({want}); it has {redirects}")
     news = sorted(ln.split()[1].lower() for ln in body if ln.lower().startswith("new "))
-    planned = sorted(f"transformer.{t.name}".lower() for t in plan.transformers) + \
-        sorted(f"load.{ld.name}".lower() for ld in plan.loads)
+    planned = sorted(f"transformer.{t.name}".lower() for pl in plans for t in pl.transformers) + \
+        sorted(f"load.{ld.name}".lower() for pl in plans for ld in pl.loads)
     if news != sorted(planned):
-        out.append(f"the station model's elements {news} aren't the planned ones {sorted(planned)}")
+        out.append(f"{what}'s elements {news} aren't the planned ones {sorted(planned)}")
+    new_buses = new_buses_of(plans)
     setkv = sorted(ln.split("=")[1].split()[0].lower() for ln in body if ln.lower().startswith("setkvbase"))
-    if setkv != sorted(b.lower() for b in plan.new_buses):
-        out.append(f"the station model sets kV bases for {setkv}, but the new buses are {sorted(plan.new_buses)}")
+    if setkv != sorted(b.lower() for b in new_buses):
+        out.append(f"{what} sets kV bases for {setkv}, but the new buses are {sorted(new_buses)}")
     return out
 
 
@@ -409,30 +452,55 @@ def model_hashes(files: Iterable[Union[str, Path]]) -> dict[str, str]:
     return out
 
 
-def expected_counts(plan: ConnectionPlan) -> dict[str, int]:
-    """What compiling the station model adds to the model summary's counts (check c)."""
-    n_tx, n_loads, n_bus = len(plan.transformers), len(plan.loads), len(plan.new_buses)
+def expected_counts(plans: Plans) -> dict[str, int]:
+    """What compiling the station model adds to the model summary's counts (check c). Several plans: the sum."""
+    plans = as_plans(plans)
+    n_tx = sum(len(p.transformers) for p in plans)
+    n_loads = sum(len(p.loads) for p in plans)
+    n_bus = len(new_buses_of(plans))
     return {"transformer": n_tx, "load": n_loads, "ckt elements": n_tx + n_loads, "buses": n_bus, "nodes": 3 * n_bus}
 
 
 @dataclass
 class StationModel:
     """What the runner hands the pointer checks and the extraction: the plan, the station model's text as code
-    wrote it, and the fingerprint of the request's model files taken in the preflight (check b)."""
+    wrote it, and the fingerprint of the request's model files taken in the preflight (check b).
+
+    v0.5.0 (a step of a sequence): `prior_plans` are the earlier stations, already in the baseline;
+    `baseline_model` / `baseline_text` the combined model of those stations as code wrote it (None: the baseline
+    is the request's model file); `original_summary` the original feeder's model summary, read in the preflight
+    (check c compares both models' counts with it)."""
 
     plan: ConnectionPlan
     master_text: str = ""
     model_file: str = ""
     hashes: Optional[dict[str, str]] = None   # None: not taken (offline tests); check (b) is then skipped
+    prior_plans: list[ConnectionPlan] = field(default_factory=list)
+    baseline_model: Optional[str] = None
+    baseline_text: str = ""
+    original_summary: Optional[dict] = None
 
     @property
     def master_path(self) -> Optional[str]:
         return self.plan.station_master
 
+    @property
+    def all_plans(self) -> list[ConnectionPlan]:
+        """Every station in the with-station model: the earlier ones, then this one."""
+        return [*self.prior_plans, self.plan]
 
-def count_problems(feeder_summary: dict, station_summary: dict, plan: ConnectionPlan) -> list[str]:
-    """Check (c): every count in the model summary equals the original's plus exactly the station's elements."""
-    add = expected_counts(plan)
+    @property
+    def baseline_file(self) -> str:
+        """The file the baseline is solved on: the combined model of the earlier stations, else the model file."""
+        return self.baseline_model or self.model_file
+
+
+def count_problems(feeder_summary: dict, station_summary: dict, plans: Plans,
+                   what: str = "with the station") -> list[str]:
+    """Check (c): every count in the model summary equals the original's plus exactly the stations' elements.
+    `feeder_summary`: the original feeder's; `plans`: the stations the other model holds (v0.5.0: one plan, or
+    every station of a combined model); `what` names that model in the messages."""
+    add = expected_counts(plans)
     out = []
     for key, value in feeder_summary.items():
         if isinstance(value, bool) or not isinstance(value, int):
@@ -440,5 +508,5 @@ def count_problems(feeder_summary: dict, station_summary: dict, plan: Connection
         got = station_summary.get(key)
         want = value + add.get(key, 0)
         if got != want:
-            out.append(f"model summary '{key}': {got} with the station, expected {want} ({value} + {add.get(key, 0)})")
+            out.append(f"model summary '{key}': {got} {what}, expected {want} ({value} + {add.get(key, 0)})")
     return out

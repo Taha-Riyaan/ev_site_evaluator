@@ -410,3 +410,71 @@ def test_check_c_counts():
     assert count_problems(feeder, {**ok, "line": 127}, p) == ["model summary 'line': 127 with the station, expected 126 "
                                                                "(126 + 0)"]
     assert count_problems(feeder, {**ok, "buses": 132}, p)   # the new bus missing (e.g. no MakeBusList)
+
+
+# ---------------------------------------------------------------- v0.5.0: several stations in sequence
+
+
+def test_a_later_station_on_the_same_bus_gets_new_names_and_not_the_earlier_transformer():
+    first = plan(req("f1"))
+    second = plan_connection(req("f1"), BUSES, NO_TX, (), prior_plans=[first])
+    assert (second.transformers[0].name, second.building_bus, second.loads[0].name) == (
+        "ev_tx_f1_2", "ev_bldg_f1_2", "ev_charger_f1_2")
+    assert second.names_changed
+
+
+def test_the_existing_transformer_rule_excludes_earlier_stations_transformers_by_name():
+    """Station 1 (Level 2 on f1) adds a new 4.16 kV to 208 V transformer. In the baseline model of step 2 the
+    transformers table lists it, and it would pass as a suitable existing 208Y/120 transformer on f1: the rule
+    skips it by its exact name, so station 2 on f1 gets its own transformer."""
+    from agent3.connection import suitable_transformers
+    first = plan(L2("f1"))
+    tx = first.transformers[0]
+    table = tx_table((tx.name, 3, [f"{tx.hv_bus}.1.2.3", f"{tx.lv_bus}.1.2.3"], [tx.kv_hv_ll, tx.kv_lv_ll],
+                      ["delta", "wye"]))
+    assert suitable_transformers(table, "f1") == [(tx.name, tx.lv_bus)]     # without the exclusion
+    assert suitable_transformers(table, "f1", exclude=[tx.name.upper()]) == []
+    second = plan_connection(L2("f1"), BUSES, table, (), prior_plans=[first])
+    assert second.action == "new_transformer" and second.existing_transformer is None
+    assert second.transformers[0].name == "ev_tx_f1_2"
+
+
+def test_the_combined_model_text_holds_every_station_in_order(tmp_path):
+    p1 = plan(req("f1"))
+    p2 = plan_connection(L2("lv480", ports=3), BUSES, NO_TX, (), prior_plans=[p1])
+    text = station_master_text(tmp_path / "m.dss", [p1, p2], tmp_path / "_derived")
+    body = [x for x in text.splitlines() if not x.startswith("!")]
+    assert body[0] == 'Redirect "../m.dss"'
+    news = [x.split()[1] for x in body if x.startswith("New ")]
+    assert news == ["Transformer.ev_tx_f1", "Load.ev_charger_f1",
+                    *[f"Transformer.{t.name}" for t in p2.transformers], *[f"Load.{ld.name}" for ld in p2.loads]]
+    assert body.count("MakeBusList") == 1 and body.index("MakeBusList") > max(
+        i for i, x in enumerate(body) if x.startswith("New "))
+    assert sorted(x for x in body if x.startswith("SetkVBase")) == sorted(
+        f"SetkVBase bus={b} kVLL={kv!r}" for b, kv in {**p1.new_buses, **p2.new_buses}.items())
+    assert [x for x in text.splitlines() if x.startswith("! Station at bus")] == [
+        f"! Station at bus f1: {p1.action}, building bus {p1.building_bus}.",
+        f"! Station at bus lv480: {p2.action}, building bus {p2.building_bus}."]
+    # one plan: exactly the single-station text (so the file names don't change)
+    assert station_master_text(tmp_path / "m.dss", [p1], tmp_path / "_derived") == \
+        station_master_text(tmp_path / "m.dss", p1, tmp_path / "_derived")
+
+
+def test_check_a_on_a_combined_model(tmp_path):
+    model, _ = _setup(tmp_path)
+    p1, p2 = plan(req("f1")), plan(L2("lv480", ports=3))
+    path, text = write_station_master(model, [p1, p2], [str(tmp_path)])
+    assert master_problems(path, text, [p1, p2], model) == []
+    problems = master_problems(path, text, [p1], model, "the baseline model")   # a station too many
+    assert problems and all(m.startswith("the baseline model") for m in problems)
+    assert any("aren't the planned ones" in m for m in problems)
+
+
+def test_check_c_counts_on_the_baseline_model():
+    p1, p2 = plan(req("f1")), plan(L2("lv480", ports=3))
+    assert expected_counts([p1, p2]) == {"transformer": 2, "load": 4, "ckt elements": 6, "buses": 2, "nodes": 6}
+    original = {"buses": 132, "nodes": 278, "ckt elements": 237, "transformer": 8, "load": 91}
+    baseline = {"buses": 133, "nodes": 281, "ckt elements": 239, "transformer": 9, "load": 92}
+    assert count_problems(original, baseline, [p1], "in the baseline model") == []
+    assert count_problems(original, original, [p1], "in the baseline model")[0] == (
+        "model summary 'buses': 132 in the baseline model, expected 133 (132 + 1)")
