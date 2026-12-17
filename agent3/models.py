@@ -40,7 +40,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-PROCEDURE_VERSION = "0.4.0"  # fallback only: the runner reads the version from SKILL.md's metadata
+PROCEDURE_VERSION = "0.4.1"  # fallback only: the runner reads the version from SKILL.md's metadata
 
 # Thresholds for the "made_worse" label.
 VOLTAGE_WORSE_THRESHOLD_PU = 0.001

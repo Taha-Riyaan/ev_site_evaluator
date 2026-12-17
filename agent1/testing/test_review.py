@@ -237,7 +237,7 @@ def test_a_reason_with_a_magnitude_of_a_data_value_is_passed_on(settings):
 
 
 def test_a_reason_with_agent_names_rule_ids_and_element_names_is_passed_on(settings):
-    reason = ("Agent 4 raised C-1 (Q2 unsure) and rule V-A1 fired for node 63.1, but the summary blames line.l115 "
+    reason = ("Agent 4 raised C-1 (Q2 unsure) and rule V-A1 fired for node 83.1, but the summary blames line.l115 "
               "and regulator reg4a and never names the new undervoltage.")
     s, _, _ = run(settings, answers=answers(), reviews=[{**ISSUE, "issue": {"reason": reason}}, APPROVE])
     assert s.interpretation.guidance_used == reason

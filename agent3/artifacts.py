@@ -1,6 +1,7 @@
 """Agent 3 wrapper (v0.3.0): tool-result artifacts, the model-state machine and `read_artifact`.
 
-Every tool result except `submit_result` and `read_artifact` is saved, unchanged, as
+Every tool result except `submit_result`, `read_artifact` and `prepare_station_model` (the runner's own tools)
+is saved, unchanged, as
 <run_dir>/artifacts/A<NNN>_<tool>.json (NNN = the run's call number). The LLM gets a
 short header and a view (agent3/views.py) instead of the full text; code later
 extracts the facts from the artifacts the LLM points to (agent3/extract.py).
@@ -41,7 +42,8 @@ BASELINE_FAILED = "baseline, solve failed"
 WITH_CHARGER_FAILED = "with charger, solve failed"
 
 READ_TOOL = "read_artifact"
-NOT_SAVED = {"submit_result", READ_TOOL}
+PREPARE_TOOL = "prepare_station_model"  # v0.4.1: the runner's own tool; code writes the station model
+NOT_SAVED = {"submit_result", READ_TOOL, PREPARE_TOOL}
 
 
 class ArtifactError(ValueError):
@@ -149,13 +151,18 @@ class ArtifactStore:
 
     run_dir: Optional[Path] = None
     ref_base: Optional[Path] = None
-    station_master: Optional[str] = None   # v0.4.0: compiling this file adds the station
+    station_master: Optional[str] = None   # compiling this file adds the station (v0.4.1: set by set_station_master)
     artifacts: dict[str, dict] = field(default_factory=dict)
     model: ModelState = field(default_factory=ModelState)
     labels: dict[str, str] = field(default_factory=dict)   # id -> state label at the time (for headers)
 
     def __post_init__(self):
         self.model.station_master = self.station_master
+
+    def set_station_master(self, path: str) -> None:
+        """v0.4.1: the station model is written by prepare_station_model during the run; from then on, compiling
+        this file adds the station."""
+        self.station_master = self.model.station_master = path
 
     def file_name(self, art: dict) -> str:
         return f"{art['id']}_{art['tool']}.json"

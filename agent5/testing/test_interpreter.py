@@ -110,14 +110,14 @@ def test_worked_example_2400(check_results):
     w = worst_new_undervoltage(gr)
     assert va1.values == {"new_undervoltage_count": 1, "v_min_pu": 0.95, "worst_undervoltage_value": w.with_charger_value}
     assert w.element == "ev_bldg_60.1" and w.level == "service"
-    assert w.with_charger_value == gr.with_charger.v_min_pu == 0.9491399551275245  # exact
-    assert "1 new undervoltage(s); worst at ev_bldg_60.1: 0.9491399551275245 pu < 0.95 pu" in va1.reason
+    assert w.with_charger_value == gr.with_charger.v_min_pu == 0.9489530124612956  # exact
+    assert "1 new undervoltage(s); worst at ev_bldg_60.1: 0.9489530124612956 pu < 0.95 pu" in va1.reason
 
 
 def test_relative_facts_reuse_comparison_and_compute_missing_losses_kvar():
     gr600 = gr_of("ok_600")
     facts600 = build_relative_facts(gr600)
-    assert facts600.delta_losses_kw == gr600.comparison.delta_losses_kw == 37.69056514391215
+    assert facts600.delta_losses_kw == gr600.comparison.delta_losses_kw == 37.53763351061272
     assert facts600.delta_losses_kvar == gr600.with_charger.losses_kvar - gr600.baseline.losses_kvar
     assert facts600.baseline_violation_counts["thermal"] == 5
     assert facts600.violation_counts["new"]["thermal"] == 3
@@ -133,11 +133,11 @@ def test_relative_facts_reuse_comparison_and_compute_missing_losses_kvar():
     assert facts2400.violation_counts_by_level["service"]["new"]["undervoltage"] == 1
     assert facts2400.worst_new_rows["undervoltage"].element == "ev_bldg_60.1"
     assert facts2400.worst_new_rows["undervoltage"].baseline_value is None
-    assert facts2400.worst_new_rows["undervoltage"].with_charger_value == 0.9491399551275245
+    assert facts2400.worst_new_rows["undervoltage"].with_charger_value == 0.9489530124612956
     worst_worse_thermal = facts2400.worst_made_worse_rows["thermal"]
     assert worst_worse_thermal.element == "line.l115"
     assert worst_worse_thermal.baseline_value == 157.8598929480138
-    assert worst_worse_thermal.with_charger_value == 246.1170397243681
+    assert worst_worse_thermal.with_charger_value == 245.97790968281305
     assert facts2400.tap_changes == gr2400.comparison.tap_changes
     assert facts2400.delta_feeder_kw == gr2400.comparison.delta_feeder_kw
     assert facts2400.delta_feeder_kvar == gr2400.comparison.delta_feeder_kvar
@@ -353,7 +353,7 @@ def valid_600(ev: RuleEvaluation) -> dict:
                    "the line ratings are placeholders.",
         "relative_summary": "No new voltage violations appear; the charger increases feeder load and losses.",
         "points": [
-            {"kind": "reason", "section": "overall", "text": "Voltage stays between 0.9678 and 1.0497 pu with the charger.",
+            {"kind": "reason", "section": "overall", "text": "Voltage stays between 0.9677 and 1.0431 pu with the charger.",
              "values": [{"name": "v_min_pu", "value": gr.with_charger.v_min_pu}, {"name": "v_max_pu", "value": gr.with_charger.v_max_pu}],
              "in_summary": True, "factor_id": "F-A8"},
             {"kind": "caveat", "section": "overall", "text": "Thermal overloads appear on placeholder ratings.", "in_summary": True,
@@ -411,7 +411,7 @@ def test_valid_submission_passes_every_check(ctx):
     req, ev = ctx
     submission = valid_2400(ev)
     assert submission["limiting_factor"]["element"] == "ev_bldg_60.1"
-    assert submission["limiting_factor"]["value"] == 0.9491399551275245
+    assert submission["limiting_factor"]["value"] == 0.9489530124612956
     assert _problems(submission, ctx) == []
 
 
@@ -420,7 +420,7 @@ def test_valid_submission_passes_every_check(ctx):
     ("1", lambda s: {**s, "confidence": "high"}),
     ("2", lambda s: {**s, "limiting_factor": None}),
     ("3", lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "element": "EV_BLDG_60.1"}}),  # case matters
-    ("4", lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "worst", "value": 0.9491}]}]}),        # rounded
+    ("4", lambda s: {**s, "points": [{**s["points"][0], "values": [{"name": "worst", "value": 0.949}]}]}),         # rounded
     ("4", lambda s: {**s, "limiting_factor": {**s["limiting_factor"], "value": 0.9123}}),
     ("5", lambda s: {**s, "required_statements": s["required_statements"][:-1]}),
     ("5", lambda s: {**s, "required_statements": [{**x, "text": " "} for x in s["required_statements"]]}),
@@ -475,7 +475,7 @@ def test_check_10_accepts_new_limiting_factor_from_the_2400_kw_example(ctx):
     req, ev = ctx
     sub = InterpretationSubmission.model_validate(valid_2400(ev))
     assert sub.limiting_factor.element == "ev_bldg_60.1"
-    assert sub.limiting_factor.value == 0.9491399551275245
+    assert sub.limiting_factor.value == 0.9489530124612956
     assert check_submission(sub, ev, req) == []
 
 

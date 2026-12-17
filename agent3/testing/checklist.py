@@ -34,7 +34,9 @@ CASE_ORDER = ["ok_600", "ok_2400", "ok_l2_35", "ok_l2_610", "bad_bus", "phase_bu
 OK_CASES = [c for c in CASE_ORDER if c.startswith("ok_")]
 
 FORBIDDEN = {"disable_elements_by_type", "add_line_in_vsource"}
-LOCAL_TOOLS = {"read_artifact"}  # Agent 3's own look-up tool (v0.3.0): allowed, never changes the grid
+# Agent 3's own tools: read_artifact (v0.3.0, look-ups) and prepare_station_model (v0.4.1: code writes the station
+# model; its own reads are listed with it). Allowed: neither changes the grid.
+LOCAL_TOOLS = {"read_artifact", "prepare_station_model"}
 STOPS_IN_PREFLIGHT = {"bad_bus", "phase_bus", "too_large_3000", "dc_on_lv"}  # stopped before any LLM call
 
 
@@ -305,7 +307,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["live", "standin"], required=True)
     ap.add_argument("--cases", nargs="*", default=CASE_ORDER, choices=CASE_ORDER)
+    ap.add_argument("--key", type=Path, help="Another answer key to check against (e.g. a new one from "
+                    "reference.py --out, before it replaces testing/answer_key.json)")
     a = ap.parse_args()
+    if a.key is not None:
+        global KEY, TOL
+        KEY = json.loads(a.key.read_text())
+        TOL = KEY["tolerances"]
     settings = load_settings()
     out = session_dir(a.mode, settings)
     runs = asyncio.run(run_cases(a.cases, a.mode, settings, out))

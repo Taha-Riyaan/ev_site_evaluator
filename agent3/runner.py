@@ -26,9 +26,15 @@ How it works:
   transformers and loads tables, then the connection rule (agent3/connection.py:
   phase_mismatch, bus_level_not_supported, multiple_service_transformers,
   station_too_large, or a ConnectionPlan). Each of those calls is retried once on
-  failure; a call that still fails stops the run. Code then writes the station model
-  (a derived master in the `_derived` folder next to the model). The LLM's procedure reloads the
-  model itself (its step 1), and later compiles the station model (its step 5).
+  failure; a call that still fails stops the run. Code then checks the folder the station model
+  will go in (the `_derived` folder next to the model). The LLM's procedure reloads the model itself
+  (its step 1).
+- v0.4.1: a local `prepare_station_model` tool (no arguments). Once the LLM has solved the baseline,
+  code reads the baseline's settled regulator taps (at each RegControl's tap winding) and capacitor
+  states from PowerMCP, in the run's session (logged and listed like the preflight's calls, outside the
+  tool-call budget), and writes the station model: the Redirect, those control states, the station's
+  elements. It returns the path; the LLM compiles it (its step 5), so the with-station solve starts from
+  the baseline's settled controls.
 
 Not in this version: enforcing the don't-change-the-grid rule in code. Tool calls are
 logged, so tests (the checklist's K10) can check them.
@@ -54,11 +60,18 @@ from agent3.settings import Agent3Settings, load_settings
 from agent3.models import PROCEDURE_VERSION, AgentSubmission, ConnectionPlan, GridRequest, GridResult, RunFacts
 from agent3.compare import build_comparison
 from agent3 import views
-from agent3.artifacts import READ_TOOL, ArtifactError, ArtifactStore, parse_result, read_artifact, read_tool_spec
-from agent3.connection import (
-    Stop, StationModel, StationModelError, model_hashes, plan_connection, write_station_master,
+from agent3.artifacts import (
+    BASELINE_SOLVED, PREPARE_TOOL, READ_TOOL, ArtifactError, ArtifactStore, parse_result, read_artifact,
+    read_tool_spec, same_file,
 )
-from agent3.extract import bus_row, call_caveats, check_pointers, extract
+from agent3.connection import (
+    BaselineControls, Stop, StationModel, StationModelError, model_hashes, plan_connection, station_folder,
+    write_station_master,
+)
+from agent3.extract import (
+    bus_row, call_caveats, capacitor_names, check_pointers, extract, parse_states, regulator_windings,
+    tap_at_winding, transformer_table,
+)
 from agent3.views import ViewContext
 
 SUBMIT_TOOL = "submit_result"
@@ -232,8 +245,38 @@ def _failure(request, status, stage, reason, settings, n_calls=0, n_submits=0, l
 # The bus check: code, in the run's session, before any LLM call
 # --------------------------------------------------------------------------
 
-PREFLIGHT_TRIES = 2            # each bus-preflight call: the call, plus one retry if it fails
-PREFLIGHT_CALL = 0             # ToolCallRecord.n of a preflight call: code's, outside the LLM's tool-call budget
+PREFLIGHT_TRIES = 2            # each code call (preflight, prepare_station_model): the call, plus one retry if it fails
+PREFLIGHT_CALL = 0             # ToolCallRecord.n of a code call: code's, outside the LLM's tool-call budget
+
+
+async def _code_call(tools_by_name: dict, log, records: list[ToolCallRecord], kind: str, note: str, name: str,
+                     null_ok: frozenset = frozenset(), **args) -> tuple[bool, Any, str]:
+    """One PowerMCP call made by code (not the LLM): (ok, the result's payload, the last result text), retried once
+    if it fails. Each try is logged as `kind` and listed in `records` (n = PREFLIGHT_CALL, note `note, try k`).
+    Every result but a compile's must be a JSON object; `null_ok` tools may also return a null payload (a model
+    with none of those elements)."""
+    for attempt in range(1, PREFLIGHT_TRIES + 1):
+        try:
+            out = await tools_by_name[name].ainvoke(
+                {"args": args, "name": name, "id": f"{kind}_{name}_{attempt}", "type": "tool_call"})
+            text = _content_text(getattr(out, "content", out))
+            ok, obj = parse_result(text)
+            data = obj.get("payload") if isinstance(obj, dict) and "payload" in obj else obj
+            if name != "compile_opendss_file" and not isinstance(data, dict) and not (
+                    name in null_ok and ok and data is None):
+                ok = False  # the summary and the tables must be JSON objects
+        except Exception as e:  # tool transport errors etc.
+            text, ok, data = f"Tool error: {type(e).__name__}: {e}", False, None
+        records.append(ToolCallRecord(PREFLIGHT_CALL, name, args, ok, len(text), note=f"{note}, try {attempt}"))
+        log(kind, {"name": name, "args": args, "try": attempt, "ok": ok, "result_chars": len(text),
+                   **({} if ok else {"error": text[:300]})})
+        if ok:
+            return True, data, text
+    return False, None, text
+
+
+def _failed(name: str, text: str) -> str:
+    return f"{name} failed {PREFLIGHT_TRIES} times: " + " ".join(text.split())[:300]
 
 
 async def bus_preflight(request: GridRequest, tools_by_name: dict, log, service_max_kv_ll: float = 1.0
@@ -242,44 +285,23 @@ async def bus_preflight(request: GridRequest, tools_by_name: dict, log, service_
     reason) or None, the calls made, the plan or None). Same bus rule as the extraction (`bus_row`:
     case-insensitive name)."""
     records: list[ToolCallRecord] = []
-    null_ok = {"get_transformers_records", "get_loads_records"}  # a model with none: the payload is null
+    null_ok = frozenset({"get_transformers_records", "get_loads_records"})  # a model with none: the payload is null
 
     async def call(name: str, **args) -> tuple[bool, Any, str]:
-        """(ok, the result's payload, the last result text); retried once if it fails."""
-        for attempt in range(1, PREFLIGHT_TRIES + 1):
-            try:
-                out = await tools_by_name[name].ainvoke(
-                    {"args": args, "name": name, "id": f"preflight_{name}_{attempt}", "type": "tool_call"})
-                text = _content_text(getattr(out, "content", out))
-                ok, obj = parse_result(text)
-                data = obj.get("payload") if isinstance(obj, dict) and "payload" in obj else obj
-                if name != "compile_opendss_file" and not isinstance(data, dict) and not (
-                        name in null_ok and ok and data is None):
-                    ok = False  # the summary and the tables must be JSON objects
-            except Exception as e:  # tool transport errors etc.
-                text, ok, data = f"Tool error: {type(e).__name__}: {e}", False, None
-            records.append(ToolCallRecord(PREFLIGHT_CALL, name, args, ok, len(text), note=f"preflight, try {attempt}"))
-            log("preflight_tool", {"name": name, "args": args, "try": attempt, "ok": ok, "result_chars": len(text),
-                                   **({} if ok else {"error": text[:300]})})
-            if ok:
-                return True, data, text
-        return False, None, text
-
-    def failed(name: str, text: str) -> str:
-        return f"{name} failed {PREFLIGHT_TRIES} times: " + " ".join(text.split())[:300]
+        return await _code_call(tools_by_name, log, records, "preflight_tool", "preflight", name, null_ok, **args)
 
     ok, _, text = await call("compile_opendss_file", dss_file=request.model_file, force_recompile=True)
     if not ok:
-        return ("compile_failed", "compile", failed("compile_opendss_file", text)), records, None
+        return ("compile_failed", "compile", _failed("compile_opendss_file", text)), records, None
     ok, summary, text = await call("get_model_summary_records")
     if not ok:
-        return ("compile_failed", "compile", failed("get_model_summary_records", text)), records, None
+        return ("compile_failed", "compile", _failed("get_model_summary_records", text)), records, None
     if not summary.get("buses"):
         return ("model_not_found", "compile", "model summary shows 0 buses: the model file was not found or is "
                                               "empty"), records, None
     ok, buses, text = await call("get_buses_records")
     if not ok:
-        return ("unexpected_error", "bus_check", failed("get_buses_records", text)), records, None
+        return ("unexpected_error", "bus_check", _failed("get_buses_records", text)), records, None
     try:
         row = bus_row(buses, request.bus)
         if row is not None:
@@ -293,10 +315,10 @@ async def bus_preflight(request: GridRequest, tools_by_name: dict, log, service_
     # the connection plan (v0.4.0): the feeder's transformers (existing ones a station may use) and loads (names)
     ok, transformers, text = await call("get_transformers_records")
     if not ok:
-        return ("unexpected_error", "bus_check", failed("get_transformers_records", text)), records, None
+        return ("unexpected_error", "bus_check", _failed("get_transformers_records", text)), records, None
     ok, loads, text = await call("get_loads_records")
     if not ok:
-        return ("unexpected_error", "bus_check", failed("get_loads_records", text)), records, None
+        return ("unexpected_error", "bus_check", _failed("get_loads_records", text)), records, None
     try:
         outcome = plan_connection(request, buses, transformers, (loads or {}).get("name") or [], service_max_kv_ll)
     except Exception as e:  # a table code can't read
@@ -307,15 +329,112 @@ async def bus_preflight(request: GridRequest, tools_by_name: dict, log, service_
     return None, records, outcome
 
 
+# --------------------------------------------------------------------------
+# prepare_station_model (v0.4.1): code writes the station model from the solved baseline
+# --------------------------------------------------------------------------
+
+
+def prepare_tool_spec() -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": PREPARE_TOOL,
+            "description": (
+                "Call once the baseline is solved and recorded (step 5), before compiling or changing anything. "
+                "Code reads the baseline's settled regulator taps and capacitor states and writes the station "
+                "model: the feeder, those control states, and the station's elements. Returns the station model's "
+                "path; compile it next. No arguments."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+
+def baseline_controls(regcontrols: Optional[dict], pd_elements: dict, transformers: Optional[dict],
+                      capacitor_data: dict[str, dict]) -> BaselineControls:
+    """The control states to copy, from code's reads of the solved baseline: each regulator transformer's tap at
+    its RegControl's tap winding (transformers table), and each capacitor's states (`capacitor_data`: capacitor ->
+    its get_element_data payload), in the tables' order. Raises ValueError/KeyError/TypeError on a table it can't
+    read."""
+    table = transformer_table(transformers or {})
+    regulators = []
+    for r, w in regulator_windings(regcontrols).items():
+        row = table.get(r.lower())
+        if row is None:
+            raise ValueError(f"regulator transformer {r} is not in the transformers table")
+        regulators.append((row["name"], w, float(tap_at_winding(row, w))))
+    capacitors = []
+    for c in capacitor_names(pd_elements):
+        states = capacitor_data[c]["states"]
+        capacitors.append((c, tuple(parse_states(states[0] if isinstance(states, list) else states))))
+    return BaselineControls(regulators=tuple(regulators), capacitors=tuple(capacitors))
+
+
+async def prepare_station_model(request: GridRequest, store: ArtifactStore, station: Optional[StationModel],
+                                tools_by_name: dict, log, records: list[ToolCallRecord], call_no: int
+                                ) -> tuple[bool, str]:
+    """The tool: (ok, the text for the LLM). Only when the loaded circuit is the solved baseline of the request's
+    model file (nothing compiled or changed since that solve). Code reads the regulators, the capacitors and the
+    transformers table, and each capacitor's states, in the run's session (retried once, logged and listed like
+    the preflight's calls), writes the station model, and from then on the store treats compiling it as adding
+    the station."""
+    err = f"{PREPARE_TOOL} error: "
+    if station is None or station.folder is None:
+        return False, err + "this run has no connection plan or station-model folder (internal)"
+    m = store.model
+    if m.state != BASELINE_SOLVED or not same_file(m.model_file, request.model_file):
+        on = "" if m.model_file is None or same_file(m.model_file, request.model_file) else \
+            f" on the model {m.model_file!r}"
+        return False, (err + f"the loaded circuit is '{m.label()}'{on}, not the solved baseline of the request's "
+                       "model file. Compile the request's model file and solve the baseline first, then call "
+                       f"{PREPARE_TOOL} before compiling or changing anything else.")
+    note = f"{PREPARE_TOOL} (call #{call_no})"
+    null_ok = frozenset({"get_regcontrols_records", "get_transformers_records"})  # a model with none: null
+
+    async def call(name: str, **args) -> tuple[bool, Any, str]:
+        return await _code_call(tools_by_name, log, records, "prepare_tool", note, name, null_ok, **args)
+
+    tables = {}
+    for name in ("get_regcontrols_records", "get_pd_elements_records", "get_transformers_records"):
+        ok, tables[name], text = await call(name)
+        if not ok:
+            return False, err + _failed(name, text)
+    try:
+        caps = capacitor_names(tables["get_pd_elements_records"])
+    except (KeyError, TypeError) as e:
+        return False, err + f"the power-delivery elements couldn't be read: {type(e).__name__}: {e}"
+    cap_data = {}
+    for c in caps:
+        ok, cap_data[c], text = await call("get_element_data", element_class="capacitor", element_name=c)
+        if not ok:
+            return False, err + _failed(f"get_element_data(capacitor, {c})", text)
+    try:
+        controls = baseline_controls(tables["get_regcontrols_records"], tables["get_pd_elements_records"],
+                                     tables["get_transformers_records"], cap_data)
+        path, text = write_station_master(request.model_file, station.plan, station.folder, controls)
+    except StationModelError as e:
+        return False, err + f"the station model couldn't be written: {e}"
+    except (KeyError, TypeError, ValueError) as e:
+        return False, err + f"the baseline's control states couldn't be read: {type(e).__name__}: {e}"
+    station.plan = station.plan.model_copy(update={"station_master": str(path)})
+    station.master_text = text
+    store.set_station_master(str(path))
+    log("station_model", {"path": str(path), "regulators": [list(r) for r in controls.regulators],
+                          "capacitors": [[c, list(s)] for c, s in controls.capacitors]})
+    return True, (f"Station model written by code: {path}\n"
+                  f"It holds the feeder, the baseline's settled control states ({len(controls.regulators)} regulator "
+                  f"tap(s), {len(controls.capacitors)} capacitor(s)) and the station's elements. Next (step 5): "
+                  f"compile_opendss_file(dss_file=<this path>, force_recompile=true).")
+
+
 def _first_message(request: GridRequest, max_tool_calls: int, max_control_iter: Optional[int] = None,
                    plan: Optional[ConnectionPlan] = None) -> str:
     solver = ("" if max_control_iter is None else
               f"Solver setting for this run: max_control_iter={max_control_iter} on every solve_snapshot call.\n\n")
     station = ""
-    if plan is not None:
-        station = (f"Station model for this run (written by code; compile it in step 5): {plan.station_master}\n\n"
-                   "Connection plan (built by code; the station model holds exactly these elements):\n"
-                   + plan.model_dump_json(indent=2) + "\n\n")
+    if plan is not None:  # the station model's path comes later, from prepare_station_model
+        station = ("Connection plan (built by code; the station model prepare_station_model writes holds exactly "
+                   "these elements):\n" + plan.model_dump_json(indent=2, exclude={"station_master"}) + "\n\n")
     return (
         "Run the EV charger grid study for this GridRequest, following your procedure exactly. "
         "Finish by calling submit_result.\n\n"
@@ -336,8 +455,9 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                    station: Optional[StationModel] = None) -> AgentRun:
     """Plain loop: model -> tools -> model, with the submit/attempt/reminder/cap rules.
 
-    `station` (v0.4.0): the connection plan and the station model the preflight built; the first message states
-    them, and the pointer checks and the extraction check against them.
+    `station` (v0.4.0): the connection plan the preflight built and the station model's folder; the first message
+    states the plan, `prepare_station_model` writes the station model (v0.4.1), and the pointer checks and the
+    extraction check against them.
 
     `llm` is any LangChain chat model (or a test stand-in) with .bind_tools().ainvoke().
     `tools` are LangChain tools (the PowerMCP tools from the session).
@@ -352,13 +472,17 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
     skill_text = settings.skill_path.read_text(encoding="utf-8")
     version = skill_version(skill_text)
     model = llm.bind_tools(list(tools) + [read_tool_spec(settings.read_default_rows, settings.read_max_rows),
-                                          submit_tool_spec()])
-    plan = station.plan if station is not None else None
+                                          prepare_tool_spec(), submit_tool_spec()])
+    plan = station.plan if station is not None else None   # the elements; its station_master is set by the tool
     messages = [SystemMessage(content=skill_text), HumanMessage(content=_first_message(
         request, settings.max_tool_calls, settings.max_control_iter, plan))]
-    store = ArtifactStore(run_dir=run_dir, ref_base=ref_base, station_master=station.master_path if station else None)
+    store = ArtifactStore(run_dir=run_dir, ref_base=ref_base)
     run = AgentRun(result=None, store=store)  # type: ignore[arg-type]
     n_calls = n_submits = failed_submits = 0
+
+    def cur_plan() -> Optional[ConnectionPlan]:
+        """The plan as it stands: with the station model's path once prepare_station_model has written it."""
+        return station.plan if station is not None else None
 
     def finish(result: GridResult) -> AgentRun:
         run.result = result
@@ -375,7 +499,8 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
             log("llm_error", repr(e))
             return finish(_failure(request, "unexpected_error", "agent_loop",
                                    f"LLM call failed: {type(e).__name__}: {str(e)[:300]}",
-                                   settings, n_calls, n_submits, llm_call_failed=True, version=version, plan=plan))
+                                   settings, n_calls, n_submits, llm_call_failed=True, version=version,
+                                   plan=cur_plan()))
         messages.append(ai)
         log("ai", {"text": _content_text(ai.content)[:2000], "tool_calls": ai.tool_calls})
 
@@ -387,14 +512,14 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                 continue
             return finish(_failure(request, "unexpected_error", "agent_loop",
                                    "agent stopped without calling submit_result after one reminder",
-                                   settings, n_calls, n_submits, version=version, plan=plan))
+                                   settings, n_calls, n_submits, version=version, plan=cur_plan()))
 
         for tc in ai.tool_calls:
             n_calls += 1
             if n_calls > settings.max_tool_calls:
                 return finish(_failure(request, "step_limit_reached", "agent_loop",
                                        f"tool-call cap of {settings.max_tool_calls} reached",
-                                       settings, n_calls - 1, n_submits, version=version, plan=plan))
+                                       settings, n_calls - 1, n_submits, version=version, plan=cur_plan()))
             args = tc.get("args", {}) or {}
 
             # ---------------- submit_result: schema, pointer checks, extraction ----------------
@@ -422,7 +547,7 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                     if failed_submits >= settings.max_attempts:
                         return finish(_failure(request, "unexpected_error", "submission",
                                                f"submission failed validation {failed_submits} times; last errors: {errors[:500]}",
-                                               settings, n_calls, n_submits, version=version, plan=plan))
+                                               settings, n_calls, n_submits, version=version, plan=cur_plan()))
                     reply(tc, SUBMIT_TOOL, f"Submission rejected ({failed_submits}/{settings.max_attempts}). "
                                            f"Fix exactly these and call submit_result again: {errors}")
                     continue
@@ -436,7 +561,7 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                     if ext.partial is None:
                         return finish(_failure(request, "unexpected_error", "submission", ext.problem,
                                                settings, n_calls, n_submits, version=version, artifacts=ext.refs,
-                                               plan=plan))
+                                               plan=cur_plan()))
                     return finish(GridResult(**ext.partial.model_dump(), **runner_fields))
                 facts = ext.facts
                 run.tool_calls.append(ToolCallRecord(n_calls, SUBMIT_TOOL, {}, True, 0, "accepted"))
@@ -452,6 +577,17 @@ async def run_loop(request: GridRequest, llm, tools: list, settings: Agent3Setti
                                    "failed_stage": "submission", "reason": reason}
                         return finish(GridResult(**partial, **runner_fields))
                 return finish(GridResult(**facts.model_dump(), comparison=comparison, **runner_fields))
+
+            # ---------------- prepare_station_model: local, code writes the station model ----------------
+            if tc["name"] == PREPARE_TOOL:
+                reads: list[ToolCallRecord] = []
+                ok, text = await prepare_station_model(request, store, station, tools_by_name, log, reads, n_calls)
+                reply(tc, PREPARE_TOOL, text)
+                run.tool_calls.append(ToolCallRecord(n_calls, PREPARE_TOOL, args, ok, len(text), sent_chars=len(text)))
+                run.tool_calls += reads
+                log("tool", {"n": n_calls, "name": PREPARE_TOOL, "args": args, "ok": ok, "sent_chars": len(text),
+                             **({} if ok else {"error": text[:300]})})
+                continue
 
             # ---------------- read_artifact: local, not saved as an artifact ----------------
             if tc["name"] == READ_TOOL:
@@ -584,15 +720,14 @@ async def run_grid_agent(request: GridRequest, settings: Optional[Agent3Settings
                 log("preflight", reason)
                 return AgentRun(_failure(request, status, stage, reason, settings), tool_calls=preflight_calls,
                                 run_dir=run_dir)
-            try:  # the station model: a derived master in the _derived folder next to the model
-                path, text = write_station_master(request.model_file, plan, settings.allowed_roots)
+            try:  # the folder the station model will go in: the _derived folder next to the model
+                folder = station_folder(request.model_file, settings.allowed_roots)
             except StationModelError as e:
                 log("preflight", str(e))
                 return AgentRun(_failure(request, "unexpected_error", "charger_add", f"the station model couldn't be "
                                          f"written: {e}", settings, plan=plan), tool_calls=preflight_calls,
                                 run_dir=run_dir)
-            plan = plan.model_copy(update={"station_master": str(path)})
-            station = StationModel(plan=plan, master_text=text, model_file=request.model_file, hashes=hashes)
+            station = StationModel(plan=plan, folder=folder, model_file=request.model_file, hashes=hashes)
             log("connection_plan", plan.model_dump(mode="json"))
             if llm is None:
                 from langchain.chat_models import init_chat_model

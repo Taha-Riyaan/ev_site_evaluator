@@ -1,7 +1,7 @@
 """Scripted stand-ins for the LLM, so the runner can be tested without an API key.
 
-- ProcedureStandIn follows SKILL.md (v0.4.0: the station model and the connection plan from the
-  first message) step by step through the REAL PowerMCP tools
+- ProcedureStandIn follows SKILL.md (v0.4.1: the connection plan from the first message, the station
+  model's path from prepare_station_model) step by step through the REAL PowerMCP tools
   (via the runner's stateful MCP session), or through recorded outputs (testing/replay.py).
   It reads what an LLM would read: the artifact ID from each header and the views, and
   submits pointers plus the 8 headline numbers. It tests the plumbing end to end: server
@@ -25,7 +25,8 @@ from agent3.models import Limits
 _ids = itertools.count(1)
 _HEADER = re.compile(r"^\[(A\d+) · (\S+) · state: (.*)\]$")
 _MAX_CONTROL_ITER = re.compile(r"max_control_iter=(\d+)")
-_PLAN_HEAD = "Connection plan (built by code; the station model holds exactly these elements):\n"
+_PLAN_HEAD = ("Connection plan (built by code; the station model prepare_station_model writes holds exactly "
+              "these elements):\n")
 
 
 def _call(name: str, **args) -> dict:
@@ -140,9 +141,15 @@ class ProcedureStandIn(_GeneratorStandIn):
             return
         b0 = yield from self._record(s["id"], caps, lim)
 
-        # 5. Load the station model (its path and the plan are in the first message)
+        # 5. Code writes the station model (it returns the path); load it
         plan = self.plan or {}
-        comp = yield _call("compile_opendss_file", dss_file=plan.get("station_master"), force_recompile=True)
+        prep = yield _call("prepare_station_model")
+        path = re.match(r"^Station model written by code: (.+)$", prep["body"].split("\n")[0])
+        if path is None:
+            yield fail("charger_add_failed", "charger_add", f"prepare_station_model failed: {prep['body']}",
+                       baseline=b0)
+            return
+        comp = yield _call("compile_opendss_file", dss_file=path.group(1), force_recompile=True)
         try:
             compiled = json.loads(comp["body"]).get("success") is True
         except (TypeError, ValueError, AttributeError):

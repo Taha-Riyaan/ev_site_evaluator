@@ -175,7 +175,9 @@ def test_bus_preflight_passes_bus_60_and_the_llm_starts():
     assert "connection_plan" in kinds
     plan = run.result.run_facts.connection   # a failure still carries the plan the preflight built
     assert plan.action == "new_transformer" and plan.transformers[0].kva == 750
-    assert Path(plan.station_master).is_file() and Path(plan.station_master).parent == Path(FEEDER).resolve().parent / "_derived"
+    # v0.4.1: the station model is written by prepare_station_model, which this LLM never called; the preflight
+    # only checked its folder
+    assert plan.station_master is None and (Path(FEEDER).resolve().parent / "_derived").is_dir()
 
 
 class _FakeTool:
@@ -242,6 +244,167 @@ def test_bus_preflight_bus_name_is_case_insensitive():
     buses = json.dumps({"success": True, "payload": {"name": ["Bus7"], "nodes": [[1, 2, 3]], "kv_base": [2.4]}})
     stop, _, _ = _bus_preflight(bus="bus7", get_buses_records=[buses])
     assert stop is None
+
+
+# ---------------------------------------------------------------- prepare_station_model (v0.4.1)
+
+# A feeder with two regulators and two capacitors. reg1's RegControl moves winding 2, so the `tap` column (the
+# active winding, 1 here) is not its tap; reg2's moves winding 1.
+_PREP_OK = {
+    "get_regcontrols_records": json.dumps({"success": True, "payload": {
+        "name": ["rc1", "rc2"], "transformer": ["Reg1", "reg2"], "tapwinding": ["2", "1"]}}),
+    "get_pd_elements_records": json.dumps({"success": True, "payload": {
+        "name": ["Line.l1", "Capacitor.c1", "Transformer.reg1", "Capacitor.c2"]}}),
+    "get_transformers_records": json.dumps({"success": True, "payload": {
+        "name": ["reg1", "reg2", "sub"], "tap": ["1", "0.99375", "1"],
+        "taps": ["[1, 1.0375, ]", "[0.99375, 1, ]", "[1, 1, ]"]}}),
+    "get_element_data": [json.dumps({"success": True, "payload": {"states": ["[ 1]"]}}),
+                         json.dumps({"success": True, "payload": {"states": ["[1 0]"]}})],
+}
+
+
+def _prepared_setup(tmp_path, *calls, station=True, **replies):
+    """A model file, its station folder, a plan from the bus preflight, a store after `calls`, and fake tools."""
+    from agent3.artifacts import ArtifactStore
+    from agent3.connection import StationModel
+    model = tmp_path / "feeder" / "Master.dss"
+    model.parent.mkdir()
+    model.write_text("! a feeder\n", encoding="utf-8")
+    folder = model.parent / "_derived"
+    folder.mkdir()
+    request = req(model_file=str(model))
+    stop, _, plan = asyncio.run(bus_preflight(request, {n: _FakeTool(n, [ok]) for n, ok in _OK.items()},
+                                              lambda k, d: None))
+    assert stop is None
+    store = ArtifactStore()
+    for i, (tool, args, text) in enumerate(calls, 1):
+        store.record(i, tool, args, text)
+    tools = {n: _FakeTool(n, replies.get(n, ok if isinstance(ok, list) else [ok])) for n, ok in _PREP_OK.items()}
+    sm = StationModel(plan=plan, folder=folder, model_file=str(model)) if station else None
+    return request, store, sm, tools, model, folder
+
+
+def _compile(path):
+    return ("compile_opendss_file", {"dss_file": str(path)}, '{"success": true, "payload": "compiled"}')
+
+
+_SOLVED = ("solve_snapshot", {"max_control_iter": 100}, json.dumps({"success": True, "payload": {"converged": True}}))
+
+
+def _prepare(request, store, sm, tools, call_no=16):
+    from agent3.runner import prepare_station_model
+    log, records = [], []
+    ok, text = asyncio.run(prepare_station_model(request, store, sm, tools, lambda k, d: log.append((k, d)),
+                                                 records, call_no))
+    return ok, text, log, records
+
+
+def test_prepare_station_model_writes_the_baseline_states(tmp_path):
+    from agent3.artifacts import CHARGER_ADDED
+    from agent3.connection import master_problems
+    request, store, sm, tools, model, folder = _prepared_setup(tmp_path, _compile(tmp_path / "feeder" / "Master.dss"),
+                                                               _SOLVED)
+    ok, text, log, records = _prepare(request, store, sm, tools)
+    assert ok, text
+    path = text.split("\n")[0].removeprefix("Station model written by code: ")
+    assert Path(path).parent == folder and "__station_" in Path(path).name
+    assert "(2 regulator tap(s), 2 capacitor(s))" in text
+    body = Path(path).read_text(encoding="utf-8")
+    # the tap at each RegControl's tap winding (reg1: winding 2 = 1.0375, not the `tap` column's 1), named as
+    # the transformers table names it
+    assert ["Transformer.reg1.wdg=2 Tap=1.0375", "Transformer.reg2.wdg=1 Tap=0.99375",
+            "Capacitor.c1.states=[1]", "Capacitor.c2.states=[1 0]"] == [
+        ln for ln in body.splitlines() if ln.startswith(("Transformer.", "Capacitor."))]
+    assert body == sm.master_text and sm.plan.station_master == path == store.station_master
+    assert master_problems(path, sm.master_text, sm.plan, model, {"Reg1": 2, "reg2": 1}, ["c1", "c2"],
+                           {"Reg1": 1.0375, "reg2": 0.99375}, {"c1": [1], "c2": [1, 0]}) == []
+    # the reads are code's, like the preflight's: n=0, logged as prepare_tool, outside the LLM's budget
+    assert [(r.n, r.name, r.note) for r in records] == [
+        (0, "get_regcontrols_records", "prepare_station_model (call #16), try 1"),
+        (0, "get_pd_elements_records", "prepare_station_model (call #16), try 1"),
+        (0, "get_transformers_records", "prepare_station_model (call #16), try 1"),
+        (0, "get_element_data", "prepare_station_model (call #16), try 1"),
+        (0, "get_element_data", "prepare_station_model (call #16), try 1")]
+    assert [r.args.get("element_name") for r in records[3:]] == ["c1", "c2"]
+    assert [k for k, _ in log] == ["prepare_tool"] * 5 + ["station_model"]
+    assert log[-1][1]["regulators"] == [["reg1", 2, 1.0375], ["reg2", 1, 0.99375]]
+    # from now on, compiling the station model adds the station
+    store.record(3, *_compile(path))
+    assert store.model.state == CHARGER_ADDED
+
+
+def test_prepare_station_model_with_no_regulators_or_capacitors(tmp_path):
+    none = '{"success": true, "payload": null}'
+    request, store, sm, tools, _, _ = _prepared_setup(
+        tmp_path, _compile(tmp_path / "feeder" / "Master.dss"), _SOLVED,
+        get_regcontrols_records=[none], get_transformers_records=[none],
+        get_pd_elements_records=[json.dumps({"success": True, "payload": {"name": ["Line.l1"]}})])
+    ok, text, _, records = _prepare(request, store, sm, tools)
+    assert ok and "(0 regulator tap(s), 0 capacitor(s))" in text and tools["get_element_data"].calls == 0
+    body = Path(sm.plan.station_master).read_text(encoding="utf-8")
+    assert not [ln for ln in body.splitlines() if ln.startswith(("Transformer.", "Capacitor."))]
+
+
+@pytest.mark.parametrize("calls, label", [
+    ((), "not loaded"),
+    (("model",), "loaded, not solved"),
+    (("model", "solved", "edit"), "charger added, not solved"),  # a load edited after the solve
+    (("model", "solved", "station", "solved"), "with charger, solved"),
+    (("other", "solved"), "baseline, solved"),                  # another model's baseline
+])
+def test_prepare_station_model_refuses_unless_the_circuit_is_the_solved_baseline(tmp_path, calls, label):
+    other = tmp_path / "other.dss"
+    steps = {"model": _compile(tmp_path / "feeder" / "Master.dss"), "solved": _SOLVED, "other": _compile(other),
+             "station": _compile(tmp_path / "feeder" / "_derived" / "Master__station_x.dss"),
+             "edit": ("edit_element", {"element_class": "load", "element_name": "s1a"}, '{"success": true}')}
+    request, store, sm, tools, _, folder = _prepared_setup(tmp_path, *[steps[c] for c in calls])
+    if "station" in calls:   # a store that already treats that file as the station model
+        from agent3.artifacts import ArtifactStore
+        store = ArtifactStore(station_master=str(folder / "Master__station_x.dss"))
+        for i, c in enumerate(calls, 1):
+            store.record(i, *steps[c])
+    ok, text, log, records = _prepare(request, store, sm, tools)
+    assert not ok and text.startswith("prepare_station_model error: the loaded circuit is ")
+    assert label in text and "not the solved baseline of the request's model file" in text
+    assert ("on the model" in text) == ("other" in calls or "station" in calls)
+    assert not records and not log and all(t.calls == 0 for t in tools.values())
+    assert not list(folder.glob("*__station_*")) and sm.plan.station_master is None
+
+
+def test_prepare_station_model_without_a_plan_is_an_internal_error(tmp_path):
+    request, store, _, tools, model, _ = _prepared_setup(tmp_path, _compile(tmp_path / "feeder" / "Master.dss"),
+                                                         _SOLVED, station=False)
+    ok, text, _, _ = _prepare(request, store, None, tools)
+    assert not ok and "no connection plan" in text
+
+
+@pytest.mark.parametrize("replies, expected", [
+    ({"get_transformers_records": [_FAIL]}, "get_transformers_records failed 2 times: "),
+    ({"get_element_data": [RuntimeError("pipe")]}, "get_element_data(capacitor, c1) failed 2 times: "),
+    ({"get_element_data": [json.dumps({"success": True, "payload": {"states": ["on"]}})]},
+     "the baseline's control states couldn't be read: ValueError: capacitor states 'on'"),
+    ({"get_transformers_records": [json.dumps({"success": True, "payload": {"name": ["reg2"], "taps": ["[1, ]"]}})]},
+     "the baseline's control states couldn't be read: ValueError: regulator transformer Reg1 is not in the "
+     "transformers table"),
+    ({"get_regcontrols_records": [json.dumps({"success": True, "payload": {
+        "transformer": ["reg1", "reg1"], "tapwinding": ["1", "2"]}})]},
+     "ValueError: regulator transformer reg1 is controlled on windings 1 and 2"),
+])
+def test_prepare_station_model_read_problems_are_tool_errors(tmp_path, replies, expected):
+    request, store, sm, tools, _, folder = _prepared_setup(
+        tmp_path, _compile(tmp_path / "feeder" / "Master.dss"), _SOLVED, **replies)
+    ok, text, _, _ = _prepare(request, store, sm, tools)
+    assert not ok and text.startswith("prepare_station_model error: ") and expected in text, text
+    assert not list(folder.glob("*__station_*")) and sm.plan.station_master is None and store.station_master is None
+
+
+def test_prepare_station_model_retries_a_failed_read_once(tmp_path):
+    request, store, sm, tools, _, _ = _prepared_setup(
+        tmp_path, _compile(tmp_path / "feeder" / "Master.dss"), _SOLVED,
+        get_pd_elements_records=[_FAIL, _PREP_OK["get_pd_elements_records"]])
+    ok, _, _, records = _prepare(request, store, sm, tools)
+    assert ok and [(r.name, r.ok, r.note[-5:]) for r in records[1:3]] == [
+        ("get_pd_elements_records", False, "try 1"), ("get_pd_elements_records", True, "try 2")]
 
 
 # ---------------------------------------------------------------- submit tool + provider format
@@ -701,7 +864,8 @@ def loop_recorded(llm, case="dc600", **server_kw):
     """run_loop on a recording, with the station model the runner's preflight would pass."""
     log = []
     run = asyncio.run(run_loop(req(), llm, ReplayServer(dump_folder(case), **server_kw).tools(), S,
-                               lambda k, d: log.append((k, d)), station=station_model(dump_folder(case))))
+                               lambda k, d: log.append((k, d)),
+                               station=station_model(dump_folder(case), req().model_file)))
     return run, log
 
 
@@ -714,7 +878,7 @@ def test_runner_fills_comparison_for_ok():
     assert r.comparison.violation_counts == CL.KEY["cases"]["ok_600"]["comparison"]["violation_counts"]
     assert r.comparison.delta_feeder_kw == r.with_charger.feeder_kw - r.baseline.feeder_kw
     drop = r.comparison.largest_voltage_drop
-    assert drop.node == "63.1" and drop.delta_pu == drop.with_charger_pu - drop.baseline_pu
+    assert drop.node == "83.1" and drop.delta_pu == drop.with_charger_pu - drop.baseline_pu
 
 
 @needs_recording_600

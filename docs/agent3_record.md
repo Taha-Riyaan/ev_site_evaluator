@@ -1,6 +1,6 @@
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · **v0.4.0 (2026-11-30 to 2026-12-06): business Level 2 per wire pair and service transformers; section 17** · last edited 2026-12-06
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · **v0.4.0 (2026-11-30 to 2026-12-06): business Level 2 per wire pair and service transformers; section 17** · **v0.4.1 (2026-12-16): the with-station solve starts from the baseline's settled state (Option B); section 18** · last edited 2026-12-16
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -896,7 +896,7 @@ Each turn resent the same fixed start of the request (the 55 PowerMCP tool schem
 
 ### Small items from the build
 - **The "a price field is needed only if those tokens were used" rule also covers input and output:** a model with no output price but 0 output tokens is now priced (before, its cost was empty).
-- **The existing test prices** in `agent1/testing/test_parts.py` use $3 / $15 for `claude-sonnet-5-5`. Test data only; worth correcting to $2 / $10 so it isn't copied.
+- ~~**The existing test prices** in `agent1/testing/test_parts.py` use $3 / $15 for `claude-sonnet-5-5`. Test data only; worth correcting to $2 / $10 so it isn't copied.~~ **Done:** corrected to $2 / $10.
 - **`run_case` still logs no tokens** (section 6.6).
 
 ## 17. v0.4.0: business Level 2 per wire pair, and service transformers (built 2026-11-30 to 2026-12-06)
@@ -926,7 +926,7 @@ Planned in `docs/businesss_l2_and_service_transformer_build_plan.md` (all decisi
 
 ### Procedure 0.4.0 (`SKILL.md`)
 - Steps 1–4 unchanged, except the LLM no longer computes a kV.
-- **Step 5:** compile the station model (path in the first message, with the connection plan); `get_model_summary_records` → `station.model_summary`; `get_buses_records` → `station.buses`.
+- **Step 5:** compile the station model (path in the first message, with the connection plan; *since 0.4.1 the path returned by `prepare_station_model`, section 18*); `get_model_summary_records` → `station.model_summary`; `get_buses_records` → `station.buses`.
 - **Step 6:** one `get_element_data(load)` per planned load → `station.loads`.
 - **New transformers are confirmed from the with-station `get_transformers_records`** (step 8): `get_element_data` on a new transformer before a solve stops the PowerMCP server.
 - The LLM never calls `add_element` (checklist K10 flags it); `edit_element` only on the station's own elements.
@@ -969,5 +969,79 @@ Planned in `docs/businesss_l2_and_service_transformer_build_plan.md` (all decisi
 - **Offline:** 710 pass, including the new `agent3/testing/test_connection.py` (every row of the rule, sizing, pairs for 1–6 ports, the station model and its checks).
 
 ### Still open
-- **No live LLM run on procedure 0.4.0 yet.**
+- ~~**No live LLM run on procedure 0.4.0 yet.**~~ Live full runs on the 8500: 2026-12-07 (v0.4.0) and 2026-12-16 (v0.4.1, section 18).
 - **The direct, existing-transformer and multiple-transformer paths** are tested only on synthetic tables: neither feeder has them. A tiny synthetic feeder would test them through PowerMCP for free.
+
+## 18. v0.4.1: Option B, the with-station solve starts from the baseline's settled state (decided 2026-12-14, built 2026-12-16)
+
+Decided by Taha (Option B 2026-12-14; method 2026-12-16). Reviewed first by Claude Code with free probes, then built by Claude Code; git by Taha. Procedure 0.4.1.
+
+### Why
+- **Under v0.4.0 the with-station solve started from the feeder's initial taps** ("Option A"): compiling the station model reloads the feeder, so regulators and capacitors restart from their defaults.
+- **A regulator stops as soon as the voltage enters its band,** so more than one tap is valid and the starting tap decides where it settles. OpenDSS: with a 3 V bandwidth there are commonly 3 valid solutions, depending on the initial tap (https://opendss.epri.com/ModelingRegulatorsasAutotransfor.html).
+- **On the 8500 this changed the result** (600 kW DC fast at `m1047325`, new under / over / thermal):
+  - v0.3.4, station added after the baseline solve, so starting from its settled taps: 139 / 7 / 21 (run `20261123T071035Z_9a1a73`);
+  - the same model solved from scratch through the two-file method: 66 / 14 / 0;
+  - v0.4.0 (with the service transformer): 6 / 14 / 0 (run `20261215T012748Z_3486f5`).
+
+  One tap step flips dozens of nodes near 0.95 pu.
+- **Option B is closer to a running grid:** when a station switches on, the regulators react from where they already are. Both options are one snapshot at full draw; B changes only the starting point.
+- **The two-file method itself adds nothing:** under v0.4.0, a station model with only the Redirect, or with a 0 kW load, matched the baseline exactly on both feeders.
+
+### What changed
+- **Procedure 0.4.1:** the station model's path is no longer in the first message. After the baseline solve the LLM calls `prepare_station_model()` (no arguments), then compiles the path it returns. Budget still 70; an 8500 run is about 44 calls (+1 for the tool, −1 because the with-station solve no longer needs its retry).
+- **`prepare_station_model`** (a runner tool like `read_artifact`, not a PowerMCP tool; approved by Taha):
+  - only when the loaded circuit is the solved baseline of the request's model file; otherwise a tool error back to the LLM;
+  - **code reads the values itself** from PowerMCP in the run's session (regcontrols, pd_elements, transformers, each capacitor; each retried once), as the preflight does: logged as `prepare_tool` in the transcript and listed with the preflight's calls (n = 0); not saved as artifacts, not counted in the budget;
+  - writes `<stem>__station_<hash>.dss` and returns the path. Load levels use their own baseline.
+- **Station model order:** the relative Redirect; **state lines**, `Transformer.<name>.wdg=<tapwinding> Tap=<pu>` per regulator and `Capacitor.<name>.states=[...]` per capacitor (Python `repr` values; states space-separated, e.g. `[1 0]`); the station's elements; `MakeBusList` and `SetkVBase`. The controls stay active and react from there.
+  - **Syntax** from the OpenDSS docs: Transformer properties (`Wdg`, `Tap`; Properties16) and Capacitor `states` (https://opendss.epri.com/Properties12.html). The 123-bus files already write taps this way.
+  - **Taps are set on the Transformer, not with the RegControl's `TapNum`** (Taha): `Tap` is in per unit, the unit already recorded, so nothing is converted.
+- **The tap is read from the tap winding:** `taps[tapwinding]`, not the `tap` column (which is the *active* winding's). One shared function for the tool, extraction, the `regulator_at_tap_limit` caveat, the transformers view and `reference.py`. On both feeders every RegControl has `tapwinding` 2 and the active winding is 2, so no value changed.
+- **Checks:**
+  - **(a)** also checks one state line per regulator (at its tap winding) and per capacitor, none extra or missing, the order, and that each value equals the **submitted** baseline, so a baseline re-solved after the tool call is caught. A mismatch is `unexpected_error`, like the rest of (a).
+  - **(d)** the with-station run compiles the tool's path; a run that never called the tool is rejected ("never prepared").
+- **Solver tolerance unchanged** (Taha, 2026-12-16): OpenDSS's default (`Tolerance` 0.0001; https://opendss.epri.com/Options.html).
+- **Builder's choices:** a tool error stops the stand-in with `charger_add_failed`; the preflight now checks only the station folder; the unused `regulator_names` was removed; the checklist has a `--key` option; replay writes station models into `<recording>/_derived`.
+
+### Found in the review (free probes, 2026-12-16)
+- **Other controls:** none besides RegControl and CapControl. The 8500 has 12 RegControls and 9 CapControls (`capbank3` has none); the 123-bus has 7 RegControls and no CapControls.
+- **The solver's stopping point:** at OpenDSS's default tolerance, re-solving the baseline from its own settled state differs by up to 3.17e-4 pu on the 8500 (4.05e-6 pu on the 123-bus); at `Tolerance=1e-10` the gap vanishes. The 8500 baseline itself is up to 1.67e-4 pu from the tight solution, with 59 thermal violations there against 61 at the default. This is in every version; it's covered by the stated limitation (trust the verdict, not the exact count).
+- **An idle station transformer** (`%noloadloss 0`, `%imag 0`) changes almost nothing: 1.7e-8 pu (123-bus) and 3.2e-8 pu (8500), from OpenDSS's default `ppm_antifloat` (1e-10 pu with it set to 0).
+
+### Tests (free)
+- **Null-station test** (`agent3/testing/test_null_station.py`, `test_the_state_lines_reproduce_the_baseline[feeder-case]`):
+  - both feeders; (i) Redirect + state lines; (ii) the same plus the station transformer and 0 kW loads;
+  - solved at `Set Tolerance=1e-10` (**arbitrary**, test only), each must match the baseline solved at the same tolerance; margin 1e-7 pu (placeholder);
+  - worst gaps: (i) 2.2e-12 pu (123-bus), 3.8e-11 pu (8500); (ii) 1.7e-8, 3.2e-8 pu. Taps and capacitor states equal in all four;
+  - the 8500 cases need `AGENT3_TEST_FEEDER_8500` and skip without it. Run alone: `python -m pytest agent3/testing/test_null_station.py -q -s`.
+- **pytest: 881 passed, 2 skipped** (845 before; the skipped ones are the 8500 null-station cases). Stand-in checklist **75/75**. Null-station test 4/4 with the 8500 set.
+- **Answer key, fixtures (`ok_600`, `ok_2400`) and recorded tool outputs regenerated** (approved by Taha 2026-12-16), each from the official generator and identical to the scratch copies reviewed first:
+  - baselines unchanged;
+  - `ok_600`: no tap changes (v0.4.0: reg4a, reg4b, reg4c), so Agent 4's C10 now runs on it (pass); largest drop at 83.1 (was 63.1); feeder kW change +624.9 (was +629.0); with-station v_max 1.0431 pu (was 1.0497);
+  - `ok_2400`: reg4a 1.09375 → 1.0875, reg4c 1.05625 → 1.05; with-station v_min 0.9489530124612956 pu (`ev_bldg_60.1`);
+  - `ok_l2_35`: thermal made worse 1 → 3 (l3 and l7);
+  - 13 tests' expected values updated, each read from the regenerated data.
+
+### Results
+
+| 8500, 600 kW at `m1047325` (stand-in / reference, no LLM) | v0.3.4 | v0.4.0 | v0.4.1 |
+|---|---|---|---|
+| New under / over / thermal | 139 / 7 / 21 | 6 / 14 / 0 | **111 / 7 / 21** |
+| `vreg4_a` | 1.09375 | 1.09375 | **1.1** (its maximum; `regulator_at_tap_limit` fires) |
+| `vreg4_b` | 1.0875 | 1.09375 | 1.09375 |
+| With-station solve needs the 50-iteration retry | no | yes | no |
+
+- **The baseline still needs its retry.**
+- **The old run is reproduced:** the v0.3.4 model under Option B matches `20261123T071035Z_9a1a73` (feeder kW within 4e-8 kW, voltages within about 1e-12 pu, every tap equal).
+- **Live, full pipeline** (2026-12-16, run `20261216T233421Z_959567`, as modelled): **bad, high, $0.5274** (Agent 3 $0.1200, Agent 4 $0.1124, Agent 5 $0.1567, Agent 6 $0.1382; Agent 4 `proceed`; Agent 6 approved).
+  - 111 new undervoltages (42 service, 69 primary), 188 worse; 7 new primary overvoltages on phase 2 (highest `_hvmv_sub_lsb.2`, 1.0525 pu), 5 resolved; 21 new thermal, 61 worse (`line.ln6291242-1` about 138.6% → 148.5%).
+  - Limiting factor `sx2748781a.1` (service undervoltage), 0.9256 → 0.9154 pu. `vreg4_a` 1.075 → 1.1; `vreg3_a` at 1.1. Losses +162.7 kW. Rules V-A1 to V-A4.
+
+### Limitations
+- **Tap limits:** PowerMCP gives `maxtap` / `mintap` only for a transformer's active winding (the `wdg` column; `get_element_data` has the same properties), and switching the active winding would change the circuit. On both feeders every regulator's active winding is its tap winding (2; maxtap 1.1, mintap 0.9), so `regulator_at_tap_limit` is correct there. On a feeder where they differ it would use another winding's limits. A guard comparing `wdg` with `tapwinding` is possible (not built).
+- **Tap values** are written as PowerMCP prints them: exact for these feeders' 0.00625 steps, not checked for other step sizes.
+
+### Outside the project (Taha pastes)
+- `.env.example`: `AGENT3_TEST_FEEDER_8500=` (optional).
+- `CLAUDE.md`: the Agent 3 row (v0.4.1), the two-file study bullet, and the null-station test in the free tests table.

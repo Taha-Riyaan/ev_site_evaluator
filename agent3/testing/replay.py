@@ -7,9 +7,11 @@ the runner, the wrapper, the stand-in, the pointer checks and extraction can all
 real tool output with no server and no LLM.
 
 The recordings come from `python -m agent3.testing.dump_tool_outputs --case <name> --out ... --scrub`
-(the IEEE 123-bus feeder; v0.4.0 cases: dc600, dc2400, l2_35, l2_610). Each folder also holds plan.json:
+(the IEEE 123-bus feeder; cases: dc600, dc2400, l2_35, l2_610). Each folder also holds plan.json:
 the connection plan and the station model's text, which `station_model()` turns back into what the
-runner's preflight hands run_loop.
+runner's preflight hands run_loop (v0.4.1: the plan and a folder; prepare_station_model writes the station
+model from the recorded baseline readings, which a regcontrols or pd_elements read in any phase answers with
+the latest recording).
 """
 
 from __future__ import annotations
@@ -25,13 +27,21 @@ def dump_folder(name: str) -> Path:
     return TOOL_OUTPUTS / name
 
 
-def station_model(folder: Path):
-    """The StationModel the runner would pass for this recording. Its master_text is left empty and its hashes
-    None: the station model and the feeder's files aren't on this machine, so checks (a) and (b) are skipped."""
+def station_model(folder: Path, model_file: str | None = None):
+    """The StationModel the runner's preflight would pass for this recording: the plan (without the station
+    model's path, which prepare_station_model sets), the request's model file (default: the one the recording
+    compiled first) and a folder for the station model, `_derived` inside the recording's own folder (local test
+    data, kept out of git). Its hashes are None: the feeder's files aren't on this machine, so check (b) is
+    skipped."""
     from agent3.connection import StationModel
     from agent3.models import ConnectionPlan
     saved = json.loads((Path(folder) / "plan.json").read_text(encoding="utf-8"))
-    return StationModel(plan=ConnectionPlan.model_validate(saved["plan"]), master_text="", hashes=None)
+    plan = ConnectionPlan.model_validate(saved["plan"]).model_copy(update={"station_master": None})
+    if model_file is None:
+        model_file = json.loads((Path(folder) / "index.json").read_text(encoding="utf-8"))[0]["args"]["dss_file"]
+    derived = Path(folder) / "_derived"
+    derived.mkdir(exist_ok=True)
+    return StationModel(plan=plan, folder=derived, model_file=model_file, hashes=None)
 
 
 def _key(args: dict) -> tuple:

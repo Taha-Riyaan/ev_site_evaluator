@@ -68,6 +68,8 @@ class Agent3Settings(FlowSettings):
 
     # --- Testing: the IEEE 123-bus master file used by testing/checklist.py ---
     test_feeder: Optional[Path] = Field(default=None, validation_alias="AGENT3_TEST_FEEDER")
+    # --- Testing: the IEEE 8500-node master file (Master.dss), for the null-station test's second feeder ---
+    test_feeder_8500: Optional[Path] = Field(default=None, validation_alias="AGENT3_TEST_FEEDER_8500")
 
     @model_validator(mode="after")
     def _level_boundaries_in_order(self) -> "Agent3Settings":
@@ -76,7 +78,7 @@ class Agent3Settings(FlowSettings):
                              f"< AGENT3_PRIMARY_MAX_KV_LL ({self.primary_max_kv_ll})")
         return self
 
-    @field_validator("skill_path", "test_feeder")
+    @field_validator("skill_path", "test_feeder", "test_feeder_8500")
     @classmethod
     def _relative_to_root(cls, v: Optional[Path]) -> Optional[Path]:
         """Relative paths mean relative to the project root, not the folder the command runs in."""
