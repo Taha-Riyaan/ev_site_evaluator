@@ -19,8 +19,8 @@ from typing import Callable, Optional
 
 from agent3.artifacts import payload, rows_of
 from agent3.extract import (
-    bus_kv_base_map, bus_row, capacitor_names, element_loadings, ln_node_values, node_level, regulator_names,
-    transformer_table, voltage_violation_values,
+    bus_kv_base_map, bus_row, capacitor_names, element_loadings, ln_node_values, node_level, regulator_windings,
+    tap_at_winding, transformer_table, voltage_violation_values,
 )
 from agent3.models import DEFAULT_PRIMARY_MAX_KV_LL, DEFAULT_SERVICE_MAX_KV_LL, LEVELS_ASSESSED, Caveat, Limits
 
@@ -76,14 +76,14 @@ def view_transformers(art: dict, ctx: ViewContext) -> str:
         return view_generic(art, ctx)
     p = payload(art)
     table = transformer_table(p)
-    regs = regulator_names(payload(ctx.regcontrols))
+    regs = regulator_windings(payload(ctx.regcontrols))
     lines = [f"{len(table)} transformers. Regulator transformers ({len(regs)}, from {ctx.regcontrols['id']}):"]
-    for r in regs:
+    for r, w in regs.items():
         row = table.get(str(r).lower())
         if row is None:
             lines.append(f"{r}: not in this table")
             continue
-        lines.append(f"{row['name']}: tap={row.get('tap')}, mintap={row.get('mintap')}, "
+        lines.append(f"{row['name']}: tap={tap_at_winding(row, w)}, mintap={row.get('mintap')}, "
                      f"maxtap={row.get('maxtap')}, kvs={row.get('kvs')}")
     for name in ctx.station_transformers:
         row = table.get(str(name).lower())

@@ -65,22 +65,28 @@ def run(gr: GridResult, tmp_path, llm=None, case="ok_600", **kw) -> CheckResult:
 
 
 def test_checks_on_ok_600():
-    """600 kW DC fast behind a new 750 kVA transformer: the lowest voltage is the new building bus's node 1."""
-    items = {c.check_id: c for c in K.run_code_checks(gr_of("ok_600"), S)}
+    """600 kW DC fast behind a new 750 kVA transformer: the lowest voltage is the new building bus's node 1. Since
+    Agent 3 v0.4.1 the with-station solve starts from the baseline's taps, and none moves here, so C10 runs: no
+    charger-bus node rose."""
+    gr = gr_of("ok_600")
+    items = {c.check_id: c for c in K.run_code_checks(gr, S)}
     assert {k: c.outcome for k, c in items.items()} == {"C01": "pass", "C02": "pass", "C04": "pass", "C09": "pass",
-                                                       "C10": "skipped"}
-    assert items["C04"].values["with_charger.v_min_pu"] == 0.9678007627272887  # exact, unrounded
-    assert items["C04"].values["with_charger.building_bus_v_pu.ev_bldg_60.1"] == 0.9678007627272887
+                                                       "C10": "pass"}
+    assert items["C04"].values["with_charger.v_min_pu"] == 0.9677207007737914  # exact, unrounded
+    assert items["C04"].values["with_charger.building_bus_v_pu.ev_bldg_60.1"] == 0.9677207007737914
     assert not any(k.startswith("baseline.building_bus") for k in items["C04"].values)  # new bus: none in the baseline
-    assert items["C10"].values == {"tap_changes": 3, "capacitor_changes": 0}
-    assert "3 regulator tap change(s)" in items["C10"].detail
+    assert not gr.comparison.tap_changes and not gr.comparison.capacitor_changes
+    assert items["C10"].values == {**{f"delta_v_pu.60.{n}": d for n, d in gr.comparison.charger_bus_delta_v_pu.items()},
+                                   "v_rise_tolerance_pu": S.v_rise_tolerance_pu}
+    assert all(d < 0 for d in gr.comparison.charger_bus_delta_v_pu.values())   # every node dropped
+    assert items["C10"].detail.startswith(f"no charger-bus node rose by more than {S.v_rise_tolerance_pu} pu: 60.1 ")
 
 
 def test_checks_on_ok_2400():
     items = {c.check_id: c for c in K.run_code_checks(gr_of("ok_2400"), S)}
     assert {k: c.outcome for k, c in items.items()} == {"C01": "pass", "C02": "pass", "C04": "pass", "C09": "pass",
                                                        "C10": "skipped"}
-    assert items["C04"].values["with_charger.v_min_pu"] == 0.9491399551275245  # >= 0.8
+    assert items["C04"].values["with_charger.v_min_pu"] == 0.9489530124612956  # >= 0.8
     assert items["C09"].values["with_charger.undervoltages_listed"] == 1
     assert items["C10"].values == {"tap_changes": 5, "capacitor_changes": 0}
     assert "5 regulator tap change(s)" in items["C10"].detail
@@ -363,7 +369,7 @@ def test_llm_input_is_exactly_the_contract_list(tmp_path):
 
 def test_review_input_keeps_full_precision():
     data = review_input(check_request(gr_of("ok_2400"), "ok_2400"), [])
-    assert data["with_charger"]["v_min_pu"] == 0.9491399551275245
+    assert data["with_charger"]["v_min_pu"] == 0.9489530124612956
 
 
 # ---------------------------------------------------------------- the entry point and the transcript

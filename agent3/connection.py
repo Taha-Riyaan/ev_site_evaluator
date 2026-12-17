@@ -1,4 +1,5 @@
-"""Agent 3 (v0.4.0): the connection plan and the station model. Code only, before any LLM call.
+"""Agent 3 (v0.4.0; v0.4.1 the station model's control states): the connection plan and the station model. Code
+only: the plan before any LLM call, the station model when the LLM calls `prepare_station_model`.
 
 1. `plan_connection`: the connection rule (build plan §3). From the chosen bus's voltage and wires, the
    station type and the feeder's transformers, it either stops the run (a status, stage bus_check, and a
@@ -6,9 +7,12 @@
    every value exact.
 2. `station_master_text` / `write_station_master`: the station model, a derived master in the `_derived`
    folder next to the request's model file (derived_models.py), holding only a relative Redirect to that
-   model, the station's elements, and (for new buses) `MakeBusList` plus `SetkVBase`, so OpenDSS reports
-   true per-unit values at them.
-   The LLM compiles it for the with-station run; the baseline uses the request's model file, untouched.
+   model, the baseline's settled control states (v0.4.1: one line per regulator tap and per capacitor's states,
+   so the with-station solve starts from them), the station's elements, and (for new buses) `MakeBusList` plus
+   `SetkVBase`, so OpenDSS reports true per-unit values at them.
+   The preflight checks its folder (`station_folder`); the runner's `prepare_station_model` tool writes it once
+   the baseline is solved, and the LLM compiles it for the with-station run. The baseline uses the request's model
+   file, untouched.
 3. The integrity checks on it (`master_problems`, `model_hashes`, `count_problems`).
 
 Values and their sources (build plan §7). Nothing here is feeder-specific.
@@ -305,11 +309,28 @@ def load_line(ld: PlannedLoad) -> str:
             f"model={ld.model} status={ld.status}")
 
 
-def _master_text(model_ref: str, plan: ConnectionPlan) -> str:
+@dataclass(frozen=True)
+class BaselineControls:
+    """The baseline's settled control states (v0.4.1), as code read them from the solved baseline: each regulator
+    transformer's tap at its RegControl's tap winding, and each capacitor's step states, in the feeder's order."""
+
+    regulators: tuple[tuple[str, int, float], ...] = ()       # (transformer, tap winding, tap in pu)
+    capacitors: tuple[tuple[str, tuple[int, ...]], ...] = ()  # (capacitor, its states)
+
+
+def state_lines(controls: BaselineControls) -> list[str]:
+    """One line per regulator (`Transformer.<name>.wdg=<w> Tap=<pu>`) and per capacitor
+    (`Capacitor.<name>.states=[...]`). Values written with Python repr, so they read back exactly."""
+    return ([f"Transformer.{name}.wdg={w!r} Tap={tap!r}" for name, w, tap in controls.regulators] +
+            [f"Capacitor.{name}.states=[{' '.join(repr(s) for s in states)}]" for name, states in controls.capacitors])
+
+
+def _master_text(model_ref: str, plan: ConnectionPlan, controls: BaselineControls) -> str:
     """The station model with `model_ref` where the model's path goes (in the comment and the Redirect)."""
     lines = [HEADER, f"! Model: {model_ref}", f"! Station at bus {plan.chosen_bus}: {plan.action}, building bus "
                                                 f"{plan.building_bus}.",
              f'Redirect "{model_ref}"']
+    lines += state_lines(controls)
     lines += [transformer_line(t) for t in plan.transformers]
     lines += [load_line(ld) for ld in plan.loads]
     if plan.new_buses:
@@ -318,17 +339,18 @@ def _master_text(model_ref: str, plan: ConnectionPlan) -> str:
     return "\n".join(lines) + "\n"
 
 
-def station_master_text(model_file: Union[str, Path], plan: ConnectionPlan, folder: Union[str, Path]) -> str:
-    """Only: comments, one Redirect to the model (relative to `folder`, where the station model goes), the
-    station's elements, and for new buses MakeBusList (OpenDSS adds a new bus to its bus list only then; without
-    it SetkVBase does nothing) plus SetkVBase. No machine-specific path."""
-    return _master_text(relative_ref(model_file, folder), plan)
+def station_master_text(model_file: Union[str, Path], plan: ConnectionPlan, folder: Union[str, Path],
+                        controls: BaselineControls) -> str:
+    """Only, in this order: comments, one Redirect to the model (relative to `folder`, where the station model
+    goes), the baseline's control states, the station's elements, and for new buses MakeBusList (OpenDSS adds a new
+    bus to its bus list only then; without it SetkVBase does nothing) plus SetkVBase. No machine-specific path."""
+    return _master_text(relative_ref(model_file, folder), plan, controls)
 
 
 def station_master_path(folder: Path, model_file: Union[str, Path], text: str) -> Path:
     """<folder>/<model stem>__station_<first 12 hex of the text's SHA-256>.dss. The text holds only a relative
-    Redirect, so the same station on the same model gets the same name on any machine; each feeder has its own
-    `_derived` folder, so feeders with the same file name (e.g. Master.dss) never share a file."""
+    Redirect, so the same station on the same model and baseline gets the same name on any machine; each feeder
+    has its own `_derived` folder, so feeders with the same file name (e.g. Master.dss) never share a file."""
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
     return Path(folder) / f"{Path(model_file).stem}__station_{digest}.dss"
 
@@ -337,17 +359,22 @@ class StationModelError(ValueError):
     """The station model can't be written (its `_derived` folder: outside the allowed roots, or not writable)."""
 
 
-def write_station_master(model_file: Union[str, Path], plan: ConnectionPlan,
-                         allowed_roots: list[str]) -> tuple[Path, str]:
-    """Write the station model into the `_derived` folder next to the model (derived_models.py: created if
-    missing, inside FLOW_ALLOWED_ROOTS, writable). For a load level, the model is that level's generated master,
-    already in a `_derived` folder: the station model goes next to it. Returns (path, text)."""
+def station_folder(model_file: Union[str, Path], allowed_roots: list[str]) -> Path:
+    """The folder the station model goes in: the `_derived` folder next to the model (derived_models.py: created
+    if missing, inside FLOW_ALLOWED_ROOTS, writable). For a load level, the model is that level's generated master,
+    already in a `_derived` folder: the station model goes next to it. Checked in the preflight, before any LLM
+    call."""
     try:
-        folder = derived_folder(model_file, allowed_roots)
+        return derived_folder(model_file, allowed_roots)
     except DerivedFolderError as e:
         raise StationModelError(str(e)) from e
-    text = station_master_text(model_file, plan, folder)
-    path = station_master_path(folder, model_file, text)
+
+
+def write_station_master(model_file: Union[str, Path], plan: ConnectionPlan, folder: Union[str, Path],
+                         controls: BaselineControls) -> tuple[Path, str]:
+    """Write the station model into `folder` (from `station_folder`). Returns (path, text)."""
+    text = station_master_text(model_file, plan, folder, controls)
+    path = station_master_path(Path(folder), model_file, text)
     try:
         if not path.is_file() or path.read_text(encoding="utf-8") != text:
             path.write_text(text, encoding="utf-8")
@@ -360,15 +387,59 @@ def write_station_master(model_file: Union[str, Path], plan: ConnectionPlan,
 # Integrity checks (free, code only)
 # --------------------------------------------------------------------------
 
-_ALLOWED = (re.compile(r'(?i)^redirect\s+"[^"]+"$'), re.compile(r"(?i)^new\s+(transformer|load)\.\S+\s"),
-            re.compile(r"(?i)^makebuslist$"), re.compile(r"(?i)^setkvbase\s+bus=\S+\s+kvll=\S+$"))
+_TAP_LINE = re.compile(r"(?i)^transformer\.(\S+)\.wdg=(\d+)\s+tap=(\S+)$")
+_STATES_LINE = re.compile(r"(?i)^capacitor\.(\S+)\.states=\[([^\]]*)\]$")
+# each allowed line and its rank: the station model's lines must come in this order
+_ALLOWED = ((re.compile(r'(?i)^redirect\s+"[^"]+"$'), 0), (_TAP_LINE, 1), (_STATES_LINE, 1),
+            (re.compile(r"(?i)^new\s+(transformer|load)\.\S+\s"), 2),
+            (re.compile(r"(?i)^makebuslist$"), 3), (re.compile(r"(?i)^setkvbase\s+bus=\S+\s+kvll=\S+$"), 3))
+
+
+def _rank(line: str) -> Optional[int]:
+    return next((rank for rx, rank in _ALLOWED if rx.match(line)), None)
+
+
+def _state_problems(body: list[str], regs: dict[str, int], caps: list[str],
+                    baseline_taps: Optional[dict[str, float]],
+                    baseline_caps: Optional[dict[str, list[int]]]) -> list[str]:
+    """The control-state lines: exactly one per regulator (at its tap winding) and per capacitor of the feeder,
+    each value equal to the submitted baseline's."""
+    out = []
+    taps = [m.groups() for ln in body if (m := _TAP_LINE.match(ln))]
+    states = [m.groups() for ln in body if (m := _STATES_LINE.match(ln))]
+    got_regs = sorted((name.lower(), int(w)) for name, w, _ in taps)
+    want_regs = sorted((name.lower(), w) for name, w in regs.items())
+    if got_regs != want_regs:
+        out.append(f"the station model's regulator lines {got_regs} aren't one per regulator of the feeder at its "
+                   f"tap winding {want_regs}")
+    got_caps = sorted(name.lower() for name, _ in states)
+    if got_caps != sorted(c.lower() for c in caps):
+        out.append(f"the station model's capacitor lines {got_caps} aren't one per capacitor of the feeder "
+                   f"{sorted(c.lower() for c in caps)}")
+    if baseline_taps is not None:
+        base = {k.lower(): v for k, v in baseline_taps.items()}
+        for name, _, tap in taps:
+            if name.lower() in base and float(tap) != base[name.lower()]:
+                out.append(f"the station model sets {name} to tap {tap}, but the submitted baseline has "
+                           f"{base[name.lower()]!r}")
+    if baseline_caps is not None:
+        base_c = {k.lower(): v for k, v in baseline_caps.items()}
+        for name, text in states:
+            got = [int(x) for x in text.replace(",", " ").split()]
+            if name.lower() in base_c and got != list(base_c[name.lower()]):
+                out.append(f"the station model sets {name} to states {got}, but the submitted baseline has "
+                           f"{base_c[name.lower()]}")
+    return out
 
 
 def master_problems(path: Union[str, Path], expected_text: str, plan: ConnectionPlan,
-                    model_file: Union[str, Path]) -> list[str]:
-    """Check (a): the station model on disk is exactly what code wrote, and holds only a Redirect to the model
-    (relative to the station model's folder), the planned elements, MakeBusList and SetkVBase for the planned
-    new buses."""
+                    model_file: Union[str, Path], regs: dict[str, int], caps: list[str],
+                    baseline_taps: Optional[dict[str, float]] = None,
+                    baseline_caps: Optional[dict[str, list[int]]] = None) -> list[str]:
+    """Check (a): the station model on disk is exactly what code wrote, and holds only, in this order, a Redirect
+    to the model (relative to the station model's folder), the control states (v0.4.1: one line per regulator in
+    `regs`, transformer -> tap winding, and per capacitor in `caps`, each value equal to the submitted baseline's),
+    the planned elements, MakeBusList and SetkVBase for the planned new buses."""
     p = Path(path)
     try:
         text = p.read_text(encoding="utf-8")
@@ -378,10 +449,16 @@ def master_problems(path: Union[str, Path], expected_text: str, plan: Connection
     if text != expected_text:
         out.append(f"the station model {p.as_posix()} changed since code wrote it")
     body = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("!")]
-    bad = [ln for ln in body if not any(rx.match(ln) for rx in _ALLOWED)]
+    ranks = [_rank(ln) for ln in body]
+    bad = [ln for ln, r in zip(body, ranks) if r is None]
     if bad:
-        out.append(f"the station model has lines that aren't a Redirect, a planned element, MakeBusList or "
-                   f"SetkVBase: {bad[:3]}")
+        out.append(f"the station model has lines that aren't a Redirect, a control state, a planned element, "
+                   f"MakeBusList or SetkVBase: {bad[:3]}")
+    known = [r for r in ranks if r is not None]
+    if known != sorted(known):
+        out.append("the station model's lines are out of order: the Redirect, then the control states, then the "
+                   "station's elements, then MakeBusList and SetkVBase")
+    out += _state_problems(body, regs, caps, baseline_taps, baseline_caps)
     redirects = [ln for ln in body if ln.lower().startswith("redirect")]
     want = f'Redirect "{relative_ref(model_file, p.parent)}"'
     if redirects != [want]:
@@ -417,10 +494,13 @@ def expected_counts(plan: ConnectionPlan) -> dict[str, int]:
 
 @dataclass
 class StationModel:
-    """What the runner hands the pointer checks and the extraction: the plan, the station model's text as code
-    wrote it, and the fingerprint of the request's model files taken in the preflight (check b)."""
+    """What the runner hands the pointer checks and the extraction: the plan, the folder the station model goes in
+    (checked in the preflight), the station model's text as code wrote it, and the fingerprint of the request's
+    model files taken in the preflight (check b). v0.4.1: `prepare_station_model` writes the station model during
+    the run and sets `master_text` and `plan.station_master` (its path)."""
 
     plan: ConnectionPlan
+    folder: Optional[Path] = None
     master_text: str = ""
     model_file: str = ""
     hashes: Optional[dict[str, str]] = None   # None: not taken (offline tests); check (b) is then skipped

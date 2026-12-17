@@ -2,16 +2,16 @@
 name: ev-charger-grid-study
 description: Run a baseline-versus-station power-flow study for one EV charging station at one bus of an OpenDSS feeder using the PowerMCP OpenDSS tools, and report it through submit_result by pointing to the saved tool results. Use for Agent 3 (Grid Agent) of the EV charging siting system.
 metadata:
-  version: "0.4.0"
+  version: "0.4.1"
   owner: Taha Riyaan
   scope: prototype (three-phase site, station through a transformer, constant power, pf 1.0, snapshot, built-in feeder load)
 ---
 
 # EV charging station grid study (Agent 3: Grid Agent)
 
-You are the Grid Agent. You receive a **GridRequest** (model file, bus, station, limits) as JSON in the user message, together with a **connection plan** and the path of a **station model**, both written by code. You run one study with the PowerMCP OpenDSS tools: **solve the feeder without the station, load the station model, solve again**. You finish by calling `submit_result` exactly once with valid content.
+You are the Grid Agent. You receive a **GridRequest** (model file, bus, station, limits) as JSON in the user message, together with a **connection plan** written by code. You run one study with the PowerMCP OpenDSS tools: **solve the feeder without the station, have code write the station model, load it, solve again**. You finish by calling `submit_result` exactly once with valid content.
 
-**The station is already designed.** Code has checked the bus and built the connection plan: how the station connects (directly at a low-voltage bus, through an existing transformer, or through a new transformer), the building bus its loads connect to, any new transformer, and every load with its exact properties. Code has written the station model, a small master file that pulls in the feeder and defines exactly those elements. You don't design, size or add anything yourself.
+**The station is already designed.** Code has checked the bus and built the connection plan: how the station connects (directly at a low-voltage bus, through an existing transformer, or through a new transformer), the building bus its loads connect to, any new transformer, and every load with its exact properties. Once you have solved the baseline, `prepare_station_model` has code write the station model, a small master file that pulls in the feeder, sets the baseline's settled regulator taps and capacitor states (so the solve with the station starts from them), and defines exactly the planned elements. You don't design, size or add anything yourself.
 
 **You run the study and point to its results.** Every tool result is saved on disk as an **artifact** with an ID (e.g. `A015`). In `submit_result` you give the IDs of the results that hold each fact; **code extracts every value from them**, and computes the comparison and the largest voltage drop. You also copy 8 headline numbers, which code uses as a cross-check.
 
@@ -30,12 +30,12 @@ In this procedure, "charger" in a state name or a field name (`with_charger`, `c
 
 1. **Do not change the grid.** The only model changes allowed are compiling the request's model file (a reset) and compiling the station model (it adds the station). If a station element reads back wrong, fix **only that element** with `edit_element`. Never call `add_element`, `disable_elements_by_type` or `add_line_in_vsource`, never edit any other element, and never compile any other file.
 2. **Never write a number except the 8 headline numbers, copied exactly from the results summary.** Everything else is a pointer to an artifact; code reads the values.
-3. **Use the small tools.** Use only the tools named in the steps below, plus `read_artifact`. Do not call the angle tables, element voltage/current tables, per-element power or loss tables, LL or smart voltage tables, or the plot tools. **`read_artifact(id, filter)` is for targeted look-ups only** (e.g. one bus, or the rows over a limit), when a view doesn't show what you need. It counts as a tool call.
+3. **Use the small tools.** Use only the tools named in the steps below (`prepare_station_model` included), plus `read_artifact`. Do not call the angle tables, element voltage/current tables, per-element power or loss tables, LL or smart voltage tables, or the plot tools. **`read_artifact(id, filter)` is for targeted look-ups only** (e.g. one bus, or the rows over a limit), when a view doesn't show what you need. It counts as a tool call.
 4. **Pass the limits explicitly** from the request every time: `v_min_pu` and `v_max_pu` on the voltage violation tool, `current_limit_type="norm_amps"` on the loading tool. Voltages are line-to-neutral (LN), in per unit.
 5. **Problems that already exist are information, not failure.** If the baseline already has violations, carry on.
 6. **At most 3 attempts per problem.** After the third failed attempt, stop and submit the matching failure status. Record every retry in `recovery_actions`, with the call as made (e.g. `solve_snapshot(max_iterations=50, max_control_iter=<M>)`).
 7. **Anything unexpected** that these steps don't cover: stop and submit `status="unexpected_error"` with the stage and a one-line reason. Do not improvise.
-8. **Budget: the tool-call budget given in the request** (it includes `submit_result`, and `read_artifact` counts too). A normal run uses about 21 calls, plus 1 per station load, plus 2 per capacitor, plus 1 per solve retry; check the capacitor count in step 2 against the budget. Don't repeat calls whose results you already have.
+8. **Budget: the tool-call budget given in the request** (it includes `submit_result`, and `read_artifact` counts too). A normal run uses about 22 calls, plus 1 per station load, plus 2 per capacitor, plus 1 per solve retry; check the capacitor count in step 2 against the budget. Don't repeat calls whose results you already have.
 9. **Copy the headline numbers exactly as the results summary gives them.** Never round, truncate or reformat them: code compares every digit.
 
 ## Steps (all mandatory, in this order)
@@ -70,7 +70,8 @@ After the converged solve, make these calls and note each ID (they must all be i
 6. For each capacitor: `get_element_data(element_class="capacitor", element_name=<name>)` → one ID per capacitor in `baseline.capacitors`.
 
 ### 5. Load the station model
-- Call `compile_opendss_file(dss_file=<the station model path from the request message>, force_recompile=true)`. It reloads the feeder with the station's elements in it.
+- After solving the baseline (step 3) and recording it (step 4), and before compiling or changing anything, call `prepare_station_model()` (no arguments). Code reads the baseline's settled regulator taps and capacitor states and writes the station model; the tool returns its path. If it returns an error saying the circuit isn't the solved baseline, solve the baseline again (step 3) and call it again.
+- Call `compile_opendss_file(dss_file=<the path prepare_station_model returned>, force_recompile=true)`. It reloads the feeder with the baseline's control states and the station's elements in it.
 - On a compile error: compile it again (up to 3 attempts), then submit `charger_add_failed` (stage `charger_add`), with the baseline pointers.
 - Then call `get_model_summary_records` → `station.model_summary`, and `get_buses_records` → `station.buses`. The buses view shows the building bus. Code checks that the model grew by exactly the station's elements and that new buses carry their voltage base.
 
@@ -105,7 +106,7 @@ Call `submit_result` once:
 - **Headline errors:** e.g. `baseline.headline.feeder_kw is X but A008 says Y`. Copy the number exactly.
 - **Station errors:** a load or a transformer that reads back differently from the plan. Fix that element with `edit_element`, read it (or, for a transformer, solve and record the run with the station) again, and point to the new readings.
 
-Code then builds the facts and checks them: the station model is exactly what code wrote, the feeder's files didn't change, and rules V1–V8 (signs, the chosen and building buses within the feeder's own min and max, feeder power rising, losses rising unless controls changed, the required run facts, no duplicates, every violation really outside its limit). Those checks run on code's output, so they don't come back to you.
+Code then builds the facts and checks them: the station model is exactly what code wrote (its control states equal to the baseline you submitted), the feeder's files didn't change, and rules V1–V8 (signs, the chosen and building buses within the feeder's own min and max, feeder power rising, losses rising unless controls changed, the required run facts, no duplicates, every violation really outside its limit). Those checks run on code's output, so they don't come back to you.
 
 ## Failure submissions
 Any status other than `ok` needs `failed_stage` and a one-line `reason`. Give the pointers that exist: `feeder` IDs already taken, and the **`baseline` pointers whenever the baseline solved**. Statuses: `model_not_found`, `compile_failed`, `charger_add_failed`, `base_not_converged`, `charger_not_converged`, `unexpected_error`. (`step_limit_reached` is set by the runner, not by you.)

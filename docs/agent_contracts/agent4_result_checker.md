@@ -1,6 +1,6 @@
 # Agent 4 (Result Checker): Contract
 
-2026-11-08 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built and live-tested 2026-11-09; build notes in section 15) · changes 2026-11-16 in section 16 (C04 range, C09) · **changes 2026-11-30 in section 17 (v0.2.0: the building bus in C04 and C10; the connection in the review)**
+2026-11-08 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built and live-tested 2026-11-09; build notes in section 15) · changes 2026-11-16 in section 16 (C04 range, C09) · **changes 2026-11-30 in section 17 (v0.2.0: the building bus in C04 and C10; the connection in the review)** · 2026-12-16: fixtures after Agent 3 v0.4.1, section 18
 
 This contract defines what Agent 4 receives, what it checks and what it returns, so it can be built without knowing how Agent 3 works inside. System-wide rules are in `claude/EV_Siting_Design_Decisions.md` (protected, authoritative). Agent 3's output is described in `claude/Agent3_Grid_Agent_Record.md`.
 
@@ -250,4 +250,10 @@ Agent 3 v0.4.0 connects every station through a transformer to a low-voltage **b
 3. **No check compares the feeder kW change with the station's kW,** so the new transformer's small losses need no allowance.
 4. **The review gets `connection`** (the plan, without the station model's path). `REVIEW_PROMPT.md` v0.2.0: the station's loads sit on a building bus, usually behind a transformer the study added; a DC fast station is one three-phase load; business Level 2 is one single-phase load per wire pair (A-B, B-C, C-A), so the wires can be unevenly loaded; the feeder kW change includes the transformer's losses.
 5. **`checker_version` 0.2.0.**
-6. **Fixtures:** `ok_3000` replaced by `ok_2400`. On both fixtures C10 is now skipped (the regulators tap: 3 on `ok_600`, 5 on `ok_2400`); `ok_2400`'s C09 finds 1 listed undervoltage (the new building bus, `ev_bldg_60.1`, 0.9491 pu).
+6. **Fixtures:** `ok_3000` replaced by `ok_2400`. On both fixtures C10 is now skipped (the regulators tap: 3 on `ok_600`, 5 on `ok_2400`); `ok_2400`'s C09 finds 1 listed undervoltage (the new building bus, `ev_bldg_60.1`, 0.9491 pu). *(Since 2026-12-16, `ok_600` has no tap changes, so C10 runs and passes there; section 18.)*
+
+## 18. Fixtures after Agent 3 v0.4.1 (2026-12-16)
+
+Agent 3 v0.4.1 starts the with-station solve from the baseline's settled regulator taps and capacitor states (Agent 3 record §18). **Agent 4's checks and prompt are unchanged** (`checker_version` 0.2.0); only the fixtures and the tests' expected values moved.
+- **`ok_600`:** no tap or capacitor changes now, so **C10 runs** (it was skipped) and passes: no charger-bus node rose by more than 0.001 pu. With-station v_min 0.9677207007737914 pu (the building bus, node 1).
+- **`ok_2400`:** still 5 tap changes, so C10 is still skipped. With-station v_min 0.9489530124612956 pu, the new building bus `ev_bldg_60.1`.

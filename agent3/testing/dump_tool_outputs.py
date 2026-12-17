@@ -2,8 +2,11 @@
 
 No LLM, no API calls. Same server command, stdio filter and ONE stateful session as
 `agent3.runner.run_grid_agent`; tools are called with `tool.ainvoke` and the text is taken with
-`runner._content_text`, exactly as the runner does. The connection plan and the station model are built
-by Agent 3's own code (agent3/connection.py), as the runner's preflight does.
+`runner._content_text`, exactly as the runner does. The connection plan is built by Agent 3's own code
+(agent3/connection.py), as the runner's preflight does; the station model (v0.4.1) from the solved baseline's
+control states, as the runner's prepare_station_model tool does (`runner.baseline_controls` on the same tables:
+the regcontrols and pd_elements of step a, which a solve doesn't change, and step c's baseline transformers and
+capacitor readings, so the recording needs no extra calls).
 
 Output: runs/tests/tool_dumps/<UTC stamp>/NNN_<tool>.txt (raw text), index.json and plan.json (the
 connection plan, with the station model's text), or the folder given with --out.
@@ -18,11 +21,13 @@ text and index (use it for the test fixtures); the station model is in <FEEDER_D
 A solve that doesn't converge is retried with max_iterations 50, then 100 (SKILL.md's rule). Every solve
 passes max_control_iter=AGENT3_MAX_CONTROL_ITER (default 100), as SKILL.md does.
 
-The call sequence (v0.4.0; the test fixtures rely on it):
+The call sequence (v0.4.1; the test fixtures rely on it):
   a. compile the model, model summary, buses, regcontrols, pd_elements, transformers, loads
   b. readings BEFORE any solve (summary, LN voltages: both fail)
   c. baseline solve, then summary, voltage violations, thermal violations, loading, LN voltages, transformers,
      one get_element_data per capacitor
+  c2. code writes the station model from the baseline's control states (no tool calls: step a's regcontrols and
+     pd_elements, step c's transformers and capacitors)
   d. compile the station model, model summary, buses
   e. readings after that compile, BEFORE solving (summary, LN voltages: stale-state behaviour)
   f. one get_element_data per station load, the with-station solve and the same readings as c
@@ -37,9 +42,9 @@ import sys
 from pathlib import Path
 
 from config import FILTER_SCRIPT
-from agent3.connection import Stop, plan_connection, write_station_master
+from agent3.connection import Stop, plan_connection, station_folder, write_station_master
 from agent3.models import ChargerSpec, GridRequest
-from agent3.runner import _content_text, server_command_problem, utc_stamp
+from agent3.runner import _content_text, baseline_controls, server_command_problem, utc_stamp
 from agent3.settings import load_settings
 
 V_MIN, V_MAX = 0.95, 1.05
@@ -113,15 +118,19 @@ async def main(bus: str, station_type: str, ports: int, kw_per_port: float, out:
             print(f"{n:03d} {name} ({len(text)} chars)", flush=True)
             return text
 
-        async def readings(cap_names: list[str]) -> None:
+        def body(text: str):
+            return json.loads(text).get("payload")
+
+        async def readings(cap_names: list[str]) -> tuple:
+            """The readings; returns the transformers payload and {capacitor: its get_element_data payload}."""
             await call("get_results_summary_records")
             await call("get_violation_voltage_ln_nodes_records", v_min_pu=V_MIN, v_max_pu=V_MAX)
             await call("get_violation_currents_elements_records", current_limit_type="norm_amps")
             await call("get_current_loading_percent_records", current_limit_type="norm_amps")
             await call("get_voltage_mag_ln_nodes_records")
-            await call("get_transformers_records")
-            for c in cap_names:
-                await call("get_element_data", element_class="capacitor", element_name=c)
+            tr = body(await call("get_transformers_records"))
+            return tr, {c: body(await call("get_element_data", element_class="capacitor", element_name=c))
+                        for c in cap_names}
 
         async def solve() -> None:
             """solve_snapshot, then SKILL.md's retries (50, 100) only if it didn't converge; every call with
@@ -140,7 +149,7 @@ async def main(bus: str, station_type: str, ports: int, kw_per_port: float, out:
         await call("compile_opendss_file", dss_file=str(feeder), force_recompile=True)
         await call("get_model_summary_records")
         buses = json.loads(await call("get_buses_records"))["payload"]  # tools wrap results in {"success", "payload"}
-        await call("get_regcontrols_records")
+        regcontrols = body(await call("get_regcontrols_records"))
         pd = json.loads(await call("get_pd_elements_records"))["payload"]
         transformers = json.loads(await call("get_transformers_records"))["payload"]
         loads = json.loads(await call("get_loads_records"))["payload"]
@@ -150,11 +159,6 @@ async def main(bus: str, station_type: str, ports: int, kw_per_port: float, out:
                                settings.service_max_kv_ll)
         if isinstance(plan, Stop):
             raise SystemExit(f"the connection plan stops this case: {plan.status}: {plan.reason}")
-        path, text = write_station_master(feeder, plan, settings.allowed_roots)
-        plan = plan.model_copy(update={"station_master": str(path)})
-        saved_plan = {"plan": plan.model_dump(mode="json"), "master_text": text}
-        (out_dir / "plan.json").write_text(_scrub(json.dumps(saved_plan, indent=2), folders) if scrub
-                                           else json.dumps(saved_plan, indent=2), encoding="utf-8")
         print(f"bus {bus}: {plan.action}, building bus {plan.building_bus}; capacitors={caps}", flush=True)
 
         # b. readings BEFORE any solve
@@ -163,7 +167,15 @@ async def main(bus: str, station_type: str, ports: int, kw_per_port: float, out:
 
         # c. baseline solve and readings
         await solve()
-        await readings(caps)
+        base_transformers, base_caps = await readings(caps)
+
+        # c2. code writes the station model from the baseline's control states
+        controls = baseline_controls(regcontrols, pd, base_transformers, base_caps)
+        path, text = write_station_master(feeder, plan, station_folder(feeder, settings.allowed_roots), controls)
+        plan = plan.model_copy(update={"station_master": str(path)})
+        saved_plan = {"plan": plan.model_dump(mode="json"), "master_text": text}
+        (out_dir / "plan.json").write_text(_scrub(json.dumps(saved_plan, indent=2), folders) if scrub
+                                           else json.dumps(saved_plan, indent=2), encoding="utf-8")
 
         # d. compile the station model
         await call("compile_opendss_file", dss_file=str(path), force_recompile=True)

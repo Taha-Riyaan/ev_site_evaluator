@@ -9,7 +9,7 @@ An agentic tool that evaluates **one EV charging site** a user enters. It checks
 |---|---|---|---|
 | 1 | Orchestrator | Takes the user's input, routes, can send the run back to any agent | built and tested (graph, checkpointing, CLI `python -m agent1.run`, web UI, recheck `python -m agent1.recheck`) |
 | 2 | Site Resolver | Removed (2026-11-22): the form gives the bus; Agent 3's code preflight checks it | removed (tag agent2-stub-v0.1) |
-| 3 | Grid Agent | Baseline vs with-station power flow through PowerMCP; reports facts | **prototype built and tested (v0.4.0: station through a transformer; business Level 2 on wire pairs)** |
+| 3 | Grid Agent | Baseline vs with-station power flow through PowerMCP; reports facts | **prototype built and tested (v0.4.1: station through a transformer; business Level 2 on wire pairs; with-station solve from the baseline's settled controls)** |
 | 4 | Result Checker | Plausibility checks (code rules plus LLM) | built and tested offline (v0.2.0) |
 | 5 | Interpreter | Verdict, reasoning, risks, caveats | built and tested (v0.2.0: OVERALL and RELATIVE sections) |
 | 6 | Reviewer | Checks the interpretation against the data; approves, edits named fields, or reports a major issue | built and tested (v0.1.0); the final output's numbers in sentences are rounded by code (`agent1/rounding.py`) |
@@ -68,7 +68,7 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 - Voltage limits 0.95–1.05 pu line-to-neutral (ANSI C84.1 Range A); thermal limit 100% of the normal rating. Always pass limits to PowerMCP explicitly.
 - Station types: `dc_fast`, `level2_commercial` (both three-phase sites).
 - Station: connects through a transformer (new: pad-mount feeder→208 V or 480 V, or dry-type 480→208 V; or an existing 208Y/120 one; or directly at a three-wire ≤240 V bus). Sizes EO-6229 §4.8.6.1 / DOE 431.196; 5.75% XHL; OpenDSS default resistance and connection. DC fast: one three-phase load at 0.48 kV. Business Level 2: one single-phase load per wire pair (A-B, B-C, C-A rotating) at 0.208 kV. Loads model=1, pf 1.0, status=fixed.
-- Two-file study: baseline on the model file; with-station run on a derived station model (relative Redirect + elements + MakeBusList + SetkVBase) in `<feeder folder>/_derived/`. Load-level masters go there too. The feeder's own files are never changed.
+- Two-file study: baseline on the model file; with-station run on a derived station model (relative Redirect + baseline control states + elements + MakeBusList + SetkVBase) in `<feeder folder>/_derived/`, written by `prepare_station_model` after the baseline solve. Load-level masters go there too. The feeder's own files are never changed.
 - Regulators: Static (taps move). Solver: OpenDSS snapshot defaults.
 - The IEEE 123-bus feeder is the main test feeder. Its line ratings are placeholders (400 A), so thermal results are flagged, not trusted.
 
@@ -88,6 +88,7 @@ Run everything **from the project root** as modules (`python -m agent3.run_case 
 |---|---|
 | `python -m pytest agent3/testing/test_runner.py -q` | Agent 3 offline tests |
 | `python -m pytest agent3/testing/test_connection.py -q` | The connection rule, sizing, wire pairs, station model (offline) |
+| `python -m pytest agent3/testing/test_null_station.py -q -s` | Null-station test: the state lines reproduce the baseline, both feeders (real PowerMCP, no LLM; the 8500 cases need AGENT3_TEST_FEEDER_8500) |
 | `python -m agent3.testing.checklist --mode standin` | Agent 3 full checklist with the scripted stand-in (real PowerMCP, no LLM) |
 | `python -m agent3.run_case --bus 60 --kw 600 --standin` | One Agent 3 run with the stand-in (DC fast, one 600 kW port) |
 | `python -m agent3.run_case --bus 60 --station-type level2_commercial --ports 5 --kw-per-port 7 --standin` | One business Level 2 run with the stand-in |

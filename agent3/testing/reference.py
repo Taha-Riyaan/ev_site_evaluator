@@ -12,6 +12,11 @@ SAME connection with its OWN copy of the rules (build plan §3-§5): its own siz
 its own station model (a derived master with a relative Redirect, the station's elements, MakeBusList and
 SetkVBase), written to the `_derived` folder next to the feeder as <model stem>__reference_<case>.dss. It never imports agent3.connection, so the two
 check each other. The baseline is solved on the feeder file itself; the with-station run on the derived master.
+
+v0.4.1: the derived master also copies the solved baseline's control states (after the Redirect, before the
+elements): one `Transformer.<name>.wdg=<w> Tap=<pu>` line per regulator, its tap read at the RegControl's
+`tapwinding` (taps[tapwinding], not the active winding's `tap` column), and one `Capacitor.<name>.states=[...]`
+line per capacitor, so the with-station solve starts from the baseline's settled controls. Its own code again.
 """
 
 from __future__ import annotations
@@ -86,10 +91,19 @@ def reference_connection(bus: str, kv_ll: float, station: str, ports: int, kw_pe
             "transformer": {"name": tx, "kva": kva, "kvs": [kv_ll, lv], "xhl": XHL}, "loads": loads}
 
 
-def master_lines(model: Path, bus: str, conn: dict) -> list[str]:
+def winding_tap(taps_text: str, winding: int) -> float:
+    """The tap of `winding` (1-based) from the transformers table's `taps` text, e.g. '[1, 1.0375, ]'."""
+    return float(taps_text.strip()[1:-1].replace(",", " ").split()[winding - 1])
+
+
+def master_lines(model: Path, bus: str, conn: dict, base, regs: dict) -> list[str]:
+    """`base`: the solved baseline Snapshot (its regulator taps and capacitor states are copied); `regs`:
+    regulator transformer (lower case) -> its RegControl's tap winding."""
     t = conn["transformer"]
-    lines = [f'Redirect "../{model.name}"',   # the file is in <feeder folder>/_derived/
-             f"New Transformer.{t['name']} phases=3 windings=2 buses=[{bus}.1.2.3 {conn['building_bus']}.1.2.3] "
+    lines = [f'Redirect "../{model.name}"']   # the file is in <feeder folder>/_derived/
+    lines += [f"Transformer.{r}.wdg={regs[r.lower()]} Tap={tap!r}" for r, tap in base.regulator_taps.items()]
+    lines += [f"Capacitor.{c}.states=[{' '.join(repr(x) for x in st)}]" for c, st in base.capacitor_states.items()]
+    lines += [f"New Transformer.{t['name']} phases=3 windings=2 buses=[{bus}.1.2.3 {conn['building_bus']}.1.2.3] "
              f"kVs=[{t['kvs'][0]!r} {t['kvs'][1]!r}] kVAs=[{t['kva']!r} {t['kva']!r}] XHL={t['xhl']!r}"]
     for ld in conn["loads"]:
         lines.append(f"New Load.{ld['name']} phases={ld['phases']} bus1={ld['bus1']} kV={ld['kv']!r} "
@@ -146,14 +160,15 @@ def main():
         caps_s = {c: C.parse_states(P(M.get_element_data("capacitor", c))["states"][0]) for c in caps}
         volt = C.voltage_violations(vv["records"], lim)
         therm = C.thermal_violations(iv["records"].get("index", []), lp["records"], lim)
-        taps = {r: float(t) for r, t in zip(tr["name"], tr["tap"]) if r.lower() in regs}
+        taps = {r: winding_tap(t, regs[r.lower()]) for r, t in zip(tr["name"], tr["taps"]) if r.lower() in regs}
         return C.snapshot(summary, volt, therm, ln, bus, taps, caps_s, building), {**volt, **therm}, ln, tr, lp
 
     key = {"generated": datetime.now(timezone.utc).isoformat(), "procedure_version": PROCEDURE_VERSION,
            "feeder": feeder.name,
            "settings": "station through a new transformer (5.75% XHL, OpenDSS default resistance and connection), "
                        "loads constant power (model=1), pf=1.0, status=fixed; baseline on the feeder file, "
-                       "with-station run on a derived master (Redirect + elements + MakeBusList + SetkVBase); "
+                       "with-station run on a derived master (Redirect + the baseline's control states + elements + "
+                       "MakeBusList + SetkVBase); "
                        "Static control, solver defaults, LN 0.95-1.05, norm_amps 100%",
            "tolerances": {"kw": 3.0, "losses_kw": 2.0, "pu": 0.002, "pct": 1.0},
            "cases": {}}
@@ -167,13 +182,15 @@ def main():
         i = b["name"].index(bus)
         kv_ll = b["kv_base"][i] * SQRT3
         conn = reference_connection(bus, kv_ll, station, ports, kpp)
-        regs = {r.lower() for r in P(M.get_regcontrols_records())["transformer"]}  # names differ in case between tables (8500)
+        rc = P(M.get_regcontrols_records())
+        regs = {str(r).lower(): int(float(w)) for r, w in zip(rc["transformer"], rc["tapwinding"])}  # names differ
+        # in case between tables (8500); value: the RegControl's tap winding
         caps = [n.split(".", 1)[1] for n in P(M.get_pd_elements_records())["name"] if n.startswith("capacitor.")]
         s0 = solve()
         b0, v0, ln0, _, _ = record(bus, regs, caps, lim)
 
         master = derived / f"{feeder.stem}__reference_{case}.dss"
-        master.write_text("\n".join(master_lines(feeder, bus, conn)) + "\n", encoding="utf-8")
+        master.write_text("\n".join(master_lines(feeder, bus, conn, b0, regs)) + "\n", encoding="utf-8")
         CF.compile_opendss_file(str(master), force_recompile=True)
         summ1 = P(M.get_model_summary_records())
         b1_tab = P(M.get_buses_records())

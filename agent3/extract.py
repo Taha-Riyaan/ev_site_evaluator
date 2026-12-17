@@ -29,7 +29,7 @@ from typing import Any, Optional
 from pydantic import ValidationError
 
 from agent3.artifacts import (
-    BASELINE_SOLVED, WITH_CHARGER_SOLVED, ArtifactStore, payload, row_count, same_file,
+    BASELINE_SOLVED, PREPARE_TOOL, WITH_CHARGER_SOLVED, ArtifactStore, payload, row_count, same_file,
 )
 from agent3.connection import StationModel, count_problems, master_problems, model_hashes
 from agent3.models import (
@@ -90,12 +90,31 @@ def capacitor_names(p: dict) -> list[str]:
     return [n.split(".", 1)[1] for n in p["name"] if str(n).lower().startswith("capacitor.")]
 
 
-def regulator_names(p: Optional[dict]) -> list[str]:
-    """Regulator transformers: the `transformer` column of get_regcontrols_records.
-    A model with no regulators: the tool sends no payload (just {"success": true}, or payload null) -> []."""
+def regulator_windings(p: Optional[dict]) -> dict[str, int]:
+    """Regulator transformer -> the winding its RegControl moves (`tapwinding`): the `transformer` and `tapwinding`
+    columns of get_regcontrols_records, in the table's order. A model with no regulators: the tool sends no payload
+    (just {"success": true}, or payload null) -> {}. A transformer controlled on two different windings can't be read
+    as one tap: ValueError."""
     if p is None or (isinstance(p, dict) and set(p) == {"success"}):
-        return []
-    return list(p["transformer"])
+        return {}
+    out: dict[str, int] = {}
+    for name, w in zip(p["transformer"], p["tapwinding"]):
+        w = int(float(w))
+        prev = next((v for k, v in out.items() if k.lower() == str(name).lower()), None)
+        if prev is not None and prev != w:
+            raise ValueError(f"regulator transformer {name} is controlled on windings {prev} and {w}")
+        if prev is None:
+            out[str(name)] = w
+    return out
+
+
+def tap_at_winding(row: dict, winding: int) -> str:
+    """A regulator's tap as the transformers table gives it: `taps[winding]` (the RegControl's tap winding), not
+    the `tap` column (the transformer's active winding, which only matches by chance)."""
+    items = parse_bracket_list(row.get("taps"))
+    if not items or not 1 <= winding <= len(items):
+        raise ValueError(f"transformer {row.get('name')}: no tap for winding {winding} in taps {row.get('taps')!r}")
+    return items[winding - 1]
 
 
 def voltage_violation_values(p: dict, lim: Limits) -> list[tuple[str, str, float]]:
@@ -248,16 +267,17 @@ def untrusted_transformers(loading_records: dict, transformers: dict) -> list[st
     return out
 
 
-def regulators_at_limit(transformers: dict, regs: list[str]) -> list[tuple[str, float, str, float]]:
-    """(name, tap, 'maxtap'/'mintap', limit) for each regulator whose tap sits at a limit."""
+def regulators_at_limit(transformers: dict, regs: dict[str, int]) -> list[tuple[str, float, str, float]]:
+    """(name, tap, 'maxtap'/'mintap', limit) for each regulator whose tap (at its tap winding) sits at a limit.
+    `regs`: regulator transformer -> tap winding (regulator_windings)."""
     table = transformer_table(transformers)
     out = []
-    for r in regs:
+    for r, w in regs.items():
         row = table.get(str(r).lower())
         if row is None:
             continue
         try:
-            tap = float(row["tap"])
+            tap = float(tap_at_winding(row, w))
             for lim_name in ("maxtap", "mintap"):
                 if row.get(lim_name) is not None and tap == float(row[lim_name]):
                     out.append((row["name"], tap, lim_name, float(row[lim_name])))
@@ -285,7 +305,7 @@ def placeholder_caveat(art: dict) -> Optional[Caveat]:
     return None
 
 
-def tap_limit_caveats(art: dict, regs: list[str], snapshot: str) -> list[Caveat]:
+def tap_limit_caveats(art: dict, regs: dict[str, int], snapshot: str) -> list[Caveat]:
     return [_cv("regulator_at_tap_limit", f"Regulator {name} is at its {which} ({tap} = {which} {lim}) "
                 f"in the {snapshot} ({art['id']}).")
             for name, tap, which, lim in regulators_at_limit(payload(art), regs)]
@@ -314,7 +334,7 @@ def call_caveats(art: dict, store: ArtifactStore) -> list[Caveat]:
             return [c] if c else []
         if art["tool"] == "get_transformers_records":
             rc = store.latest("get_regcontrols_records")
-            return tap_limit_caveats(art, regulator_names(payload(rc)), _snapshot_word(art["state"])) if rc else []
+            return tap_limit_caveats(art, regulator_windings(payload(rc)), _snapshot_word(art["state"])) if rc else []
         if art["tool"] == "solve_snapshot":
             c = controls_caveat(art, _snapshot_word(art["state"]))
             return [c] if c else []
@@ -464,11 +484,15 @@ def check_pointers(sub: AgentSubmission, store: ArtifactStore, req: GridRequest,
             errs.append(f"baseline.solve: {solve['id']} was solved on the model {solve.get('model_file')!r}, not the "
                         f"request's model file {req.model_file!r}; compile that file, solve, and record the baseline")
             solve = None
+        if solve is not None and which == "with_charger" and station is not None and store.station_master is None:
+            errs.append(f"with_charger.solve: the station model was never prepared; after the baseline solve, call "
+                        f"{PREPARE_TOOL}, compile the path it returns, solve, and record the run with the station")
+            solve = None
         if (solve is not None and which == "with_charger" and store.station_master is not None
                 and not same_file(solve.get("model_file"), store.station_master)):
             errs.append(f"with_charger.solve: {solve['id']} was solved on the model {solve.get('model_file')!r}, not "
-                        f"the station model {store.station_master!r}; compile the station model, solve, and record "
-                        "the run with the station")
+                        f"the station model {store.station_master!r} (the path {PREPARE_TOOL} returned); compile "
+                        "the station model, solve, and record the run with the station")
             solve = None
         if solve is not None and which == "with_charger":
             last = _last_charger_change(store)
@@ -537,8 +561,11 @@ def _station_pointer_errors(sub: AgentSubmission, store: ArtifactStore, station:
     plan = station.plan
     compiled = _last_station_compile(store)
     last = _last_charger_change(store)
+    if store.station_master is None:
+        return [f"station: the station model was never prepared; after the baseline solve, call {PREPARE_TOOL} and "
+                "compile the path it returns"]
     if compiled is None:
-        return [f"station: the station model {station.master_path!r} was never compiled successfully; compile it "
+        return [f"station: the station model {store.station_master!r} was never compiled successfully; compile it "
                 "with compile_opendss_file(dss_file=<station model>, force_recompile=true)"]
 
     def after_compile(where: str, a: dict) -> bool:
@@ -679,7 +706,7 @@ class Extraction:
     refs: list[ArtifactRef] = field(default_factory=list)
 
 
-def _snapshot(sp: SnapshotPointers, store: ArtifactStore, req: GridRequest, regs: list[str],
+def _snapshot(sp: SnapshotPointers, store: ArtifactStore, req: GridRequest, regs: dict[str, int],
               caps: list[str], which: str, kv_by_bus: dict[str, Optional[float]],
               service_max_kv_ll: float, primary_max_kv_ll: float,
               plan: Optional[ConnectionPlan] = None) -> tuple[dict, list[str]]:
@@ -707,11 +734,11 @@ def _snapshot(sp: SnapshotPointers, store: ArtifactStore, req: GridRequest, regs
             raise ValueError(f"{which}: building bus {plan.building_bus} is not in the LN voltage table {sp.voltages}")
     table = transformer_table(transformers)
     taps = {}
-    for r in regs:
+    for r, w in regs.items():
         row = table.get(str(r).lower())
         if row is None:
             raise ValueError(f"{which}: regulator transformer {r} is not in {sp.transformers}")
-        taps[row["name"]] = float(row["tap"])
+        taps[row["name"]] = float(tap_at_winding(row, w))
     by_name = {}
     for cap_id in sp.capacitors:
         a = store.get(cap_id)
@@ -766,18 +793,22 @@ def _one_line(s: str, n: int = 600) -> str:
     return " ".join(str(s).split())[:n]
 
 
-def station_integrity(sub: AgentSubmission, store: ArtifactStore, station: StationModel) -> list[str]:
-    """The station model's free code checks (v0.4.0), run at extraction. Any problem is code's or the model's,
-    not the LLM's, so it ends the run (unexpected_error):
-    (a) the station model is exactly what code wrote, holding only the allowed lines;
+def station_integrity(sub: AgentSubmission, store: ArtifactStore, station: StationModel, regs: dict[str, int],
+                      caps: list[str], baseline: Optional[dict]) -> list[str]:
+    """The station model's free code checks (v0.4.0; (a) v0.4.1), run at extraction, once check (d) has passed
+    (so the station model was prepared). Any problem is code's or the model's, not the LLM's, so it ends the run
+    (unexpected_error):
+    (a) the station model is exactly what code wrote, holding only the allowed lines in order, one control-state
+        line per regulator (`regs`) and capacitor (`caps`) of the feeder, each value equal to the submitted
+        `baseline` snapshot (None: the baseline couldn't be built, which is reported on its own);
     (b) the request's model files are unchanged since the preflight (SHA-256);
     (c) the model summary's counts with the station = the original's + exactly the station's elements;
     and the new buses carry their planned kV base, so OpenDSS reports true per-unit values at them."""
     plan = station.plan
     out: list[str] = []
-    if station.master_path and station.master_text:  # empty text: an offline replay with no station model on disk
-        out += [f"(a) {m}" for m in master_problems(station.master_path, station.master_text, plan,
-                                                    station.model_file)]
+    out += [f"(a) {m}" for m in master_problems(
+        station.master_path, station.master_text, plan, station.model_file, regs, caps,
+        baseline["regulator_taps"] if baseline else None, baseline["capacitor_states"] if baseline else None)]
     if station.hashes is not None:
         now = model_hashes(station.hashes)
         changed = [f for f, h in station.hashes.items() if now.get(f) != h]
@@ -829,7 +860,7 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
     plan = station.plan if station is not None else None
 
     # --- feeder look-ups and run facts ---
-    regs: list[str] = []
+    regs: dict[str, int] = {}
     caps: list[str] = []
     kv_by_bus: dict[str, Optional[float]] = {}
     rf: dict[str, Any] = dict(procedure_version=procedure_version, control_mode="Static",
@@ -842,7 +873,7 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
             if c:
                 code_cavs.append(c)
         if f is not None and f.regcontrols:
-            regs = regulator_names(payload(get(f.regcontrols)))
+            regs = regulator_windings(payload(get(f.regcontrols)))
         if f is not None and f.pd_elements:
             caps = capacitor_names(payload(get(f.pd_elements)))
         if f is not None and f.buses:
@@ -859,8 +890,6 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
                 rf["charger_confirmed_in_model"] = True  # check_pointers passed: every element read back, matching
     except Exception as e:
         problems.append(f"feeder look-ups: {type(e).__name__}: {e}")
-    if station is not None and sub.status == "ok":
-        problems += station_integrity(sub, store, station)
 
     # --- snapshots ---
     snaps: dict[str, dict] = {}
@@ -887,6 +916,8 @@ def extract(sub: AgentSubmission, store: ArtifactStore, req: GridRequest, proced
                                                        service_max_kv_ll, primary_max_kv_ll, plan)
         except Exception as e:
             problems.append(f"{which}: {type(e).__name__}: {e}")
+    if station is not None and sub.status == "ok":
+        problems += station_integrity(sub, store, station, regs, caps, snaps.get("baseline"))
 
     # --- losses_decreased, the always-caveats, the kvs condition ---
     b, c = snaps.get("baseline"), snaps.get("with_charger")

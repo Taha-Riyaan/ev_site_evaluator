@@ -1,6 +1,6 @@
 # EV Charging Siting Agent: System Design Decisions
 
-2026-11-01 · Taha Riyaan (with John Lopes) · last edited 2026-12-07 with Taha's permission
+2026-11-01 · Taha Riyaan (with John Lopes) · last edited 2026-12-16 with Taha's permission
 
 > **🔒 PROTECTED DOCUMENT: READ THIS BEFORE DOING ANYTHING WITH IT**
 >
@@ -110,7 +110,7 @@ The general direction is adopted. The exact shape may change.
   - `bus_level_not_supported`: bus above 33 kV (Con Edison's EV service tops out at 33 kV), DC fast on a low-voltage bus, or a Level 2 step-down above 600 V;
   - `multiple_service_transformers`: several suitable transformers (the user is asked to pick the building bus);
   - `station_too_large`: above the largest standard size.
-- **Two-file study:** the baseline solves the feeder's own model; the with-station run compiles a code-written station model (relative Redirect, the station's elements, `MakeBusList`, `SetkVBase`). The LLM no longer adds elements. Reason: PowerMCP can't set a new bus's voltage base, so a bus added with `add_element` reports volts as if they were per unit.
+- **Two-file study:** the baseline solves the feeder's own model; the with-station run compiles a code-written station model (relative Redirect, the baseline's settled control states (regulator taps, capacitor states), the station's elements, `MakeBusList`, `SetkVBase`). The LLM no longer adds elements. Reason: PowerMCP can't set a new bus's voltage base, so a bus added with `add_element` reports volts as if they were per unit. **Since v0.4.1 (Option B, decided 2026-12-14):** code writes the station model after the baseline solve, so the with-station solve starts from where the baseline settled, as on a running grid. On the 8500, violation counts can change by one or two regulator tap steps, so the verdict is what to trust, not the exact count. Details: `agent3_record.md` §18. *(Updated 2026-12-16 with Taha's permission.)*
 - **Generated model files** (station models, load-level masters) go in a `_derived` folder next to each feeder's master, reached by relative Redirects. `FLOW_DERIVED_MODELS_DIR` was removed. The feeder's own files are never changed.
 - **Level 2 power warning:** above 16.64 kW per port (80 A × 208 V), the run continues with a notice.
 - Details and sources: `agent3_record.md` §17; Orchestrator contract §7. *(Added 2026-12-06 with Taha's permission.)*

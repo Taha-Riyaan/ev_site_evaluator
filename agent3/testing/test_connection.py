@@ -1,11 +1,13 @@
-"""Offline tests for the connection plan and the station model (v0.4.0, agent3/connection.py). Pure: synthetic
+"""Offline tests for the connection plan and the station model (v0.4.0; v0.4.1 its control states and check (a),
+agent3/connection.py). Pure: synthetic
 buses and transformers tables, no server, no LLM.
 
     python -m pytest agent3/testing/test_connection.py -q
 
 Covers every row of build plan §3.2 (DC fast) and §3.3 (business Level 2), each stop and its message, the 33 kV
 limit, transformer sizing for both types (exact sizes, rounding up, above the largest), the wire-pair rotation and
-per-pair kW (1 to 6 ports, simultaneity 1.0 and below), name clashes, and the station model's text and checks.
+per-pair kW (1 to 6 ports, simultaneity 1.0 and below), name clashes, and the station model's text and checks
+(v0.4.1: the control-state lines; check (a) on a missing, extra, wrong or out-of-order line).
 """
 
 from __future__ import annotations
@@ -16,8 +18,9 @@ from pathlib import Path
 import pytest
 
 from agent3.connection import (
-    DRY_TYPE_SIZES_KVA, PAD_MOUNT_SIZES_KVA, Stop, count_problems, expected_counts, master_problems, model_hashes,
-    pair_ports, plan_connection, smallest_size, station_master_text, write_station_master,
+    DRY_TYPE_SIZES_KVA, PAD_MOUNT_SIZES_KVA, BaselineControls, Stop, count_problems, expected_counts, master_problems,
+    model_hashes, pair_ports, plan_connection, smallest_size, state_lines, station_folder, station_master_text,
+    write_station_master,
 )
 from agent3.models import ChargerSpec, ConnectionPlan, GridRequest
 
@@ -300,13 +303,25 @@ def test_an_old_request_without_a_station_type_is_one_dc_fast_port():
 
 # ---------------------------------------------------------------- the station model and its checks
 
+# The baseline's control states code copies into the station model (v0.4.1): two regulators (one moving its
+# winding 2, one its winding 1) and two capacitors (one with two steps).
+CONTROLS = BaselineControls(regulators=(("reg1", 2, 1.0375), ("reg2", 1, 0.99375)),
+                            capacitors=(("c1", (1,)), ("c2", (1, 0))))
+REGS = {"reg1": 2, "reg2": 1}          # the feeder's regulators -> tap winding (get_regcontrols_records)
+CAPS = ["c1", "c2"]                    # the feeder's capacitors (get_pd_elements_records)
+BASE_TAPS = {"reg1": 1.0375, "reg2": 0.99375}       # the submitted baseline's regulator_taps
+BASE_CAPS = {"c1": [1], "c2": [1, 0]}               # ... and capacitor_states
+STATE_LINES = ["Transformer.reg1.wdg=2 Tap=1.0375", "Transformer.reg2.wdg=1 Tap=0.99375",
+               "Capacitor.c1.states=[1]", "Capacitor.c2.states=[1 0]"]
+
 
 def test_station_master_text(tmp_path):
     p = plan(L2("f1", ports=5))
-    text = station_master_text(tmp_path / "m.dss", p, tmp_path / "_derived")
+    text = station_master_text(tmp_path / "m.dss", p, tmp_path / "_derived", CONTROLS)
     body = [ln_ for ln_ in text.splitlines() if not ln_.startswith("!")]
     assert body == [
         'Redirect "../m.dss"',
+        *STATE_LINES,
         f"New Transformer.ev_tx_f1 phases=3 windings=2 buses=[f1.1.2.3 ev_bldg_f1.1.2.3] "
         f"kVs=[{ln(4.16) * SQRT3!r} 0.208] kVAs=[150.0 150.0] XHL=5.75",
         "New Load.ev_charger_f1_ab phases=1 bus1=ev_bldg_f1.1.2 kV=0.208 kW=14.0 pf=1.0 model=1 status=fixed",
@@ -319,9 +334,16 @@ def test_station_master_text(tmp_path):
     assert str(tmp_path) not in text                            # no machine-specific path anywhere
 
 
+def test_state_lines_write_values_that_read_back_exactly():
+    """Python repr: a tap reads back to the same float; a feeder with no regulators or capacitors gets no lines."""
+    odd = BaselineControls(regulators=(("r", 2, 1.0 + 1 / 3),), capacitors=())
+    assert float(state_lines(odd)[0].split("Tap=")[1]) == 1.0 + 1 / 3
+    assert state_lines(BaselineControls()) == []
+
+
 def test_a_direct_connection_has_no_new_bus_lines(tmp_path):
-    text = station_master_text(tmp_path / "m.dss", plan(L2("lv208")), tmp_path / "_derived")
-    assert "MakeBusList" not in text and "SetkVBase" not in text and "Transformer" not in text
+    text = station_master_text(tmp_path / "m.dss", plan(L2("lv208")), tmp_path / "_derived", CONTROLS)
+    assert "MakeBusList" not in text and "SetkVBase" not in text and "New Transformer" not in text
 
 
 def _setup(tmp_path):
@@ -333,34 +355,100 @@ def _setup(tmp_path):
     return model, model_dir / "_derived"
 
 
-def test_write_station_master_and_check_a(tmp_path):
-    model, derived = _setup(tmp_path)
+def _written(tmp_path):
+    model, _ = _setup(tmp_path)
     p = plan(req("f1"))
-    path, text = write_station_master(model, p, [str(tmp_path)])
-    assert path.parent == derived.resolve() and path.name.startswith("m__station_") and path.read_text() == text
-    assert 'Redirect "../m.dss"' in text
-    assert write_station_master(model, p, [str(tmp_path)]) == (path, text)   # same station: same file
-    assert master_problems(path, text, p, model) == []
+    path, text = write_station_master(model, p, station_folder(model, [str(tmp_path)]), CONTROLS)
+    return model, p, path, text
+
+
+def _check_a(path, text, p, model, taps=BASE_TAPS, caps=BASE_CAPS, regs=REGS, cap_names=CAPS):
+    return master_problems(path, text, p, model, regs, cap_names, taps, caps)
+
+
+def test_write_station_master_and_check_a(tmp_path):
+    model, p, path, text = _written(tmp_path)
+    assert path.parent == (model.parent / "_derived").resolve() and path.name.startswith("m__station_")
+    assert path.read_text() == text and 'Redirect "../m.dss"' in text
+    assert write_station_master(model, p, path.parent, CONTROLS) == (path, text)   # same station, same file
+    assert _check_a(path, text, p, model) == []
     path.write_text(text + "New Line.extra bus1=a bus2=b\n", encoding="utf-8")
-    problems = master_problems(path, text, p, model)
+    problems = _check_a(path, text, p, model)
     assert any("changed since code wrote it" in m for m in problems)
-    assert any("aren't a Redirect, a planned element, MakeBusList or SetkVBase" in m for m in problems)
+    assert any("aren't a Redirect, a control state, a planned element, MakeBusList or SetkVBase" in m
+               for m in problems)
+
+
+def _edited(path, text, old, new):
+    assert old in text
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+@pytest.mark.parametrize("old,new,msg", [
+    ("Transformer.reg2.wdg=1 Tap=0.99375\n", "", "regulator lines"),                       # a missing state line
+    ("Capacitor.c2.states=[1 0]\n", "", "capacitor lines"),
+    ("Capacitor.c1.states=[1]\n", "Capacitor.c1.states=[1]\nCapacitor.c1.states=[1]\n", "capacitor lines"),  # extra
+    ("Tap=1.0375", "Tap=1.04375", "to tap 1.04375, but the submitted baseline has 1.0375"),  # a wrong value
+    ("states=[1 0]", "states=[1 1]", "to states [1, 1], but the submitted baseline has [1, 0]"),
+    ("reg1.wdg=2", "reg1.wdg=1", "regulator lines"),                                     # the wrong winding
+    ("Transformer.reg2.", "Transformer.reg9.", "regulator lines"),                       # not in the feeder
+    ("Capacitor.c2.", "Capacitor.c9.", "capacitor lines"),
+])
+def test_check_a_rejects_a_changed_state_line(tmp_path, old, new, msg):
+    model, p, path, text = _written(tmp_path)
+    _edited(path, text, old, new)
+    problems = _check_a(path, text, p, model)
+    assert any("changed since code wrote it" in m for m in problems)
+    assert any(msg in m for m in problems), problems
+
+
+def test_check_a_rejects_a_value_that_differs_from_the_submitted_baseline(tmp_path):
+    """The file is exactly what code wrote, but the baseline the LLM submitted (e.g. re-solved after the tool call)
+    has other values."""
+    model, p, path, text = _written(tmp_path)
+    problems = _check_a(path, text, p, model, taps={**BASE_TAPS, "REG2": 1.0}, caps={**BASE_CAPS, "c1": [0]})
+    assert problems == ["the station model sets reg2 to tap 0.99375, but the submitted baseline has 1.0",
+                        "the station model sets c1 to states [1], but the submitted baseline has [0]"]
+
+
+def test_check_a_rejects_a_feeder_that_has_other_regulators_or_capacitors(tmp_path):
+    model, p, path, text = _written(tmp_path)
+    problems = _check_a(path, text, p, model, regs={**REGS, "reg3": 2}, cap_names=["c1"])
+    assert any("aren't one per regulator of the feeder" in m and "('reg3', 2)" in m for m in problems)
+    assert any("aren't one per capacitor of the feeder ['c1']" in m for m in problems)
+
+
+@pytest.mark.parametrize("swap", ["state_after_element", "redirect_after_state", "setkv_before_element"])
+def test_check_a_rejects_the_wrong_order(tmp_path, swap):
+    model, p, path, text = _written(tmp_path)
+    lines = text.splitlines()
+    i = {k: next(n for n, line in enumerate(lines) if line.startswith(k))
+         for k in ("Redirect", "Capacitor.c2", "New Transformer", "New Load", "SetkVBase", "Transformer.reg1")}
+    a, b = {"state_after_element": ("Capacitor.c2", "New Load"), "redirect_after_state": ("Redirect", "Transformer.reg1"),
+            "setkv_before_element": ("SetkVBase", "New Transformer")}[swap]
+    lines[i[a]], lines[i[b]] = lines[i[b]], lines[i[a]]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert any("out of order" in m for m in _check_a(path, text, p, model))
 
 
 def test_the_station_model_is_the_same_on_any_machine_and_separate_per_feeder(tmp_path):
-    """Relative Redirect: the same station on the same feeder gives the same text and name wherever the feeder is.
-    Each feeder has its own _derived folder: two feeders both called Master.dss never share a file."""
+    """Relative Redirect: the same station on the same feeder and baseline gives the same text and name wherever
+    the feeder is. Each feeder has its own _derived folder: two feeders both called Master.dss never share a file."""
     p = plan(req("f1"))
     a_dir, b_dir = tmp_path / "machine_a" / "feeder", tmp_path / "machine_b" / "x" / "feeder"
     for d in (a_dir, b_dir):
         d.mkdir(parents=True)
         (d / "Master.dss").write_text("Clear\n", encoding="utf-8")
-    pa, ta = write_station_master(a_dir / "Master.dss", p, [str(tmp_path)])
-    pb, tb = write_station_master(b_dir / "Master.dss", p, [str(tmp_path)])
+
+    def write(model_dir, the_plan, controls=CONTROLS):
+        model = model_dir / "Master.dss"
+        return write_station_master(model, the_plan, station_folder(model, [str(tmp_path)]), controls)
+
+    (pa, ta), (pb, tb) = write(a_dir, p), write(b_dir, p)
     assert ta == tb and pa.name == pb.name                   # identical on both "machines"
     assert pa.parent == a_dir / "_derived" and pb.parent == b_dir / "_derived" and pa != pb
-    other, _ = write_station_master(a_dir / "Master.dss", plan(req("f1", ports=5)), [str(tmp_path)])
-    assert other.name != pa.name                             # a different station: a different file
+    assert write(a_dir, plan(req("f1", ports=5)))[0].name != pa.name      # a different station: a different file
+    assert write(a_dir, p, BaselineControls())[0].name != pa.name           # another baseline: a different file
 
 
 @pytest.mark.parametrize("problem,roots,msg", [
@@ -368,13 +456,13 @@ def test_the_station_model_is_the_same_on_any_machine_and_separate_per_feeder(tm
     ("outside", ["elsewhere"], "outside FLOW_ALLOWED_ROOTS"),
     ("not_writable", ["."], "can't be written"),
 ])
-def test_write_station_master_setup_problems(tmp_path, problem, roots, msg):
+def test_station_folder_setup_problems(tmp_path, problem, roots, msg):
     from agent3.connection import StationModelError
     model, derived = _setup(tmp_path)
     if problem == "not_writable":
         derived.write_text("a file where the folder should be", encoding="utf-8")
     with pytest.raises(StationModelError, match=msg):
-        write_station_master(model, plan(req("f1")), [str((tmp_path / r).resolve()) for r in roots])
+        station_folder(model, [str((tmp_path / r).resolve()) for r in roots])
 
 
 def test_a_load_level_master_gets_its_station_model_beside_it(tmp_path):
@@ -385,10 +473,11 @@ def test_a_load_level_master_gets_its_station_model_beside_it(tmp_path):
     derived.mkdir()
     level = derived / "m__loadmult_0.70.dss"
     level.write_text('Redirect "../m.dss"\nSet loadmult=0.7\n', encoding="utf-8")
-    path, text = write_station_master(level, plan(req("f1")), [str(tmp_path)])
+    folder = station_folder(level, [str(tmp_path)])
+    path, text = write_station_master(level, plan(req("f1")), folder, CONTROLS)
     assert path.parent == derived.resolve() and path.name.startswith("m__loadmult_0.70__station_")
     assert 'Redirect "m__loadmult_0.70.dss"' in text
-    assert master_problems(path, text, plan(req("f1")), level) == []
+    assert _check_a(path, text, plan(req("f1")), level) == []
 
 
 def test_check_b_model_hashes(tmp_path):

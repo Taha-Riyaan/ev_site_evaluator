@@ -15,14 +15,15 @@ import re
 from pathlib import Path
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 
 from agent3.artifacts import (
     BASELINE_SOLVED, CHARGER_ADDED, LOADED, NOT_LOADED, WITH_CHARGER_FAILED, WITH_CHARGER_SOLVED,
     ArtifactError, ArtifactStore, parse_filter, read_artifact,
 )
 from agent3.extract import (
-    element_loadings, thermal_violation_values, untrusted_transformers, voltage_violation_values,
+    element_loadings, regulator_windings, tap_at_winding, thermal_violation_values, untrusted_transformers,
+    voltage_violation_values,
 )
 from agent3.models import ChargerSpec, GridRequest, GridResult, Limits
 from agent3.runner import ToolCallRecord, run_loop, skill_version
@@ -37,7 +38,7 @@ S = load_settings()
 LIM = Limits()
 HEADER = re.compile(r"^\[A\d{3} · [a-z_]+ · state: [^\]]+\]$")
 
-# The recordings (dump_tool_outputs.py, v0.4.0): case -> (bus, station type, ports, kW per port).
+# The recordings (dump_tool_outputs.py, v0.4.1): case -> (bus, station type, ports, kW per port).
 CASES = {"dc600": ("60", "dc_fast", 4, 150.0), "dc2400": ("60", "dc_fast", 16, 150.0),
          "l2_35": ("60", "level2_commercial", 5, 7.0), "l2_610": ("610", "level2_commercial", 5, 7.0)}
 
@@ -67,7 +68,7 @@ def need_recording(case: str) -> None:
     """The recorded outputs are local test data, kept out of git (.gitignore). Skip, with the
     command that makes them (free: real PowerMCP, no LLM), when they aren't there."""
     if not (dump_folder(case) / "index.json").is_file() or not (dump_folder(case) / "plan.json").is_file():
-        pytest.skip(f"no v0.4.0 recorded tool outputs for {case}; make them with: {REGENERATE.format(case=case)}")
+        pytest.skip(f"no v0.4.1 recorded tool outputs for {case}; make them with: {REGENERATE.format(case=case)}")
 
 
 def raw(case: str, call: int) -> str:
@@ -155,7 +156,7 @@ def test_snapshot_values_are_the_tools_values_unrounded(ok_runs, case):
     assert plan.chosen_bus_kv_ll == kv_base * math.sqrt(3) and plan.action == "new_transformer"
     assert (f.baseline_converged, f.charger_converged, f.charger_confirmed_in_model) == (True, True, True)
     assert (f.baseline_max_iterations, f.charger_max_iterations, f.control_mode) == (15, 15, "Static")
-    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.4.0"
+    assert f.procedure_version == skill_version(S.skill_path.read_text(encoding="utf-8")) == "0.4.1"
 
 
 @pytest.mark.parametrize("dump,case", [("dc600", "ok_600"), ("dc2400", "ok_2400"), ("l2_35", "ok_l2_35"),
@@ -220,7 +221,7 @@ def test_excluding_the_neutral_column_changes_nothing_on_these_feeders(case):
         assert over(phase_only) == over(all_cols)
 
 
-@pytest.mark.parametrize("case,node,delta", [("dc600", "63.1", -0.0093), ("dc2400", "63.1", -0.0267),
+@pytest.mark.parametrize("case,node,delta", [("dc600", "83.1", -0.0102), ("dc2400", "63.1", -0.0268),
                                              ("l2_35", "83.2", -0.0005), ("l2_610", "610.2", -0.0046)])
 def test_largest_voltage_drop(ok_runs, case, node, delta):
     """Over the nodes in both tables (the new building bus is only in the with-station table, so it isn't one)."""
@@ -230,7 +231,7 @@ def test_largest_voltage_drop(ok_runs, case, node, delta):
     assert drop.node == node
     assert (drop.baseline_pu, drop.with_charger_pu) == (b[bus][f"node{k}"], c[bus][f"node{k}"])
     assert drop.delta_pu == drop.with_charger_pu - drop.baseline_pu
-    assert round(drop.delta_pu, 4) == delta  # observed in the v0.4.0 recordings
+    assert round(drop.delta_pu, 4) == delta  # observed in the v0.4.1 recordings
     # it really is the largest drop over the nodes in both tables
     deltas = [c[x][n] - b[x][n] for x in b for n in b[x] if x in c and n in c[x] and None not in (b[x][n], c[x][n])]
     assert drop.delta_pu == min(deltas)
@@ -324,15 +325,54 @@ def test_code_caveats_on_a_normal_run(ok_runs):
     assert "EO-6229" in tx and "EO-5015" in tx and not any(c.code == "no_service_transformer" for c in r.caveats)
 
 
+# ---------------------------------------------------------------- regulator taps: at the RegControl's tap winding
+
+
+def test_tap_at_winding_reads_the_taps_list():
+    row = {"name": "reg1", "tap": "1", "taps": "[1, 1.0375, ]"}
+    assert (tap_at_winding(row, 1), tap_at_winding(row, 2)) == ("1", "1.0375")
+    for bad_row, w in ((row, 3), (row, 0), ({"name": "reg1", "taps": None}, 1), ({"name": "reg1"}, 1)):
+        with pytest.raises(ValueError, match="reg1: no tap for winding"):
+            tap_at_winding(bad_row, w)
+
+
+def test_regulator_windings():
+    rc = {"name": ["a", "b", "c"], "transformer": ["Reg1", "reg2", "reg1"], "tapwinding": ["2", "1.0", "2"]}
+    assert regulator_windings(rc) == {"Reg1": 2, "reg2": 1}            # one entry per transformer, any case
+    assert regulator_windings(None) == {} == regulator_windings({"success": True})
+    with pytest.raises(ValueError, match="REG1 is controlled on windings 2 and 1"):
+        regulator_windings({"transformer": ["reg1", "REG1"], "tapwinding": ["2", "1"]})
+
+
+def test_regulator_taps_come_from_the_tap_winding_not_the_tap_column():
+    """The `tap` column is the transformer's active winding (1 by default); the 123-bus regulators move winding 2,
+    so the column and the tap winding agree in the recordings. Here the column says 1.1 (maxtap) while winding 2
+    stays where it was: the snapshot, the view, the station model and the tap-limit caveat all use winding 2."""
+    tr = json.loads(raw("dc600", BASE["transformers"]))
+    i = tr["payload"]["name"].index("reg1a")
+    tap2 = tr["payload"]["taps"][i].strip("[] ").split(",")[1].strip()
+    assert float(tap2) != 1.1
+    tr["payload"]["tap"][i] = "1.1"
+    llm = Recording()
+    run, _ = replay_run("dc600", llm=llm, override={("get_transformers_records", "base"): json.dumps(tr)})
+    r = run.result
+    assert r.status == "ok", r.reason
+    assert r.baseline.regulator_taps["reg1a"] == float(tap2)
+    assert not [c for c in r.caveats if c.code == "regulator_at_tap_limit"]
+    assert f"reg1a: tap={tap2}, mintap=0.9, maxtap=1.1" in tool_messages(llm)["A011"]
+    text = Path(r.run_facts.connection.station_master).read_text(encoding="utf-8")
+    assert f"Transformer.reg1a.wdg=2 Tap={float(tap2)!r}" in text.splitlines()
+
+
 def test_regulator_at_tap_limit_is_raised_in_the_header_and_the_result():
     tr = json.loads(raw("dc2400", WITH["transformers"]))
-    tr["payload"]["tap"][tr["payload"]["name"].index("reg4a")] = "1.1"
+    tr["payload"]["taps"][tr["payload"]["name"].index("reg4a")] = "[1, 1.1, ]"   # winding 2: reg4a's tap winding
     llm = Recording()
     run, _ = replay_run("dc2400", llm=llm, override={("get_transformers_records", "with"): json.dumps(tr)})
     cav = [c for c in run.result.caveats if c.code == "regulator_at_tap_limit"]
     assert len(cav) == 1 and "reg4a" in cav[0].detail and "maxtap" in cav[0].detail
     msgs = tool_messages(llm)
-    assert "code caveat: regulator_at_tap_limit:" in msgs["A025"]      # the with-charger transformers
+    assert "code caveat: regulator_at_tap_limit:" in msgs["A026"]      # the with-charger transformers
     assert "code caveat:" not in msgs["A011"]                           # the baseline ones: no limit
 
 
@@ -411,7 +451,7 @@ def test_artifact_files_and_refs(tmp_path):
     run_dir = tmp_path / "run1" / "agent3"
     run, _ = replay_run("dc600", run_dir=run_dir, ref_base=tmp_path / "run1")
     files = sorted((run_dir / "artifacts").glob("*.json"))
-    assert len(files) == 29  # 30 calls minus submit_result
+    assert len(files) == 29  # 31 calls minus submit_result and prepare_station_model (not saved)
     a = json.loads((run_dir / "artifacts" / "A003_get_buses_records.json").read_text(encoding="utf-8"))
     assert set(a) == {"id", "call_no", "tool", "args", "ok", "state", "solve_no", "model_file", "result_chars",
                       "result_text"}
@@ -442,9 +482,9 @@ def test_headers_and_states_in_the_messages():
     first = lambda i: msgs[i].split("\n")[0]  # noqa: E731
     assert first("A001") == "[A001 · compile_opendss_file · state: loaded, not solved]"
     assert first("A006") == "[A006 · solve_snapshot · state: baseline, solved (solve #1, converged)]"
-    assert first("A016") == "[A016 · compile_opendss_file · state: charger added, not solved]"  # the station model
-    assert first("A017") == "[A017 · get_model_summary_records · state: charger added, not solved]"
-    assert first("A020") == "[A020 · solve_snapshot · state: with charger, solved (solve #2, converged)]"
+    assert first("A017") == "[A017 · compile_opendss_file · state: charger added, not solved]"  # the station model
+    assert first("A018") == "[A018 · get_model_summary_records · state: charger added, not solved]"
+    assert first("A021") == "[A021 · solve_snapshot · state: with charger, solved (solve #2, converged)]"
     assert msgs["A002"].split("\n")[1].startswith("code caveat: placeholder_line_ratings: ")
 
 
@@ -465,20 +505,20 @@ def test_views_are_short_and_say_what_matters():
     # the station model's buses: the new building bus with its kV base (0.48 kV line-to-line)
     stb = P("dc2400", STATION["buses"])
     i = stb["name"].index("ev_bldg_60")
-    assert "133 buses. Bus 60:" in msgs["A018"]
-    assert f"Building bus ev_bldg_60: name=ev_bldg_60, nodes=[1, 2, 3], kv_base={stb['kv_base'][i]!r}" in msgs["A018"]
-    assert "Undervoltage: 1 node values below 0.95 (service 1)." in msgs["A022"]
+    assert "133 buses. Bus 60:" in msgs["A019"]
+    assert f"Building bus ev_bldg_60: name=ev_bldg_60, nodes=[1, 2, 3], kv_base={stb['kv_base'][i]!r}" in msgs["A019"]
+    assert "Undervoltage: 1 node values below 0.95 (service 1)." in msgs["A023"]
     loading = element_loadings(P("dc2400", WITH["loading"])["records"])
     worst = max((v, e) for e, v in loading.items() if v > 100)
-    assert "12 over 100.0%" in msgs["A023"] and f"{worst[1]}={worst[0]!r}" in msgs["A023"]
+    assert "12 over 100.0%" in msgs["A024"] and f"{worst[1]}={worst[0]!r}" in msgs["A024"]
     ln = P("dc2400", WITH["voltages"])
-    assert f"Bus 60: 60.1={ln['60']['node1']!r}" in msgs["A024"]
-    assert f"Building bus ev_bldg_60: ev_bldg_60.1={ln['ev_bldg_60']['node1']!r}" in msgs["A024"]
+    assert f"Bus 60: 60.1={ln['60']['node1']!r}" in msgs["A025"]
+    assert f"Building bus ev_bldg_60: ev_bldg_60.1={ln['ev_bldg_60']['node1']!r}" in msgs["A025"]
     tr = P("dc2400", WITH["transformers"])
     j = tr["name"].index("reg1a")
-    assert f"reg1a: tap={tr['tap'][j]}, mintap=0.9, maxtap=1.1, kvs=[4.16, 4.16, ]" in msgs["A025"]
+    assert f"reg1a: tap={tr['tap'][j]}, mintap=0.9, maxtap=1.1, kvs=[4.16, 4.16, ]" in msgs["A026"]
     assert ("Station transformer ev_tx_60: phases=3, windings=2, buses=[60.1.2.3, ev_bldg_60.1.2.3, ], "
-            "kvs=[4.16, 0.48, ], kvas=[2500, 2500, ], xhl=5.75, conns=[wye, wye, ], %rs=[0.2, 0.2, ]") in msgs["A025"]
+            "kvs=[4.16, 0.48, ], kvas=[2500, 2500, ], xhl=5.75, conns=[wye, wye, ], %rs=[0.2, 0.2, ]") in msgs["A026"]
     assert sum(c.sent_chars for c in run.tool_calls) < 0.15 * sum(c.result_chars for c in run.tool_calls)
 
 
@@ -486,8 +526,8 @@ def test_small_tools_come_in_full():
     llm = Recording()
     replay_run("dc600", llm=llm)
     msgs = tool_messages(llm)
-    for aid, call in (("A002", 2), ("A006", SOLVE), ("A007", BASE["summary"]), ("A016", STATION["compile"]),
-                      ("A019", STATION["load"])):
+    for aid, call in (("A002", 2), ("A006", SOLVE), ("A007", BASE["summary"]), ("A017", STATION["compile"]),
+                      ("A020", STATION["load"])):
         assert msgs[aid].endswith("\n" + raw("dc600", call))
 
 
@@ -661,7 +701,7 @@ class ReadsThenRuns(ProcedureStandIn):
 def test_read_artifact_through_the_runner(tmp_path):
     run, log = replay_run("dc600", llm=ReadsThenRuns(), run_dir=tmp_path)
     r = run.result
-    assert r.status == "ok" and r.tool_calls_used == 32
+    assert r.status == "ok" and r.tool_calls_used == 33
     reads = [c for c in run.tool_calls if c.name == "read_artifact"]
     assert [c.ok for c in reads] == [True, False] and all(c.artifact is None for c in reads)
     assert not list((tmp_path / "artifacts").glob("*read_artifact*"))
@@ -726,17 +766,17 @@ POINTER_CASES = {
     "baseline_id_in_with_charger_slot": (
         _set(["with_charger", "loading"], lambda d, e: d["baseline"]["loading"]), {},
         "with_charger.loading: A009 was read in the state 'baseline, solved (solve #1, converged)', "
-        "but with_charger.solve A020 is solve #2"),
+        "but with_charger.solve A021 is solve #2"),
     "reading_from_a_failed_solve": (
         _set(["with_charger", "summary"], lambda d, e: e[1]["id"]),
         {"inject": [("solve_snapshot", {"max_control_iter": S.max_control_iter}), ("get_results_summary_records", {})],
          "fail_solves": {3}},
-        "with_charger.summary: A031 was read in the state 'with charger, solve failed (solve #3, not converged)'"),
+        "with_charger.summary: A032 was read in the state 'with charger, solve failed (solve #3, not converged)'"),
     "solve_pointer_to_a_failed_solve": (
         _set(["with_charger", "solve"], lambda d, e: e[0]["id"]),
         {"inject": [("solve_snapshot", {"max_control_iter": S.max_control_iter})], "fail_solves": {3}},
-        "with_charger.solve: A030 gave the state 'with charger, solve failed (solve #3, not converged)'"),
-    "unknown_id": (_set(["baseline", "summary"], "A999"), {}, "baseline.summary: 'A999' is not an artifact ID of this run"),
+        "with_charger.solve: A031 gave the state 'with charger, solve failed (solve #3, not converged)'"),
+    "unknown_id": (_set(["baseline", "summary"], "A1000"), {}, "baseline.summary: 'A1000' is not an artifact ID of this run"),
     "missing_capacitor": (_set(["baseline", "capacitors"], lambda d, e: d["baseline"]["capacitors"][:-1]), {},
                           "baseline.capacitors: no pointer for ['c92c']"),
     "duplicate_capacitor": (_set(["with_charger", "capacitors"],
@@ -760,39 +800,39 @@ POINTER_CASES = {
                              "station.loads: no pointer for ['ev_charger_60']"),
     "station_summary_before_the_station_compile": (
         _set(["station", "model_summary"], lambda d, e: d["feeder"]["model_summary"]), {},
-        "station.model_summary: A002 was read before the last compile of the station model (A016)"),
+        "station.model_summary: A002 was read before the last compile of the station model (A017)"),
     "station_buses_wrong_tool": (_set(["station", "buses"], lambda d, e: d["station"]["model_summary"]), {},
-                                 "station.buses: A017 is get_model_summary_records, not get_buses_records"),
+                                 "station.buses: A018 is get_model_summary_records, not get_buses_records"),
     "voltage_limits_differ": (
         _set(["with_charger", "voltage_violations"], lambda d, e: e[0]["id"]),
         {"inject": [("get_violation_voltage_ln_nodes_records", {"v_min_pu": 0.9, "v_max_pu": 1.1})]},
-        "with_charger.voltage_violations: A030 used v_min_pu=0.9, but the study's limit is 0.95"),
+        "with_charger.voltage_violations: A031 used v_min_pu=0.9, but the study's limit is 0.95"),
     "voltage_limits_not_passed": (
         _set(["with_charger", "voltage_violations"], lambda d, e: e[0]["id"]),
         {"inject": [("get_violation_voltage_ln_nodes_records", {})]},
-        "with_charger.voltage_violations: A030 was called without v_min_pu; pass v_min_pu=0.95 explicitly"),
+        "with_charger.voltage_violations: A031 was called without v_min_pu; pass v_min_pu=0.95 explicitly"),
     "loading_limit_type_differs": (
         _set(["with_charger", "loading"], lambda d, e: e[0]["id"]),
         {"inject": [("get_current_loading_percent_records", {"current_limit_type": "emerg_amps"})]},
-        "with_charger.loading: A030 used current_limit_type='emerg_amps', but the study uses 'norm_amps'"),
+        "with_charger.loading: A031 used current_limit_type='emerg_amps', but the study uses 'norm_amps'"),
     "loading_limit_type_not_passed": (
         _set(["with_charger", "loading"], lambda d, e: e[0]["id"]),
         {"inject": [("get_current_loading_percent_records", {})]},
-        "with_charger.loading: A030 was called without current_limit_type; pass current_limit_type='norm_amps'"),
+        "with_charger.loading: A031 was called without current_limit_type; pass current_limit_type='norm_amps'"),
     "with_charger_solve_without_max_control_iter": (
         _set(["with_charger", "solve"], lambda d, e: e[0]["id"]),
         {"inject": [("solve_snapshot", {})]},
-        lambda: f"with_charger.solve: A030 was called without max_control_iter; every solve_snapshot must pass "
+        lambda: f"with_charger.solve: A031 was called without max_control_iter; every solve_snapshot must pass "
                 f"max_control_iter={S.max_control_iter}"),
     "with_charger_solve_with_other_max_control_iter": (
         _set(["with_charger", "solve"], lambda d, e: e[0]["id"]),
         {"inject": [("solve_snapshot", {"max_control_iter": S.max_control_iter + 1})]},
-        lambda: f"with_charger.solve: A030 used max_control_iter={S.max_control_iter + 1}, but the setting is "
+        lambda: f"with_charger.solve: A031 used max_control_iter={S.max_control_iter + 1}, but the setting is "
                 f"{S.max_control_iter}"),
     "baseline_solve_without_max_control_iter": (
         _set(["baseline", "solve"], lambda d, e: e[0]["id"]),
         {"inject": [("solve_snapshot", {})]},
-        lambda: f"baseline.solve: A030 was called without max_control_iter; every solve_snapshot must pass "
+        lambda: f"baseline.solve: A031 was called without max_control_iter; every solve_snapshot must pass "
                 f"max_control_iter={S.max_control_iter}"),
 }
 
@@ -837,7 +877,7 @@ def test_all_pointer_errors_come_in_one_message():
     replay_run("dc600", llm=llm)
     msg = llm.replies[0]
     assert "'A999' is not an artifact ID" in msg and "with_charger.capacitors: no pointer for" in msg
-    assert "with_charger.headline.v_min_pu is 0.5 but A021 says" in msg
+    assert "with_charger.headline.v_min_pu is 0.5 but A022 says" in msg
 
 
 def test_a_pointer_to_a_failed_call():
@@ -865,7 +905,7 @@ def test_station_load_mismatch_is_reported_and_counted():
     data["payload"]["kw"] = ["601"]
     llm = Tamper(lambda d, e: d, bad_times=3)
     run, log = replay_run("dc600", llm=llm, override={("get_element_data", "added"): json.dumps(data)})
-    assert ("station load ev_charger_60: A019 says kw '601', but the plan is 600.0; fix the load with edit_element"
+    assert ("station load ev_charger_60: A020 says kw '601', but the plan is 600.0; fix the load with edit_element"
             in llm.replies[0])
     assert run.result.status == "unexpected_error" and run.result.failed_stage == "submission"
     assert run.result.submission_attempts == 3 and "failed validation 3 times" in run.result.reason
@@ -886,7 +926,7 @@ def test_station_load_read_back_checks(field, value, msg):
     data["payload"][field] = [value]
     llm = Tamper(lambda d, e: d, bad_times=3)
     replay_run("dc600", llm=llm, override={("get_element_data", "added"): json.dumps(data)})
-    assert f"station load ev_charger_60: A019 says {msg}" in llm.replies[0], llm.replies[0]
+    assert f"station load ev_charger_60: A020 says {msg}" in llm.replies[0], llm.replies[0]
 
 
 def test_level2_pair_loads_are_read_back_one_by_one():
@@ -906,7 +946,7 @@ def test_level2_pair_loads_are_read_back_one_by_one():
     data["payload"]["bus1"] = ["ev_bldg_60.1.2"]
     llm = Tamper(lambda d, e: d, bad_times=3)
     replay_run("l2_35", llm=llm, override={("get_element_data", "added"): json.dumps(data)})
-    assert "station load ev_charger_60_bc: A020 says bus1 'ev_bldg_60.1.2', but the plan is 'ev_bldg_60.2.3'" in \
+    assert "station load ev_charger_60_bc: A021 says bus1 'ev_bldg_60.1.2', but the plan is 'ev_bldg_60.2.3'" in \
         llm.replies[0]
 
 
@@ -921,7 +961,7 @@ def test_station_transformer_read_back_from_the_with_station_table(field, value,
     tr["payload"][field][tr["payload"]["name"].index("ev_tx_60")] = value
     llm = Tamper(lambda d, e: d, bad_times=3)
     replay_run("dc600", llm=llm, override={("get_transformers_records", "with"): json.dumps(tr)})
-    assert f"station transformer ev_tx_60: A025 says {msg}" in llm.replies[0], llm.replies[0]
+    assert f"station transformer ev_tx_60: A026 says {msg}" in llm.replies[0], llm.replies[0]
 
 
 def test_station_load_status_fixed_is_accepted_whatever_the_case():
@@ -938,18 +978,19 @@ def test_station_load_status_missing_from_the_read_back_is_rejected():
     data["payload"].pop("status")
     llm = Tamper(lambda d, e: d, bad_times=3)
     replay_run("dc600", llm=llm, override={("get_element_data", "added"): json.dumps(data)})
-    assert "station load ev_charger_60: A019 says status None, but it must be 'fixed'" in llm.replies[0]
+    assert "station load ev_charger_60: A020 says status None, but it must be 'fixed'" in llm.replies[0]
 
 
 def test_the_station_loads_are_fixed_and_come_from_the_station_model():
-    """The stand-in adds nothing (SKILL.md v0.4.0): it compiles the station model, whose loads are status=fixed."""
+    """The stand-in adds nothing (SKILL.md v0.4.1): it compiles the station model prepare_station_model wrote,
+    whose loads are status=fixed."""
     run, _ = replay_run("dc600")
     assert not [c for c in run.tool_calls if c.name == "add_element"]
     compiles = [c.args["dss_file"] for c in run.tool_calls if c.name == "compile_opendss_file"]
-    assert compiles == [MODEL, run.result.run_facts.connection.station_master]
-    saved = json.loads((dump_folder("dc600") / "plan.json").read_text(encoding="utf-8"))
-    assert "New Load.ev_charger_60 phases=3 bus1=ev_bldg_60.1.2.3 kV=0.48 kW=600.0 pf=1.0 model=1 status=fixed" \
-        in saved["master_text"]
+    station_master = run.result.run_facts.connection.station_master
+    assert compiles == [MODEL, station_master]
+    text = Path(station_master).read_text(encoding="utf-8")
+    assert "New Load.ev_charger_60 phases=3 bus1=ev_bldg_60.1.2.3 kV=0.48 kW=600.0 pf=1.0 model=1 status=fixed" in text
     assert json.loads(raw("dc600", STATION["load"]))["payload"]["status"] == ["fixed"]
     step6 = S.skill_path.read_text(encoding="utf-8").split("### 6. Confirm the station's loads")[1].split("### 7.")[0]
     assert "status" in step6 and "fixed" in step6
@@ -965,11 +1006,11 @@ def test_station_reads_must_follow_the_last_edit():
                  fix=lambda d, e: {**d, "station": {**d["station"], "loads": [e[1]["id"]]}}, bad_times=1)
     run, log = replay_run("dc600", llm=llm, override={("edit_element", "with"): edited})
     msg = llm.replies[0]
-    assert "station.loads[0]: A019 was read before the last change to the station (A030)" in msg
-    assert "with_charger.solve: A020 came before the last change to the charger (A030)" in msg
-    # the second submission points to the new read-back (A031) but keeps the old solve: still rejected
+    assert "station.loads[0]: A020 was read before the last change to the station (A031)" in msg
+    assert "with_charger.solve: A021 came before the last change to the charger (A031)" in msg
+    # the second submission points to the new read-back (A032) but keeps the old solve: still rejected
     second = [d for k, d in log if k == "submit_invalid"][1]["errors"]
-    assert "with_charger.solve: A020 came before" in second and "station.loads" not in second
+    assert "with_charger.solve: A021 came before" in second and "station.loads" not in second
     assert run.result.status == "unexpected_error" and run.result.submission_attempts == 2
 
 
@@ -982,8 +1023,67 @@ def test_a_with_station_solve_on_another_model_is_rejected():
               ("solve_snapshot", {"max_control_iter": S.max_control_iter})]
     llm = Tamper(_set(["with_charger", "solve"], lambda d, e: e[2]["id"]), inject=inject, bad_times=1)
     replay_run("dc600", llm=llm, override={("edit_element", "unsolved"): edited})
-    assert ("with_charger.solve: A032 was solved on the model " in llm.replies[0]
+    assert ("with_charger.solve: A033 was solved on the model " in llm.replies[0]
             and "not the station model" in llm.replies[0]), llm.replies[0]
+
+
+class SkipsPrepare(ProcedureStandIn):
+    """Never calls prepare_station_model: it compiles the request's model where the station model should be, and
+    with `edit`, edits a load after that compile (so the solve is a 'with charger' one, on the wrong model)."""
+    def __init__(self, edit: bool):
+        super().__init__()
+        self.edit, self.replies = edit, []
+
+    def script(self, req):
+        inner = super().script(req)
+        call, skipped = next(inner), False
+        while True:
+            if call["name"] == "prepare_station_model":
+                res, skipped = {"body": f"Station model written by code: {MODEL}"}, True
+            else:
+                res = yield call
+                if call["name"] == "submit_result":
+                    self.replies.append(res["body"])
+                if skipped and self.edit and call["name"] == "compile_opendss_file":
+                    yield _call("edit_element", element_class="load", element_name="s1a", properties={"kW": 40})
+            try:
+                call = inner.send(res)
+            except StopIteration:
+                return
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_a_run_that_never_prepared_the_station_model_is_rejected(edit):
+    """Checks (d) and the station pointers (v0.4.1): without prepare_station_model there is no station model; the
+    'with charger' solve (edit) or the second baseline solve (no edit) is rejected and the LLM is told to call it."""
+    llm = SkipsPrepare(edit)
+    run, _ = replay_run("dc600", llm=llm,
+                        override={("edit_element", "unsolved"): json.dumps({"success": True, "payload": {"edited": True}})})
+    assert run.result.status != "ok" and not [c for c in run.tool_calls if c.name == "prepare_station_model"]
+    msg = llm.replies[0]
+    assert ("station: the station model was never prepared; after the baseline solve, call prepare_station_model and "
+            "compile the path it returns") in msg
+    assert ("with_charger.solve: the station model was never prepared; after the baseline solve, call "
+            "prepare_station_model, compile the path it returns") in msg if edit else \
+        "gave the state 'baseline, solved (solve #2, converged)', not 'with charger, solved'" in msg
+
+
+def test_prepare_station_model_through_the_runner(tmp_path):
+    """The tool is the LLM's call (counted, n = its place in the budget); its reads are code's (n=0, like the
+    preflight's), logged as prepare_tool; the first message carries the plan but not the path."""
+    llm = Recording()
+    run, log = replay_run("dc600", llm=llm, run_dir=tmp_path)
+    prep = [c for c in run.tool_calls if c.name == "prepare_station_model"]
+    assert [(c.n, c.ok, c.artifact) for c in prep] == [(16, True, None)]
+    reads = [c for c in run.tool_calls if c.note.startswith("prepare_station_model (call #16)")]
+    assert all(c.n == 0 and c.ok for c in reads) and [c.name for c in reads[:3]] == [
+        "get_regcontrols_records", "get_pd_elements_records", "get_transformers_records"]
+    assert [c.args["element_name"] for c in reads[3:]] == ["c83", "c88a", "c90b", "c92c"]
+    assert sum(1 for k, _ in log if k == "prepare_tool") == len(reads) == 7
+    assert [d["path"] for k, d in log if k == "station_model"] == [run.result.run_facts.connection.station_master]
+    assert not list((tmp_path / "artifacts").glob("*prepare_station_model*"))
+    first = next(m.content for m in llm.seen if isinstance(m, HumanMessage))
+    assert "__station_" not in first and "station_master" not in first and "prepare_station_model" in first
 
 
 def test_a_baseline_solved_on_another_model_is_rejected():
@@ -1035,13 +1135,15 @@ def test_a_v_rule_failure_after_extraction_is_unexpected_error_with_partial_resu
 
 
 def test_a_parse_error_in_extraction_is_unexpected_error_with_partial_results():
-    cap = json.loads(raw("dc600", BASE["caps"][0]))
+    """A with-charger capacitor reading that can't be parsed. (A bad baseline reading now stops earlier:
+    prepare_station_model reads the same states and returns a tool error.)"""
+    cap = json.loads(raw("dc600", WITH["caps"][0]))
     cap["payload"]["states"] = ["on"]
-    run, _ = replay_run("dc600", override={("get_element_data", "base"): json.dumps(cap)})
+    run, _ = replay_run("dc600", override={("get_element_data", "with"): json.dumps(cap)})
     r = run.result
     assert r.status == "unexpected_error" and r.failed_stage == "submission"
-    assert "baseline" in r.reason and "states" in r.reason
-    assert r.baseline is None and r.with_charger is not None   # what could be built is kept
+    assert "with_charger" in r.reason and "states" in r.reason
+    assert r.with_charger is None and r.baseline is not None   # what could be built is kept
     assert GridResult.model_validate_json(r.model_dump_json()) == r
 
 
