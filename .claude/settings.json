@@ -7,7 +7,15 @@
       "Bash(python -m agent3.testing.checklist --mode standin *)",
       "PowerShell(python -m agent3.testing.checklist --mode standin *)",
       "Bash(python -m agent3.run_case * --standin)",
-      "PowerShell(python -m agent3.run_case * --standin)"
+      "PowerShell(python -m agent3.run_case * --standin)",
+      "Bash(git diff *)",
+      "PowerShell(git diff *)",
+      "Bash(git status *)",
+      "PowerShell(git status *)",
+      "Bash(git log *)",
+      "PowerShell(git log *)",
+      "Bash(git show *)",
+      "PowerShell(git show *)"
     ],
     "ask": [
       "Bash(* --mode live*)",
@@ -22,7 +30,9 @@
       "Read(**/.env.*)",
       "Read(!**/.env.example)",
       "Edit(**/.env)",
-      "Edit(**/.env.*)"
+      "Edit(**/.env.*)",
+      "Bash(git *--output*)",
+      "PowerShell(git *--output*)"
     ]
   }
 }

@@ -64,7 +64,7 @@ When weighing verdict severity, apply it to new or made-worse violations. Pre-ex
 - **Choose the limiting factor (if one is needed) from the voltage results,** not from a line loading.
 - **Mention the heaviest thermal loading only as context** (a `context` or `caveat` point), never as a reason for the verdict.
 
-**Voltage levels.** Each voltage violation has a `level`, set by its bus's line-to-line kV. `service` is ANSI low voltage (up to 1 kV); its limits are ANSI C84.1 Range A at the service point. `primary` is medium voltage (above 1 kV, below 100 kV); its limits are the NY DPS interconnection criteria at primary nodes. (`unknown` means the bus's kV was missing; the same limits were applied.)
+**Voltage levels.** Each voltage violation has a `level`, set by its bus's line-to-line kV. `service` is ANSI low voltage (up to 1 kV); its limits are ANSI C84.1 Range A at the service point. `primary` is medium voltage (above 1 kV, below 100 kV); the same ANSI C84.1 Range A limits are applied there, as in the Sandia hosting-capacity study (Coogan, Reno and Grijalva), which counts any voltage outside Range A anywhere on the feeder as a violation. (`unknown` means the bus's kV was missing; the same limits were applied.)
 - When you describe voltage violations and the limiting factor, **say which level** they are at.
 - Use `relative_facts.violation_counts_by_level` for counts by level.
 - `voltage_not_assessed` in a snapshot lists node values at buses of 100 kV and above, outside a distribution study. It is **context only**: it is not in the comparison, and it never drives the verdict.

@@ -90,7 +90,7 @@ The general direction is adopted. The exact shape may change.
 - **A coded routing table** (22 rules at first; more since, e.g. Agent 6's) for every known outcome, with **a bounded LLM** consulted only when no rule matches; it picks from a fixed list (rerun, go back, stop). Details: Orchestrator contract §2.4–2.7. *(Updated 2026-11-15 with Taha's permission; rule count updated 2026-12-07 with Taha's permission.)*
 
 ### 3.9 Study setup for large feeders (decided 2026-11-16)
-- **Voltage levels,** from ANSI C84.1's system-voltage classes: **service** (≤ 1 kV line-to-line) is checked against ANSI Range A at the service point; **primary** (> 1 kV and < 100 kV) against the NY DPS interconnection criteria; **≥ 100 kV is not assessed**. Violations carry their level, and counts are reported per level.
+- **Voltage levels,** from ANSI C84.1's system-voltage classes: **service** (≤ 1 kV line-to-line) and **primary** (> 1 kV and < 100 kV) are both checked against the ANSI C84.1 Range A limits (0.95–1.05 pu), applied at every node as in the Sandia hosting-capacity study (SAND2013-7058C); **≥ 100 kV is not assessed**. Violations carry their level, and counts are reported per level.
 - **The station's loads use `status=fixed`,** so load scaling doesn't scale them. *(Updated 2026-12-06 with Taha's permission.)*
 - **Optional load levels** (`--load-levels standard`): the case is run as modelled, at 0.7 and at 0.4, each as its own child run; the results are combined. Agent 5's limitation statement names the load level.
 - **Control-iteration limit 100** (a placeholder; precedent: the IEEE 9500 master's `maxcontroliter=100`).

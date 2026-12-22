@@ -123,13 +123,13 @@ From the repository root with the project's `.venv` active, start the app, then 
 to start the app run 'python -m uvicorn back_end.main:app' in the terminal
 ```
 
-The form needs a **feeder folder** (uploaded; then choose its master `.dss` from the list), the bus (any name, e.g. `60` or `150r`), the station type, ports and kW per port, and under **More options** the simultaneity and the load levels (`standard` runs three studies). **Test mode** uses the free scripted stand-ins (like `--standin`); its results are labelled "Test mode: scripted results, not a real study". A real study calls the LLMs and costs money; the page shows the actual cost after each run (from `FLOW_LLM_PRICES`).
+The form needs a **feeder folder** (uploaded; then choose its master `.dss` from the list), the bus (any name, e.g. `60` or `150r`), the station type, ports and kW per port, and under **More options** the simultaneity and the load levels (the multiple load levels study, `standard` in the API and CLI, runs three studies). **Test mode** uses the free scripted stand-ins (like `--standin`); its results are labelled "Test mode: scripted results, not a real study". A real study calls the LLMs and costs money; the page shows the actual cost after each run (from `FLOW_LLM_PRICES`).
 
 `POST /api/evaluations/upload` is the form's route: multipart with `form` (the `EvaluationRequest` as JSON), `master`, `paths` and `files`. It saves the folder in `runs/<run_id>/feeder/` and runs on the chosen master, so the runs folder must be inside `FLOW_ALLOWED_ROOTS` (checked before saving; an unusable upload answers 400). Otherwise it answers like the JSON route.
 
 `POST /api/evaluations` (add `?standin=true` for test mode) takes the form (`EvaluationRequest`) and answers when the run has finished. The answer holds each run's `FinalOutput` unchanged, its steps with token use and cost, and its run folder: one run, or one per load level with the summary line and the total cost.
 - Invalid forms answer 422 before anything runs. A run that stops normally (e.g. `phase_mismatch`) answers 200 with its stop reason. An error during the run answers 500 with its message, run ID and run folder.
-- A real study takes minutes (standard load levels: three studies in a row, in one request). Neither the server nor the page sets a time limit. If the connection drops anyway, the run carries on on the server: the console shows each run ID when it starts, and the results are saved under `runs/`.
+- A real study takes minutes (a multiple load levels study: three studies in a row, in one request). Neither the server nor the page sets a time limit. If the connection drops anyway, the run carries on on the server: the console shows each run ID when it starts, and the results are saved under `runs/`.
 - Each evaluation runs on its own thread with its own event loop, so it also works under `--reload` on Windows (where uvicorn's loop can't start the PowerMCP subprocess).
 
 ## Regenerating the answer key

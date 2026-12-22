@@ -175,8 +175,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--kw-per-port", type=float)
     ap.add_argument("--simultaneity", type=float, help="0 < x <= 1 (default 1.0, the worst case)")
     ap.add_argument("--load-levels", choices=["as_modelled", "standard"],
-                    help="as_modelled (default): one study at the model's own load level; standard: also with the "
-                         "model's loads scaled by 0.7 and 0.4 (three complete runs)")
+                    help="as_modelled (default): one study at the model's own load level; standard: a multiple load "
+                         "levels study, also with the model's loads scaled by 0.7 and 0.4 (three complete runs)")
     ap.add_argument("--run-id", help="use this run ID (default: a new one)")
     ap.add_argument("--standin", action="store_true", help="free: scripted stand-ins, no LLM call")
     return ap.parse_args(argv)

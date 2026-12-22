@@ -2,7 +2,7 @@
 
 2026-11-08 · Taha Riyaan (with John Lopes) · contract v0.1.0 (built and live-tested 2026-11-09; build notes in section 15) · changes 2026-11-16 in section 16 (C04 range, C09) · **changes 2026-11-30 in section 17 (v0.2.0: the building bus in C04 and C10; the connection in the review)** · 2026-12-16: fixtures after Agent 3 v0.4.1, section 18
 
-This contract defines what Agent 4 receives, what it checks and what it returns, so it can be built without knowing how Agent 3 works inside. System-wide rules are in `claude/EV_Siting_Design_Decisions.md` (protected, authoritative). Agent 3's output is described in `claude/Agent3_Grid_Agent_Record.md`.
+This contract defines what Agent 4 receives, what it checks and what it returns, so it can be built without knowing how Agent 3 works inside. System-wide rules are in `claude/EV_Siting_Design_Decisions.md` (protected, authoritative). Agent 3's output is described in `claude/agent_contracts/agent3_grid_agent.md`; its history is in `claude/Agent3_Grid_Agent_Record.md`.
 
 **Built after Agent 3 v0.2.0.** It relies on Agent 3's v0.2.0 changes (Agent 3 record, section 12): full violation lists in each snapshot, the comparison computed by code, and the internal-consistency validators moved into Agent 3.
 
@@ -15,7 +15,7 @@ This contract defines what Agent 4 receives, what it checks and what it returns,
 - **Does:** decides whether Agent 3's numbers are **believable** (physically and electrically plausible) before anyone interprets them.
 - **Doesn't:**
   - judge the site (that's Agent 5)
-  - rerun anything
+  - reroute anything (the Orchestrator decides)
   - re-check what Agent 3's validators already guarantee (section 5)
 - **Two layers:** code checks first, then one LLM review.
 
@@ -186,7 +186,7 @@ Each check gives one of:
 ## 11. Tracing
 
 - **The run folder:** `runs/<run_id>/agent4/transcript.jsonl`, holding the LLM prompt and reply plus the Layer 1 results. This matches Agent 3 (`runs/<run_id>/agent3/transcript.jsonl`).
-- **If the check is rerun:** it writes to `attempt_N/`, so nothing is overwritten.
+- **After a reroute to Agent 4:** it writes to `attempt_N/`, so nothing is overwritten.
 
 ## 12. Testing plan
 
@@ -209,9 +209,9 @@ Each check gives one of:
     - it has two exceptions: exponential loads with an exponent above 2, and the charger itself dropping below 0.95 pu
   - **Possibly simpler:** compare the charger's actual drawn kW with the requested kW, *if* a PowerMCP tool returns a load's power (not yet checked).
   - **Context, not used as a check:** extra losses from extra load run at about twice the average resistive loss rate, because losses grow with current squared (RAP). It's an estimate, not a bound.
-- **Rerunning on `implausible`.** Instead of only flagging, the Orchestrator could rerun Agent 3 once. The solver is deterministic, so identical numbers would rule out a copying slip. A rerun costs about $0.4–0.5 since Agent 3 v0.3 (measured; it was about $3 before).
+- **Rerouting on `implausible`.** Instead of only flagging, the Orchestrator could reroute to Agent 3 once. The solver is deterministic, so identical numbers would rule out a copying slip. A reroute to Agent 3 costs about $0.4–0.5 since Agent 3 v0.3 (measured; it was about $3 before).
 - **Which missing values are acceptable.** Once the Interpreter's rubric shows which values the verdict needs, decide which missing ones should warn or block.
-- **The rerun limits after `blocked`:** part of the Orchestrator's contract.
+- **The reroute limits after `blocked`:** part of the Orchestrator's contract.
 
 ## 14. Sources
 

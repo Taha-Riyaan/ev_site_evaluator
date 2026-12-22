@@ -40,7 +40,7 @@ This contract defines what Agent 6 receives, what it may change and what it retu
 | `grid_result` | Agent 3's `GridResult` | yes | The data the text is checked against | — |
 | `check_result` | Agent 4's `CheckResult` | yes | Agent 4's warnings, which the response must mention (R-C1) | — |
 | `station_profile` | `StationProfile` | yes | The station studied | DC fast, 4 × 150 kW, simultaneity 1.0 → 600 kW |
-| `review_pass` | 1 or 2 | yes | 1 on the first review; 2 when reviewing Agent 5's rerun after a major issue. **On pass 2, outcome C reroutes nothing** (section 5) | `1` |
+| `review_pass` | 1 or 2 | yes | 1 on the first review; 2 when reviewing Agent 5's reply after the review-driven reroute. **On pass 2, outcome C reroutes nothing** (section 5) | `1` |
 | `llm_model` | text | no | A model override for this call. Without it, `AGENT6_LLM_MODEL` is used, then `FLOW_LLM_MODEL` | `anthropic:claude-sonnet-5-5` |
 
 **Built by code before the LLM call:** `RelativeFacts` (`build_relative_facts` in `rubric.py`, the same object Agent 5 receives) and the `RequiredStatement` list with each statement's `must_cover` items (from `rubric.py`). Agent 6 reads Agent 5's rule results from `interpretation.rules_applied`; it doesn't re-check them.
@@ -111,7 +111,7 @@ C is for real failures only. If Agent 5 is working as designed, C should be rare
 |---|---|---|
 | **B: approved** (default) | The response is clear and correct | The response goes to the user unchanged |
 | **A: edited** | One or more problems from 4.2 | Agent 6 changes only the parts with problems (section 6). The edited response goes to the user |
-| **C: major issue** | A problem from 4.4 | **Pass 1:** returned to the Orchestrator with a reason. The Orchestrator reruns Agent 5 once, with the reason as guidance, then Agent 6 reviews the new reply (pass 2). **Pass 2:** no rerun. The reply goes to the user with the notice `review_flagged_issue` (section 10) |
+| **C: major issue** | A problem from 4.4 | **Pass 1:** returned to the Orchestrator with a reason. The Orchestrator reroutes to Agent 5 once, with the reason as guidance, then Agent 6 reviews the new reply (pass 2). **Pass 2:** no reroute. The reply goes to the user with the notice `review_flagged_issue` (section 10) |
 
 - **On pass 2, A and B work as on pass 1.**
 - **A and C don't combine:** a C carries no edits. On pass 2, a C reply goes out as Agent 5 wrote it, with the notice.
@@ -170,7 +170,7 @@ No new review checks: Agent 6's judgement is the LLM's. These only keep the outp
 3. **The edited response passes Agent 5's checks 1–10** (`agent5/checks.py`), run unchanged on the edited copy. In practice this catches a required statement emptied or dropped, an emptied summary, or a removal that leaves no point (check 6) or no RELATIVE point (check 9).
 
 **If all attempts fail:**
-- **Pass 1:** the Orchestrator reruns Agent 5 once, as for **C**, with a code-template note: "Agent 6 could not produce a valid review of this response; write it again, clearly and checked against the data." Unlike C, no review found an issue, so if that rerun fails, or a limit is already used, the notice is `review_unavailable`, not `review_flagged_issue` (section 10).
+- **Pass 1:** the Orchestrator reroutes to Agent 5 once, as for **C**, with a code-template note: "Agent 6 could not produce a valid review of this response; write it again, clearly and checked against the data." Unlike C, no review found an issue, so if that reroute fails, or a limit is already used, the notice is `review_unavailable`, not `review_flagged_issue` (section 10).
 - **Pass 2:** the reply goes to the user as Agent 5 wrote it, with the notice `review_unavailable`.
 - **The same applies when every attempt failed because of the service** (API, rate limit, network) *(confirmed by Taha, 2026-12-07)*.
 
@@ -205,19 +205,19 @@ No new review checks: Agent 6's judgement is the LLM's. These only keep the outp
 | Agent 6 `failed`, **pass 1** | Back to Agent 5 once, with the template note in section 8, then Agent 6, pass 2 (`R-A6-FAILED-PASS1`). Past a limit: the pass-1 response + `review_unavailable` |
 | Agent 6 `major_issue`, **pass 2** | The final output with Agent 5's reply and the notice `review_flagged_issue` (`R-A6-ISSUE-PASS2`) |
 | Agent 6 `failed`, **pass 2** | The final output with Agent 5's reply and the notice `review_unavailable` (`R-A6-FAILED-PASS2`) |
-| The review-driven Agent 5 rerun fails, after a **major issue** | The pass-1 response + `review_flagged_issue`. No escalation, no further reruns (`R-A5-REVIEW-RERUN-FAILED`) |
-| The review-driven Agent 5 rerun fails, after a **failed review** | The pass-1 response + `review_unavailable` (`R-A5-REVIEW-RERUN-FAILED-NO-REVIEW`) |
+| The review-driven reroute to Agent 5 fails, after a **major issue** | The pass-1 response + `review_flagged_issue`. No escalation, no further reroutes (`R-A5-REVIEW-RERUN-FAILED`) |
+| The review-driven reroute to Agent 5 fails, after a **failed review** | The pass-1 response + `review_unavailable` (`R-A5-REVIEW-RERUN-FAILED-NO-REVIEW`) |
 
 - **`review_flagged_issue` only follows a real major issue;** a failed review always gives `review_unavailable` *(Taha, 2026-12-07)*.
-- **Limit:** **one review-driven Agent 5 rerun per run.** It is a move back to Agent 5, so it counts against the existing Agent 5 rerun limit (2) and the total reroutes (3) (§2.6). Worst case: Agent 5 twice and Agent 6 twice, each with its own attempts.
+- **Limit:** **one review-driven reroute to Agent 5 per run.** It counts against the existing limit on reroutes to Agent 5 (2) and the total reroutes (3) (§2.6). Worst case: Agent 5 twice and Agent 6 twice, each with its own attempts.
 - **Past a limit, the run delivers instead of stopping:** if the Agent 5 limit or the total is already used, the pass-1 response goes to the user with its notice. The routing rule's new field **`on_limit_notice`** says which notice; another new field, **`notice`**, is the notice a rule adds when it ends the run.
 - **The number check on the major issue's reason** (§2.7, guardrail 2), against Agent 5's whole input including `RelativeFacts`:
   - a number passes if it equals a data value or its magnitude (sign dropped), exactly or rounded to the digits shown;
   - digits inside identifiers don't count: agent names ("Agent 4"), rule and check IDs (V-A1, C04, Q2), and element or node names in the input;
-  - a reason with any other number is dropped, and Agent 5 reruns without guidance (the route says so);
+  - a reason with any other number is dropped, and the reroute to Agent 5 goes ahead without guidance (the route says so);
   - the template note for a failed review isn't checked (its "Agent 6" would read as an invented 6), as for the Orchestrator's own templates.
-- **If the review-driven Agent 5 rerun fails** (all its attempts): the pass-1 response goes to the user with the notice above. No escalation, no further reruns *(Taha, 2026-12-07)*. Nothing in the output says which review it came from.
-- **Clearing** (§2.8): rerunning Agent 5 clears the `review` slot. The pass-1 response is kept in `RunState.flagged_interpretation`, outside the cleared slots; the pass-1 review stays on disk.
+- **If the review-driven reroute to Agent 5 fails** (all its attempts): the pass-1 response goes to the user with the notice above. No escalation, no further reroutes *(Taha, 2026-12-07)*. Nothing in the output says which review it came from.
+- **Clearing** (§2.8): the reroute to Agent 5 clears the `review` slot. The pass-1 response is kept in `RunState.flagged_interpretation`, outside the cleared slots; the pass-1 review stays on disk.
 - **New `RunState` fields:** `review_pass` (1 or 2), `flagged_interpretation`, `review_notice`.
 - **`FinalOutput`** (§4.6):
   - `interpretation` is the **delivered** response: Agent 6's approved or edited one, the flagged pass-1 response, or Agent 5's reply with a notice. **Code rounds the numbers in its sentences** (`agent1/rounding.py`, Orchestrator §4.6).
@@ -242,7 +242,7 @@ No new review checks: Agent 6's judgement is the LLM's. These only keep the outp
 - **Readability:** a response listing 139 new undervoltages, 188 made worse and 21 new thermal violations should give the counts and the worst cases plainly. A response that walks through long lists of elements is a `clarity` edit (A).
 
 **Major issue (illustrative, not from a real run)**
-- A RELATIVE summary for a bad verdict that argues from the unchanged baseline violations and never mentions the new ones → **C** on pass 1; Agent 5 reruns with the reason as guidance.
+- A RELATIVE summary for a bad verdict that argues from the unchanged baseline violations and never mentions the new ones → **C** on pass 1; the Orchestrator reroutes to Agent 5 with the reason as guidance.
 
 ## 12. Tracing
 
@@ -256,9 +256,9 @@ No new review checks: Agent 6's judgement is the LLM's. These only keep the outp
   - approve (B); edit for clarity (A); edit for a factual slip (A)
   - an edit to a locked or unknown field → rejected, then fixed
   - an edit that empties a required statement → rejected by Agent 5's check 5, then fixed
-  - `major_issue` on pass 1 → Agent 5 rerun with guidance → pass 2 approves
+  - `major_issue` on pass 1 → reroute to Agent 5 with guidance → pass 2 approves
   - `major_issue` on pass 2 → notice `review_flagged_issue`
-  - all attempts fail, on pass 1 (→ Agent 5 rerun) and on pass 2 (→ `review_unavailable`); service failures
+  - all attempts fail, on pass 1 (→ reroute to Agent 5) and on pass 2 (→ `review_unavailable`); service failures
 - **The Orchestrator:** every new route in section 10 through the graph with stand-ins; the limit; clearing; the notices; `not_reviewed` gone.
 - **Live (cents):** `python -m agent1.recheck` runs Agent 6 (pass 1) after Agents 4–5 on a saved run's `GridResult`. Run on `ok_600`, `ok_2400` and the 8500 as-modelled run (section 16).
 - **Cost (measured):** Agent 6 costs about $0.04–0.06 per call on the 123-bus and $0.14–0.16 on the 8500, about the same as Agent 5. It rises a little with the number of edits, since each edit restates the whole field. On the 8500, passing counts plus worst-10 tables instead of full violation lists (overview §7.3) would lower it, as for Agents 4 and 5.
@@ -269,19 +269,19 @@ No new review checks: Agent 6's judgement is the LLM's. These only keep the outp
 - service failures are handled like other failures (section 8)
 - a clearly incorrect point is removed (4.2, item 5); moving a point between sections is allowed
 - the notice wording (section 10)
-- if the review-driven Agent 5 rerun fails, the first-reviewed response goes out with `review_flagged_issue` (section 10)
+- if the review-driven reroute to Agent 5 fails, the first-reviewed response goes out with `review_flagged_issue` (section 10)
 - internal rule and check IDs are removed from the text, keeping what they say (4.2, item 3), **including in R-C1, as an exception for Agent 6;** Agent 5's R-C1 now lists warnings in plain words (Agent 5 contract §20)
 - **Done 2026-12-07: Agent 5 prompt v0.4.0** (Agent 5 contract §20): the reader standard, no internal IDs, approximate figures beside exact values
 
 **Decided at build time and after the live rechecks (Taha, 2026-12-07):**
 - `Edit.new_value` is text for every field; code checks it against the field (sections 7, 8)
 - the pass-1 response is kept in `RunState.flagged_interpretation`; new state fields `review_pass` and `review_notice` (section 10)
-- `review_flagged_issue` only follows a real major issue; a failed review gives `review_unavailable`, also when the rerun fails or a limit is used (section 10)
+- `review_flagged_issue` only follows a real major issue; a failed review gives `review_unavailable`, also when the reroute fails or a limit is used (section 10)
 - past a limit the run delivers with a notice instead of stopping (`on_limit_notice`, section 10)
 - the reason's number check: rounded values and magnitudes pass; identifier digits don't count; the template note isn't checked (section 10)
 - numbers in the delivered response's sentences are rounded by code, not by Agent 6 (4.3)
 - the prompt rules added after the live rechecks (4.2, 4.3): F-A5 points always RELATIVE, calculated numbers replaced, internal-steps wording rewritten or removed, no wording that clashes with the verdict, drops written as positive amounts, reasons for the verdict and confidence match `rules_applied`, reference tiers kept, coarse rounding of a data value is fine, internal-steps-only points removed as clarity
-- the recheck runs Agent 6 as a first review only (no review-driven rerun)
+- the recheck runs Agent 6 as a first review only (no review-driven reroute)
 
 **Still open:**
 1. **Input size on the 8500:** Agent 6 gets the same data as Agent 5 for now.
@@ -303,7 +303,7 @@ No new review checks: Agent 6's judgement is the LLM's. These only keep the outp
   - the code checks are in `agent6/checks.py`;
   - the stand-in is `ScriptedResponseReviewer` (`ScriptedReviewer` is Agent 4's);
   - Agent 6 imports a few helpers from `agent5/runner.py` without changing Agent 5;
-  - the review-driven rerun is a move back to Agent 5, counted like any other.
+  - the review-driven reroute to Agent 5 is counted like any other.
 - **Transcript** (`agent6/transcript.jsonl`; pass 2 in `agent6/attempt_2/`): the request, Agent 5's original response, the rule evaluation, `RelativeFacts`, every prompt, reply and check result, the edits (field, kind, reason, old and new value) and the result.
 - **The recheck** (`python -m agent1.recheck`) runs Agent 6 as a first review after Agents 4 and 5. It prints each edit (field, kind, reason, old → new), any issue, the numbers code rounded in the final response, and any sentence number not found in the data (even rounded, or with its sign dropped).
 - **Tests:** 835 offline tests pass. Ten planted problems that Agent 5's checks accept and one edit fixes:
@@ -325,3 +325,20 @@ No new review checks: Agent 6's judgement is the LLM's. These only keep the outp
 | Full run, bus 60, 600 kW DC fast (`20261207T130401Z_364161`) | edited | 4: a calculated "8 thermal violations"; "thermal rows"; a wrong "not caused by the site"; a wrong confidence reason | $0.06 | $0.27 |
 | Recheck `ok_2400` (3rd; Agent 5 prompt v0.4.0) | approved | — | $0.05 | $0.14 |
 | Recheck 8500 (5th; Agent 5 prompt v0.4.0) | approved | — | $0.14 | $0.43 |
+
+**Live full runs after Agent 5 prompt v0.4.0** (2026-12-07 to 2026-12-18, Claude Sonnet 5.5; from each run's `history.json` and Agent 6 transcript):
+
+| Run | Agent 6 | Edits |
+|---|---|---|
+| `20261207T140310Z_6f9fec` | edited | 1: a calculated "59 line thermal violations" (52 made worse + 7 unchanged), replaced with the counts |
+| `20261212T235340Z_2bdef5` | edited | 1: the same calculated 59, and wording that hid that all 14 overvoltages were new |
+| `20261215T012748Z_3486f5` | edited | 1: the same calculated 59 |
+| `20261216T233421Z_959567` | approved | — |
+| `20261217T182814Z_911fd9` | approved | — |
+| `20261218T225410Z_139ad7` | approved | — |
+| `20261218T230755Z_2f8d1f_L040` (load level 0.4) | approved | — |
+| `20261218T230755Z_2f8d1f_L070` (load level 0.7) | edited | 1: voltage drops written as negative numbers in R-C1 |
+| `20261218T230755Z_2f8d1f_L100` (as modelled) | edited | 1: said all baseline violations stayed, but the 5 baseline overvoltages were resolved |
+
+- **Before v0.4.0:** 7 of 8 live reviews edited, 2–4 edits each. **After:** 6 of 11 approved (the 2 rechecks above and 4 full runs); the other 5 needed one edit each.
+- **The calculated-count slip recurs** (three runs wrote 59 for 52 + 7); Agent 6 caught it every time.

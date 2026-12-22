@@ -97,6 +97,22 @@ def delivered_answer(state: RunState) -> Optional[InterpretationResult]:
     return state.interpretation
 
 
+def route_llm_actions(ran: str) -> list[str]:
+    """The moves the bounded LLM may pick after `ran` (§2.7): rerun it, go back to an earlier agent, or stop."""
+    earlier = AGENT_ORDER[:AGENT_ORDER.index(ran)] if ran in AGENT_ORDER else ()
+    return ([f"rerun_{ran}"] if ran in AGENT_ORDER else []) + [f"back_to_{a}" for a in earlier] + ["stop"]
+
+
+def route_llm_next_nodes() -> set[str]:
+    """Every node route_llm can send the run to: the agent named in any allowed move, or finish (a stop or a limit)."""
+    out = {"finish"}
+    for ran in ("orchestrator", *AGENT_ORDER):
+        for action in route_llm_actions(ran):
+            if action != "stop":
+                out.add(action.rsplit("_", 1)[1])     # "back_to_agent3" -> "agent3", as route_llm itself parses it
+    return out
+
+
 class Nodes:
     def __init__(self, settings: Agent1Settings, agents: Agents):
         self.settings = settings
@@ -278,6 +294,10 @@ class Nodes:
 
     # ------------------------------------------------------------------ the Agent 5 escalation ladder (§2.5)
 
+    # Every node escalate() can send the run to; graph.py reads this. Keep it in step with the branches below:
+    # a move missing here stops the run with an error.
+    ESCALATE_NEXT = ("agent5", "route_llm", "finish")
+
     async def escalate(self, state: RunState) -> dict:
         """service -> wait and rerun; output -> rerun with guidance and/or the escalation model; once the
         Agent 5 rerun limit is reached -> the rule-assigned verdict if a violation rule fired, else stop."""
@@ -326,8 +346,7 @@ class Nodes:
         started = _now()
         pending = state.pending_choice
         ran = pending.agent
-        earlier = AGENT_ORDER[:AGENT_ORDER.index(ran)] if ran in AGENT_ORDER else ()
-        allowed = ([f"rerun_{ran}"] if ran in AGENT_ORDER else []) + [f"back_to_{a}" for a in earlier] + ["stop"]
+        allowed = route_llm_actions(ran)
         schema = choice_schema(allowed)
         question = RouteQuestion(agent=ran, outcome=pending.outcome, detail=pending.detail, allowed_actions=allowed,
                                  history=[f"{e.step}. {e.agent} (attempt {e.attempt}): {e.outcome}; {e.route}"
