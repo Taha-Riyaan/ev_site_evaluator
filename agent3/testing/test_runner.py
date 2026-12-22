@@ -146,10 +146,10 @@ def _transcript_kinds(run) -> list[str]:
     (dict(bus="999"), "bus_not_found", "bus '999' not found among 132 buses", PREFLIGHT_TOOLS),
     (dict(bus="26"), "phase_mismatch", "bus '26' has nodes [1, 3]; a three-phase site needs 1, 2, 3", PLAN_TOOLS),
     (dict(bus="610"), "bus_level_not_supported", "bus '610' is a low-voltage bus (0.48 kV line-to-line): a DC fast "
-     "station needs a feeder bus (above 1 kV and up to 33 kV), where a new transformer is added", PLAN_TOOLS),
+     "station needs a feeder bus (above 1 kV and up to 27 kV), where a new transformer is added", PLAN_TOOLS),
     (dict(bus="60", kw=3000.0, ports=20), "station_too_large", "the station's full load is 3000.0 kW (20 x 150.0 kW), "
-     "above the largest standard pad-mounted transformer at 480 V (2500 kVA, Con Edison EO-6229 (Rev 8, 2023) "
-     "§4.8.6.1 standard pad-mounted sizes): the station is too large for a single transformer", PLAN_TOOLS),
+     "above the largest pad-mounted transformer size listed at 480 V (2500 kVA, Con Edison EO-6229 (Rev 8, 2023) "
+     "§4.8.6.1 standard pad-mounted sizes): the station is outside what this tool models", PLAN_TOOLS),
 ])
 def test_bus_preflight_stops_before_any_llm_call(request_args, status, reason, tools):
     llm = NeverSubmits()

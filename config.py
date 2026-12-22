@@ -60,7 +60,11 @@ class FlowSettings(BaseSettings):
         description="JSON list of folders the server may read. Passed as POWERIO_MCP_ALLOWED_ROOTS.",
     )
 
-    # --- Study limits used to build requests (ANSI C84.1 Range A; normal rating) ---
+    # --- Study limits used to build requests ---
+    # Voltage: ANSI C84.1 Range A, 114-126 V on a 120 V base (quoted in USDA RUS Bulletin 1724D-113).
+    # Applying that band at every node on the feeder (primary nodes included), and the thermal limit of 100% of the
+    # normal rating: K. Coogan, M. J. Reno and S. Grijalva, "Locational Dependence of PV Hosting Capacity Correlated
+    # with Feeder Load," Sandia report SAND2013-7058C, https://www.osti.gov/servlets/purl/1107705
     v_min_pu: float = 0.95
     v_max_pu: float = 1.05
     thermal_limit_pct: float = 100.0

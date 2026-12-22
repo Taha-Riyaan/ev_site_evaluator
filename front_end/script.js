@@ -81,6 +81,33 @@ function uploadFrom(data) {
 
 // ---------------------------------------------------------------- one run's result
 
+// The points under a verdict, grouped by kind, in this order.
+const POINT_GROUPS = [["reason", "Reasons"], ["risk", "Risks"], ["caveat", "Caveats"], ["context", "Context"]];
+
+// Rounded as in the sentences (agent1/rounding.py): voltages to 4 decimals, loading to 1.
+function limitingValue(lf) {
+  if (lf.kind === "thermal") return `${Number(lf.value.toFixed(1))}%`;
+  return `${Number(lf.value.toFixed(4))}${lf.kind === "other" ? "" : " pu"}`;
+}
+
+function listSection(title, texts) {
+  return texts.length ? [el("h4", null, title), el("ul", "points", ...texts.map((t) => el("li", null, t)))] : [];
+}
+
+// What is behind the verdict: main cause, points, statements and rules. A section with nothing in it is left out.
+function detailSections(ir) {
+  const lf = ir.limiting_factor;
+  return [
+    ...(lf ? [el("h4", null, "Main cause"),
+      el("p", null, `${lf.element} (${lf.kind}, ${limitingValue(lf)}): ${lf.description}`)] : []),
+    ...POINT_GROUPS.flatMap(([kind, title]) => listSection(title,
+      ir.points.filter((p) => p.kind === kind).map((p) => p.text))),
+    ...listSection("Assumptions and warnings", ir.required_statements.map((s) => s.text)),
+    ir.rules_applied.length ? el("p", "muted rules", "Rules applied: "
+      + ir.rules_applied.map((r) => `${r.rule_id} rules out ${r.rules_out.join("/")}`).join("; ")) : null,
+  ];
+}
+
 function verdictBlock(fo) {
   if (fo.verdict_source === "agent5") {
     const ir = fo.interpretation;
@@ -89,7 +116,8 @@ function verdictBlock(fo) {
       el("p", "muted", "OVERALL"),
       el("p", null, ir.summary),
       ir.relative_summary ? el("p", "muted", "RELATIVE") : null,
-      ir.relative_summary ? el("p", null, ir.relative_summary) : null);
+      ir.relative_summary ? el("p", null, ir.relative_summary) : null,
+      ...detailSections(ir));
   }
   if (fo.verdict_source === "rule_assigned") {
     return el("div", "verdict",

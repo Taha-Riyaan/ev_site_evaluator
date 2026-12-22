@@ -90,7 +90,7 @@ The general direction is adopted. The exact shape may change.
 - **A coded routing table** (22 rules at first; more since, e.g. Agent 6's) for every known outcome, with **a bounded LLM** consulted only when no rule matches; it picks from a fixed list (rerun, go back, stop). Details: Orchestrator contract §2.4–2.7. *(Updated 2026-11-15 with Taha's permission; rule count updated 2026-12-07 with Taha's permission.)*
 
 ### 3.9 Study setup for large feeders (decided 2026-11-16)
-- **Voltage levels,** from ANSI C84.1's system-voltage classes: **service** (≤ 1 kV line-to-line) is checked against ANSI Range A at the service point; **primary** (> 1 kV and < 100 kV) against the NY DPS interconnection criteria; **≥ 100 kV is not assessed**. Violations carry their level, and counts are reported per level.
+- **Voltage levels,** from ANSI C84.1's system-voltage classes: **service** (≤ 1 kV line-to-line) and **primary** (> 1 kV and < 100 kV) are both checked against the ANSI C84.1 Range A limits (0.95–1.05 pu), applied at every node as in the Sandia hosting-capacity study (SAND2013-7058C); **≥ 100 kV is not assessed**. Violations carry their level, and counts are reported per level.
 - **The station's loads use `status=fixed`,** so load scaling doesn't scale them. *(Updated 2026-12-06 with Taha's permission.)*
 - **Optional load levels** (`--load-levels standard`): the case is run as modelled, at 0.7 and at 0.4, each as its own child run; the results are combined. Agent 5's limitation statement names the load level.
 - **Control-iteration limit 100** (a placeholder; precedent: the IEEE 9500 master's `maxcontroliter=100`).
@@ -107,9 +107,9 @@ The general direction is adopted. The exact shape may change.
   New transformers are the smallest standard size ≥ the full station load (Con Edison EO-6229 §4.8.6.1; US DOE 10 CFR 431.196), with 5.75% impedance (EO-5015 Appendix D).
 - **Loads:** DC fast is one three-phase load. Business Level 2 is one single-phase load per wire pair, with ports rotating A-B, B-C, C-A (utilities require load to be balanced across phases). Simultaneity is applied per port.
 - **Code plans the connection and makes every stop,** in Agent 3's preflight, before any LLM call:
-  - `bus_level_not_supported`: bus above 33 kV (Con Edison's EV service tops out at 33 kV), DC fast on a low-voltage bus, or a Level 2 step-down above 600 V;
+  - `bus_level_not_supported`: bus above 27 kV (the highest primary rating of Con Edison's pad-mounted transformers, EO-6229 §3.2), DC fast on a low-voltage bus, or a Level 2 step-down above 600 V; *(limit changed from 33 kV 2026-12-21 with Taha's permission)*
   - `multiple_service_transformers`: several suitable transformers (the user is asked to pick the building bus);
-  - `station_too_large`: above the largest standard size.
+  - `station_too_large`: above the largest listed size (this tool's modelling limit, not a utility maximum). *(Updated 2026-12-21 with Taha's permission.)*
 - **Two-file study:** the baseline solves the feeder's own model; the with-station run compiles a code-written station model (relative Redirect, the baseline's settled control states (regulator taps, capacitor states), the station's elements, `MakeBusList`, `SetkVBase`). The LLM no longer adds elements. Reason: PowerMCP can't set a new bus's voltage base, so a bus added with `add_element` reports volts as if they were per unit. **Since v0.4.1 (Option B, decided 2026-12-14):** code writes the station model after the baseline solve, so the with-station solve starts from where the baseline settled, as on a running grid. On the 8500, violation counts can change by one or two regulator tap steps, so the verdict is what to trust, not the exact count. Details: `agent3_record.md` §18. *(Updated 2026-12-16 with Taha's permission.)*
 - **Generated model files** (station models, load-level masters) go in a `_derived` folder next to each feeder's master, reached by relative Redirects. `FLOW_DERIVED_MODELS_DIR` was removed. The feeder's own files are never changed.
 - **Level 2 power warning:** above 16.64 kW per port (80 A × 208 V), the run continues with a notice.

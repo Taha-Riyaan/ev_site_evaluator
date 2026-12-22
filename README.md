@@ -1,139 +1,266 @@
-# EV site evaluator
+# EV Site Evaluator
 
-An agentic tool that evaluates one EV charging site: it checks whether the local distribution grid can take the charger and explains the result. Built on PowerAgent; grid studies go through PowerMCP's OpenDSS tools. Six agents, orchestrated by LangGraph (see `.claude/CLAUDE.md` and `docs/design_decisions.md`).
+EV Site Evaluator checks whether a local distribution grid can take a new EV charging station at a given location, and explains the answer in plain language.
 
-**Built so far:**
-- **Agent 3 (Grid Agent), procedure v0.4.0.** Code first checks the bus and builds the connection plan (how the station connects: directly, through an existing transformer or through a new one) in the run's PowerMCP session, before any LLM call; then an LLM-led agent runs a baseline-versus-station study on an OpenDSS feeder through PowerMCP and returns a validated `GridResult`; code computes the comparison. The design and every decision are recorded in `docs/agent3_record.md`.
-- **Agent 4 (Result Checker), v0.1.0.** Code checks plus one LLM review of whether Agent 3's numbers are believable; returns a `CheckResult` (`docs/agent_contracts/agent4_result_checker.md`). Tested offline.
-- **Agent 5 (Interpreter), v0.1.0.** Code rules out verdicts the rubric forbids; the LLM picks the verdict and confidence and explains them; code checks every answer. Returns an `InterpretationResult` (`docs/agent_contracts/agent5_interpreter.md`). Tested offline.
-- **Agent 6 (Reviewer), v0.1.0.** One LLM review of Agent 5's response for its reader: it approves it (the default), edits named editable fields (code applies the edits to a copy and re-runs Agent 5's checks on it), or reports a major issue, which reruns Agent 5 once. Returns a `ReviewResult` (`docs/agent_contracts/agent6_reviewer.md`). Tested offline.
-- **Orchestrator (Agent 1).** Intake (the form takes the bus and, optionally, the feeder; there is no separate site resolver), the routing table, limits, history and cost, the final output and the Agent 5 escalation and the Reviewer's routes, wired into a LangGraph graph with SQLite checkpointing (`docs/agent_contracts/agent1_orchestrator.md`). Tested offline with stand-in agents; run it with `python -m agent1.run` (below).
+You give it a grid model (an OpenDSS feeder), the bus to connect to, and the station's size. It runs a power-flow study with and without the station, checks the results, and returns a verdict (**good**, **marginal** or **bad**) with a confidence level, the reasons behind it and the assumptions it rests on.
 
-## Files
-| File | What it is |
-|---|---|
-| `config.py` | Shared settings (`FLOW_` prefix) and `.env` loading. Nothing machine-specific is hard-coded |
-| `derived_models.py` | Where generated model files go: a `_derived` folder next to each feeder's master, reached by relative Redirects |
-| `mcp_stdio_filter.py` | Keeps OpenDSS's plain-text prints off the MCP channel (they crash the client otherwise) |
-| `station.py` | The shared `StationProfile` (used by Agents 4, 5 and 6 and the Orchestrator); `total_kw` and `phases` are derived |
-| `fixtures/` | Shared test fixtures: frozen ok_600 / ok_2400 `GridResult`s, made by `python -m fixtures.make_grid_results` (stand-in, free) |
-| `pyproject.toml` | The project's Python environment: dependencies (`dev` extra adds pytest) and packaging |
-| `.env.example` | Every setting, with the `FLOW_` / `AGENT3_` names |
-| `docs/` | Read-only copies of the design records |
-| `runs/` | Run outputs (git-ignored): `runs/<run_id>/agent3/...` and checklist reports |
-| `agent3/SKILL.md` | Agent 3's procedure (Agent Skills format), loaded in full as the system prompt |
-| `agent3/models.py` | Pydantic input and output models: `GridRequest`, `AgentSubmission`, `GridResult` |
-| `agent3/settings.py` | Agent 3's own settings (`AGENT3_` prefix) on top of the shared ones |
-| `agent3/runner.py` | The plain loop: `submit_result`, the 3-attempt counter, one reminder, the 40-call cap, preflight, one stateful PowerMCP session |
-| `agent3/connection.py` | The connection plan (bus rule, transformer sizing, wire pairs) and the station model with its integrity checks |
-| `agent3/compare.py` | Computes the comparison (changes, labels, counts, worst-10 table) from the two snapshots the LLM submits |
-| `agent3/run_case.py` | Runs one case from the command line |
-| `agent3/testing/checklist.py` | The test checklist: 9 cases plus the reset check, scored against `answer_key.json` |
-| `agent3/testing/answer_key.json` | Expected results under the prototype settings, from `reference.py` |
-| `agent3/testing/reference.py` | Generates the answer key by calling PowerMCP's functions directly (no LLM) |
-| `agent3/testing/test_runner.py` | Offline tests: loop rules, preflight, Anthropic request format, and the checklist catching bad results |
-| `agent3/testing/standin.py` | Scripted stand-ins for the LLM (no API key needed) |
-| `agent4/models.py` | Agent 4 (Result Checker) models: `CheckRequest`, `CheckItem`, `LLMReview`, `CheckWarning`, `BlockInfo`, `CheckResult` |
-| `agent4/settings.py` | Agent 4's settings (`AGENT4_` prefix): model override, C04 sanity range, C10 tolerance |
-| `agent4/checks.py` | Layer 1: the code checks C01, C02, C04, C09, C10 (pure functions) |
-| `agent4/review.py`, `agent4/REVIEW_PROMPT.md` | Layer 2: one structured-output LLM review (Q1–Q3 and overall) and its prompt |
-| `agent4/runner.py` | `run_result_checker`: Layer 1, Layer 2, the outcome logic, `runs/<run_id>/agent4/transcript.jsonl` |
-| `agent4/testing/` | Agent 4's offline tests and the scripted LLM stand-in |
-| `rubric.py` | The interpretation rubric's rules (verdict, confidence, required statements) as pure functions; shared with the Reviewer |
-| `agent5/models.py` | Agent 5 (Interpreter) models: `InterpretRequest`, `InterpretationSubmission` (narrowed per call), `InterpretationResult`, `FailureReport` |
-| `agent5/settings.py` | Agent 5's settings (`AGENT5_` prefix): model override, attempts |
-| `agent5/checks.py` | The code checks on each submission (allowed choices, limiting factor, no invented numbers, required statements) |
-| `agent5/runner.py`, `agent5/INTERPRET_PROMPT.md` | `run_interpreter`: rules, then up to 3 LLM attempts with the errors fed back; and its prompt |
-| `agent5/testing/` | Agent 5's offline tests and the scripted LLM stand-in |
-| `agent6/models.py` | Agent 6 (Reviewer) models: `ReviewRequest`, `ReviewSubmission` (with `Edit`, `MajorIssue`), `ReviewResult` |
-| `agent6/settings.py` | Agent 6's settings (`AGENT6_` prefix): model override, attempts |
-| `agent6/checks.py` | The code checks on each review (outcome and fields agree; editable fields only; Agent 5's checks on the edited copy) and applying the edits |
-| `agent6/runner.py`, `agent6/REVIEW_PROMPT.md` | `run_reviewer`: up to 3 LLM attempts with the errors fed back; and its prompt |
-| `agent6/testing/` | Agent 6's offline tests, the planted-problem fixtures (`planted.py`) and the scripted LLM stand-in |
-| `agent1/models.py` | Orchestrator models: `EvaluationRequest` (the form), `Counters`, `HistoryEntry`, `RuleAssignment`, `FinalOutput` |
-| `agent1/settings.py` | Orchestrator settings (`AGENT1_` prefix): the limits (Agent 3 reruns 1, Agent 5 reruns 2, reroutes 3) |
-| `agent1/intake.py` | Form validation, the Level 2 power warning, the default feeder, and the request for Agent 3 |
-| `agent1/routing.py` | The routing table as data (one rule per row of contract §2.4, each with an ID) and `lookup` |
-| `agent1/limits.py`, `agent1/history.py` | Counting reruns and reroutes against the limits; cost from tokens and the price table |
-| `agent1/final_output.py`, `agent1/escalation.py` | The final output envelope, its notices and user messages; Agent 5 guidance templates (including the review-driven rerun's) and the rule-assigned fallback |
-| `agent1/rounding.py` | Code rounding of the numbers in the delivered answer's sentences (pu to 4 decimal places; %, kW, kvar to 1), in the final output and recheck |
-| `state.py` | The LangGraph run state (`RunState`): one slot per agent, counters, history, final output; `cleared_after` for reroutes |
-| `agent1/agents.py` | The agents the graph calls, as one replaceable bundle (real adapters by default; stand-ins in tests) |
-| `agent1/nodes.py` | The node wrappers: the only code that touches the state; routing, limits, escalation, the bounded LLM, token logging |
-| `agent1/graph.py` | The LangGraph graph, SQLite checkpointing (`runs/checkpoints.sqlite`), `run_evaluation`, `resume_evaluation` |
-| `agent1/run.py` | The command-line entry point: `python -m agent1.run ...` (see "Evaluating a site") |
-| `agent1/recheck.py` | `python -m agent1.recheck <run_id> [--standin]`: reruns Agents 4, 5 and 6 on a saved run's `GridResult` (prompt tuning, cents) |
-| `agent1/testing/` | Offline tests for the Orchestrator's parts, every route through the graph, and the entry point; `standins.py` holds the stand-in agents (incl. `--standin`) |
-| `back_end/main.py` | The HTTP API (FastAPI): `POST /api/evaluations`, `POST /api/evaluations/upload` (with a feeder folder), and it serves the web form |
-| `front_end/` | The web form: `index.html`, `script.js`, `styles.css` |
-| `back_end/test_main.py` | The API's offline tests (fake and scripted agents, no cost) |
+The work is done by five cooperating agents, orchestrated with [LangGraph](https://github.com/langchain-ai/langgraph). Grid studies run in OpenDSS through [PowerMCP](https://github.com/Power-Agent/PowerMCP).
 
-## Setup (Windows)
+- [Example](#example)
+- [How it works](#how-it-works)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Limitations](#limitations)
+- [Development](#development)
+- [Documentation](#documentation)
 
-**PowerMCP and the project must be in two separate Python environments.** PowerMCP needs `mcp>=2`, while `langchain-mcp-adapters` (latest, 0.3.2) needs `mcp<2`. The project launches the PowerMCP server as a separate process with *its own* Python, so the two never share an environment.
+## Example
 
-1. **PowerMCP environment:** use the one that already works with Claude Desktop. Its `command` and `args` for the OpenDSS server are in your Claude Desktop config.
-2. **Project environment**, at the repo root:
-   ```
-   py -m venv .venv
-   .venv\Scripts\pip install -e ".[dev]"
-   ```
-   The editable install (`-e`) points at the source folders, so edits take effect without reinstalling. `.[dev]` adds pytest; drop it for a run-only environment.
-3. **Configuration:** copy `.env.example` to `.env` **at the repo root** and fill it in. Shared settings use `FLOW_` (LLM model, PowerMCP command and args, allowed folders, limits); Agent 3's own use `AGENT3_` (test feeder, tool-call cap, attempts). Use forward slashes in paths.
+A DC fast charging station with four 150 kW ports, at bus `m1047325` of the IEEE 8500-node test feeder:
 
-## Run
-Run these **from the repo root** with the project's `.venv` active.
+```
+python -m agent1.run --bus m1047325 --station-type dc_fast --ports 4 --kw-per-port 150
+```
 
-| Command | What it does | Cost |
+Output from a real run, shortened:
+
+```
+Connection: Bus m1047325 (feeder bus, 12.47 kV): new 750 kVA transformer ev_tx_m1047325 (12.47 to
+0.48 kV, 5.75% impedance) to new building bus ev_bldg_m1047325; one three-phase 600 kW load.
+
+Verdict: BAD   Confidence: high
+
+OVERALL
+  With the 600 kW DC fast station connected, the feeder's lowest voltage is 0.9154 pu (service
+  level, sx2748781a.1) and its highest is 1.0525 pu (primary level, _hvmv_sub_lsb.2). [...] Many of
+  these violations already existed before the station.
+
+RELATIVE
+  The station creates new violations and makes existing ones worse, so mitigation or upgrades would
+  be needed before connecting. It adds 111 new undervoltages (42 at service level, 69 at primary
+  level), 7 new primary overvoltages and 21 new thermal violations. [...]
+```
+
+This feeder is modelled at heavy load, so it has violations even without the station. That is why the answer has two parts: **OVERALL** describes the grid with the station connected, and **RELATIVE** describes what the station changed.
+
+## How it works
+
+![System diagram: the user sends a request to the Orchestrator, which calls the Grid Agent, Result Checker, Interpreter and Reviewer in turn and returns the final result. The Grid Agent uses the PowerMCP OpenDSS server.](docs/images/architecture.png)
+
+| Agent | Folder | Role |
 |---|---|---|
-| `python -m pytest agent3/testing/test_runner.py -q` | Agent 3 runner and preflight offline tests (72) | free |
-| `python -m pytest -q` | All offline tests (835) | free |
-| `python -m agent3.testing.checklist --mode standin` | Full checklist with the scripted stand-in; tests the plumbing on your machine | free |
-| `python -m agent3.run_case --bus 60 --kw 600 --standin` | One run with the stand-in | free |
-| `python -m agent3.testing.checklist --mode live --cases ok_600` | One real run with Claude | ~$1.2–1.4 |
-| `python -m agent3.testing.checklist --mode live` | All 9 cases plus the reset check with Claude (4 stop before any LLM call) | not yet measured |
-| `python -m agent3.run_case --bus 60 --kw 600` | One run; prints a summary and the run folder | ~$1.2–1.4 |
+| Orchestrator | `agent1/` | Validates the input, decides which agent runs next, handles retries and builds the final output |
+| Grid Agent | `agent3/` | Solves the feeder without the station, then with it, and compares the two |
+| Result Checker | `agent4/` | Checks that the numbers are physically believable before anyone interprets them |
+| Interpreter | `agent5/` | Chooses the verdict and confidence, and explains them |
+| Reviewer | `agent6/` | Checks the explanation against the data, and corrects or returns it |
 
-Each run writes `<run_id>/agent3/transcript.jsonl` (every model turn and tool call); `run_case` also writes `result.json` there. Where runs go:
+Agent 2 (Site Resolver), shown dashed in the diagram, would turn a location into a feeder bus. It isn't implemented, so you enter the bus yourself.
 
-| Folder | What |
+**The language models don't produce the grid results.** OpenDSS calculates them, and code reads them from the saved tool outputs and computes the comparison. Code also sets the limits on the verdict: if the station causes a new violation or worsens an existing one, "good" is ruled out before the Interpreter is asked.
+
+**What counts as a violation**
+- **Voltage:** outside 0.95–1.05 pu (ANSI C84.1 Range A), at every node below 100 kV.
+- **Thermal:** a line or transformer above 100% of its normal rating. Feeders with placeholder line ratings are detected, and their thermal results don't affect the verdict.
+
+**How the station is connected.** The tool plans a realistic connection for the chosen bus: a new transformer sized to the station, an existing service transformer, or a direct connection. The feeder's own files are never changed; generated models go in a `_derived` folder next to them.
+
+## Installation
+
+Developed and tested on Windows. You need:
+- Python 3.13 or later
+- an API key for a language model (Anthropic by default)
+- an OpenDSS feeder model. The IEEE test feeders come with [OpenDSS](https://opendss.epri.com/), in its `IEEETestCases` folder
+
+The project and PowerMCP need **two separate Python environments**, because they depend on incompatible versions of the `mcp` package. The commands below are for PowerShell.
+
+**1. Install the project:**
+
+```powershell
+git clone https://github.com/Taha-Riyaan/ev_site_evaluator.git
+cd ev_site_evaluator
+py -m venv .venv
+.venv\Scripts\activate
+pip install -e ".[dev]"
+```
+
+**2. Install PowerMCP** in its own environment:
+
+```powershell
+py -m venv "$HOME\.venvs\powermcp"
+& "$HOME\.venvs\powermcp\Scripts\pip" install "powermcp[opendss]"
+```
+
+**3. Copy your feeder** (for example `IEEETestCases\8500-Node`) out of the OpenDSS install folder to a folder you can write to.
+
+**4. Configure.** Copy `.env.example` to `.env` and fill in these settings, using forward slashes in paths:
+
+| Setting | What to put there |
 |---|---|
-| `runs/<run_id>/` | System runs (`run_case`; later the orchestrator) |
-| `runs/tests/checklist_<mode>_<stamp>/` | One checklist session: `report.md`, `report.json` and its case runs |
-| `runs/tests/pytest/` | Older runs made by the offline tests. New ones go to pytest's temporary folder and are cleaned up automatically |
-| `runs/archive/v0.1.0/` | The v0.1.0 runs from the old `agent3/runs/`, kept for reference |
+| `ANTHROPIC_API_KEY` | Your API key |
+| `FLOW_LLM_MODEL` | The model to use, as a LangChain `provider:model` string |
+| `FLOW_MCP_COMMAND`, `FLOW_MCP_ARGS` | How to start PowerMCP: the path to its `powermcp.exe`, and `["run","opendss"]` |
+| `FLOW_ALLOWED_ROOTS` | The folders PowerMCP may read. Include your feeder folder and this project's `runs` folder |
+| `FLOW_DEFAULT_MODEL_FILE` | The feeder's master `.dss` file, used when a run doesn't name one. For the IEEE 8500-node feeder: `8500-Node/Master.dss` |
+| `FLOW_LLM_PRICES` | Optional: model prices, so each run can report its cost |
+| `AGENT3_TEST_FEEDER`, `AGENT3_TEST_FEEDER_8500` | For development only: the feeders the tests use, named in `.env.example` |
 
-**Run the free ones first.** If `--mode standin` passes on your machine, the server, the session and the paths are all correct, and any problem in a live run comes from the LLM's behaviour.
+Every other setting is optional and described in `.env.example`. To use a provider other than Anthropic, install its LangChain package and set its API key too.
 
-## Evaluating a site (the whole pipeline)
-`python -m agent1.run` runs intake, Agent 3, Agent 4, Agent 5 and Agent 6 through the Orchestrator's graph, prints the answer (as reviewed by Agent 6) (verdict, confidence, summary, points, limiting factor, required statements, notices), the steps with token use and cost, and the run folder. Run it from the repo root with the project's `.venv` active.
+**5. Check the setup** with a free run that calls no language model:
 
-| Command | What it does | Cost |
-|---|---|---|
-| `python -m agent1.run --bus 60 --station-type dc_fast --ports 4 --kw-per-port 150` | The bus to test. The feeder is `--model-file`, else `FLOW_DEFAULT_MODEL_FILE`. Agent 3 checks in code, before any LLM call, that the bus exists and is three-phase (bus 26 on the IEEE 123-bus stops with `phase_mismatch`, a missing bus with `bus_not_found`). Add `--simultaneity 0.8` for less than the worst case | ~$1.3–1.5 |
-| `python -m agent1.run --form site.json` | The form as a JSON file (`bus`, optional `model_file`, `station_profile`, optional `load_levels`) | ~$1.3–1.5 |
-| `python -m agent1.run --resume <run_id>` | Resume an interrupted run from its checkpoint (completed steps aren't run or paid for again) | the rest |
-| any of the above plus `--standin` | **Free:** Agent 3's scripted stand-in through the real PowerMCP server, Agent 4's scripted reviewer, a code-built Agent 5 answer, and an Agent 6 stand-in that approves it. Tests the plumbing only | free |
-
-Exit code: 0 completed, 2 stopped (no verdict, on purpose), 1 failed. Only three-phase stations (`dc_fast`, `level2_commercial`) are evaluated for now. Each run writes `runs/<run_id>/` with a subfolder per agent (`agentN/`, then `agentN/attempt_N/` on reruns) and `orchestrator/final_output.json` and `history.json`. Checkpoints go to `runs/checkpoints.sqlite`. Costs need prices in `FLOW_LLM_PRICES`; without them the cost shows as `-`.
-
-## The web form and HTTP API
-From the repository root with the project's `.venv` active, start the app, then open `http://127.0.0.1:8000/`:
-```
-to start the app run 'python -m uvicorn back_end.main:app' in the terminal
+```powershell
+python -m agent1.run --bus m1047325 --station-type dc_fast --ports 4 --kw-per-port 150 --standin
 ```
 
-The form needs a **feeder folder** (uploaded; then choose its master `.dss` from the list), the bus (any name, e.g. `60` or `150r`), the station type, ports and kW per port, and under **More options** the simultaneity and the load levels (`standard` runs three studies). **Test mode** uses the free scripted stand-ins (like `--standin`); its results are labelled "Test mode: scripted results, not a real study". A real study calls the LLMs and costs money; the page shows the actual cost after each run (from `FLOW_LLM_PRICES`).
+If it finishes with a verdict, PowerMCP, OpenDSS and your paths all work. This assumes `FLOW_DEFAULT_MODEL_FILE` is the IEEE 8500-node feeder.
 
-`POST /api/evaluations/upload` is the form's route: multipart with `form` (the `EvaluationRequest` as JSON), `master`, `paths` and `files`. It saves the folder in `runs/<run_id>/feeder/` and runs on the chosen master, so the runs folder must be inside `FLOW_ALLOWED_ROOTS` (checked before saving; an unusable upload answers 400). Otherwise it answers like the JSON route.
+## Usage
 
-`POST /api/evaluations` (add `?standin=true` for test mode) takes the form (`EvaluationRequest`) and answers when the run has finished. The answer holds each run's `FinalOutput` unchanged, its steps with token use and cost, and its run folder: one run, or one per load level with the summary line and the total cost.
-- Invalid forms answer 422 before anything runs. A run that stops normally (e.g. `phase_mismatch`) answers 200 with its stop reason. An error during the run answers 500 with its message, run ID and run folder.
-- A real study takes minutes (standard load levels: three studies in a row, in one request). Neither the server nor the page sets a time limit. If the connection drops anyway, the run carries on on the server: the console shows each run ID when it starts, and the results are saved under `runs/`.
-- Each evaluation runs on its own thread with its own event loop, so it also works under `--reload` on Windows (where uvicorn's loop can't start the PowerMCP subprocess).
+Run everything from the repository root with `.venv` active.
 
-## Regenerating the answer key
-If the settings or the feeder change, run this from the repo root with the **PowerMCP** Python:
+> **Cost:** a real evaluation calls a paid language model. With Claude Sonnet 5.5, evaluating a site on the IEEE 8500-node feeder cost $0.53–0.60 and took about two to three minutes. Test mode (`--standin`) is free, but its verdict is scripted and is not a real study.
+
+### The web form and HTTP API
+
+```powershell
+python -m uvicorn back_end.main:app
 ```
-<powermcp-python> -m agent3.testing.reference --powermcp <PowerMCP repo> --feeder <IEEE123Master.dss>
+
+Open http://127.0.0.1:8000, then:
+1. Choose the feeder folder and its master `.dss` file.
+2. Enter the bus, station type, number of ports and kW per port.
+3. Select **Evaluate site** and keep the page open until the results appear, which can take a few minutes.
+
+**More options** holds the simultaneity and load levels described below. Tick **Test mode** for a free scripted run.
+
+The API behind the form:
+
+| Endpoint | Input |
+|---|---|
+| `POST /api/evaluations` | The evaluation request as JSON |
+| `POST /api/evaluations/upload` | Multipart: the same request (`form`), plus the feeder folder (`files`, `paths`) and its `master` file |
+
+```json
+{
+  "bus": "m1047325",
+  "model_file": "C:/feeders/8500-Node/Master.dss",
+  "station_profile": {"station_type": "dc_fast", "ports": 4, "kw_per_port": 150, "simultaneity": 1.0},
+  "load_levels": "as_modelled"
+}
 ```
+
+- `model_file`, `simultaneity` and `load_levels` are optional. Add `?standin=true` for test mode.
+- The response arrives when the evaluation has finished. If the connection drops, the run continues on the server and its results are saved.
+- Status codes: `200` finished (including runs that stop without a verdict), `400` unusable upload, `422` invalid request, `500` error during the run.
+- Interactive API documentation is at http://127.0.0.1:8000/docs.
+
+The server has no login and is meant for local use.
+
+### Command line
+
+```powershell
+python -m agent1.run --bus m1047325 --station-type level2_commercial --ports 5 --kw-per-port 7
+```
+
+| Option | Meaning |
+|---|---|
+| `--bus` | The bus to connect to. It must be three-phase |
+| `--station-type` | `dc_fast` or `level2_commercial` |
+| `--ports`, `--kw-per-port` | The station's size |
+| `--simultaneity` | Share of ports at full power at once, above 0 and up to 1. Default 1.0, the worst case |
+| `--model-file` | The feeder's master `.dss` file. Default: `FLOW_DEFAULT_MODEL_FILE` |
+| `--load-levels standard` | Runs three studies: the feeder's load as modelled, and scaled to 70% and 40%. A measured run on the IEEE 8500-node feeder cost $1.24 |
+| `--form FILE` | Reads the request from a JSON file (same format as the API) instead of the options above |
+| `--resume RUN_ID` | Continues an interrupted run without repeating finished steps |
+| `--standin` | Test mode: free, scripted, not a real study |
+
+Exit codes: `0` completed, `2` stopped without a verdict, `1` failed.
+
+### When there is no verdict
+
+Some requests stop early with an explanation instead of a verdict. The first five below are caught before any language model is called, so they cost nothing.
+
+| Stop reason | Meaning |
+|---|---|
+| `bus_not_found` | The feeder has no bus with that name |
+| `phase_mismatch` | The bus isn't three-phase |
+| `bus_level_not_supported` | The bus's voltage doesn't suit the station, for example above 27 kV |
+| `multiple_service_transformers` | The bus feeds several buildings; choose one of the building buses listed |
+| `station_too_large` | The station needs a transformer larger than the tool models |
+| `base_not_converged` | The feeder can't be solved even without the station |
+| `charger_not_converged` | The feeder can't be solved with the station added |
+
+### Output files
+
+Each run is saved in `runs/<run_id>/`:
+
+| Path | Contents |
+|---|---|
+| `orchestrator/final_output.json` | The verdict, explanation, notices and connection |
+| `orchestrator/history.json` | Every step, with its outcome and token use |
+| `agent3/` to `agent6/` | Each agent's full transcript, and the Grid Agent's raw OpenDSS results |
+
+## Limitations
+
+- **It isn't an interconnection study.** Utilities generally don't publish solvable models of their networks, so the tool has been tested on public test feeders such as the IEEE 8500-node, not on a real utility's network.
+- **Each study is a snapshot** at one load level, not a simulation over time.
+- **Only three-phase sites** are supported: DC fast charging and commercial Level 2.
+- **Transformer details are assumed** from published standard sizes and impedances. A real site's transformer could differ.
+- **Violation counts aren't exact.** On a heavily loaded feeder, many voltages sit close to a limit, so one voltage-regulator step can change the count. Rely on the verdict more than on the number.
+- **Only the grid is assessed.** Cost, land, traffic and distance to other stations are not.
+
+## Development
+
+### Project structure
+
+```
+agent1/ ... agent6/    one package per agent: models, settings, runner, prompt, tests
+back_end/              HTTP API (FastAPI)
+front_end/             web form
+fixtures/              saved grid results shared by the tests
+docs/                  design decisions and agent contracts
+config.py              shared settings, read from .env
+state.py               LangGraph run state
+rubric.py              verdict and confidence rules
+station.py             station profile model
+derived_models.py      location of generated grid models
+mcp_stdio_filter.py    keeps OpenDSS's console text out of the MCP channel
+```
+
+Each agent is a stateless function with typed Pydantic input and output. Only the graph's node wrappers read or write the shared run state.
+
+### Tests
+
+These are free and call no language model:
+
+| Command | What it checks |
+|---|---|
+| `python -m pytest -q` | All offline tests. Tests that need a feeder are skipped if it isn't configured |
+| `python -m agent3.testing.checklist --mode standin` | The Grid Agent's full procedure through PowerMCP, against a separately calculated answer key |
+
+To run only the Result Checker, Interpreter and Reviewer on a saved grid result, which is useful when changing their prompts:
+
+```powershell
+python -m agent1.recheck <run_id> --standin
+```
+
+Without `--standin`, this calls the language model and costs money.
+
+If the test feeder or solver settings change, regenerate the answer key with **PowerMCP's** Python. Use the value of `AGENT3_MAX_CONTROL_ITER` for the last option:
+
+```powershell
+<powermcp-python> -m agent3.testing.reference --powermcp <PowerMCP repo> --feeder <test feeder's master .dss> --max-control-iter 100
+```
+
+## Documentation
+
+- [Design decisions](docs/design_decisions.md): the system-wide design and the reasons behind it
+- Agent contracts: [Orchestrator](docs/agent_contracts/agent1_orchestrator.md), [Grid Agent](docs/agent_contracts/agent3_grid_agent.md), [Result Checker](docs/agent_contracts/agent4_result_checker.md), [Interpreter](docs/agent_contracts/agent5_interpreter.md), [Reviewer](docs/agent_contracts/agent6_reviewer.md)
+- [Grid Agent record](docs/agent3_record.md): modelling choices, sources and test results
+- [Web UI and API record](docs/ui_record.md)
+- [Grid data sources](docs/grid_data_sources.md): why test feeders are used
+
+## Authors
+
+Taha Riyaan and John Lopes. Developed as an Honours project.

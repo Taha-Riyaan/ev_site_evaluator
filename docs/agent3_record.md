@@ -1,6 +1,6 @@
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · **v0.4.0 (2026-11-30 to 2026-12-06): business Level 2 per wire pair and service transformers; section 17** · **v0.4.1 (2026-12-16): the with-station solve starts from the baseline's settled state (Option B); section 18** · last edited 2026-12-16
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · **v0.4.0 (2026-11-30 to 2026-12-06): business Level 2 per wire pair and service transformers; section 17** · **v0.4.1 (2026-12-16): the with-station solve starts from the baseline's settled state (Option B); section 18** · last edited 2026-12-21
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -31,7 +31,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 
 | File | What it is |
 |---|---|
-| `runner.py` | The plain loop (`submit_result`, the shared 3-attempt counter, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight (since v0.3.4 also the bus check, `bus_preflight`), one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call. **Since 2026-11-23 also prompt caching** (`with_prompt_cache`, section 16) |
+| `runner.py` | The plain loop (`submit_result`, the 3-attempt counter for failed submissions, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight (since v0.3.4 also the bus check, `bus_preflight`), one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call. **Since 2026-11-23 also prompt caching** (`with_prompt_cache`, section 16) |
 | `config.py`, `.env.example` | All machine-specific settings, from `.env` |
 | `mcp_stdio_filter.py` | Keeps OpenDSS's plain-text prints off the MCP channel (section 9) |
 | `run_case.py` | Runs one case from the command line |
@@ -59,15 +59,16 @@ See section 9 for what was tested and found.
 - **Prototype charger:** three-phase, wye, **constant power** (`model=1`), **power factor 1.0** set explicitly (the OpenDSS default of 0.88 is a generic mixed-load value). **Since v0.3.2: `status=fixed`,** so a load multiplier doesn't scale it (section 14).
 - **kV:** Agent 3 reads it from the model (`get_buses_records`), not from the input. **`kv_base` is line-to-neutral**, so a three-phase charger takes kV = `kv_base × √3`. This was verified: 2.4018 → 4.16 kV.
 - **Voltage band:** 0.95–1.05 pu, line-to-neutral, from configuration. It's passed to the tools every time.
-  - **The main basis** is the NY DPS interconnection study criteria: overvoltage < 105% and undervoltage > 95% at primary nodes (section 11).
-  - **On ANSI C84.1:** the familiar 0.95–1.05 ("Range A") is ANSI's band for **120–600 V service**. For service above 600 V, ANSI's Range A is 97.5–105% (Pacific Power handbook, section 11). So ANSI supports the band only indirectly at primary nodes. *(Basis corrected 2026-11-08.)*
-  - **Since v0.3.2 (2026-11-16), each node has a level** from ANSI C84.1's system-voltage classes: **service** (≤ 1 kV line-to-line; basis ANSI Range A at the service point, 114–126 V), **primary** (> 1 kV and < 100 kV; basis the NY DPS criteria) and **not assessed** (≥ 100 kV; outside a distribution study). The same band applies at service and primary. Section 14.
-- **Thermal limit:** 100% of the **normal** rating (`norm_amps`, also the tool's default).
+  - **The basis** is ANSI C84.1 Range A (114–126 V on a 120 V base), applied at every node on the feeder (section 11). *(Basis changed 2026-12-21.)*
+  - **On ANSI C84.1:** the familiar 0.95–1.05 ("Range A") is ANSI's band for **120–600 V service**. For service above 600 V, ANSI's Range A is 97.5–105% (Pacific Power handbook, section 11). Applying the 120–600 V band at every node, primary nodes included, follows the Sandia hosting-capacity study (section 11). *(Updated 2026-12-21.)*
+  - **Since v0.3.2 (2026-11-16), each node has a level** from ANSI C84.1's system-voltage classes: **service** (≤ 1 kV line-to-line; basis ANSI Range A at the service point, 114–126 V), **primary** (> 1 kV and < 100 kV; the same ANSI C84.1 Range A limits applied) and **not assessed** (≥ 100 kV; outside a distribution study). The same band applies at service and primary. Section 14.
+- **Thermal limit:** 100% of the **normal** rating (`norm_amps`, also the tool's default), the threshold the Sandia hosting-capacity study uses for lines (section 11).
 - **Charger name:** supplied by the orchestrator. If it's missing, Agent 3 uses `ev_charger_<bus>`. If the name is already taken, Agent 3 adds `_2`, `_3`, … and records a caveat.
 
 ### 3.2 Study setup
 - **Background load:** the feeder file's built-in load, used in both runs.
-- **Regulators:** the default, Static (taps move). This matches New York utility practice of keeping regulators in service.
+- **Regulators:** in service (taps move). Basis: OpenDSS default control mode (Static).
+- **Baseline vs with-station comparison:** follows the same baseline / with-load / re-solve sequence as PowerWF's Grid Impact Evaluation workflow.
 - **Solver:** defaults (`max_iterations` 15, `max_control_iter` 10). **Since v0.3.3: `max_control_iter` 100 on every solve** (`AGENT3_MAX_CONTROL_ITER`, a placeholder; precedent: the IEEE 9500 master). Section 14.
 - **The model is reloaded every run** (`force_recompile=true`).
 - **Extra evidence recorded:** regulator taps before and after, capacitor states, losses.
@@ -85,7 +86,7 @@ See section 9 for what was tested and found.
 - **A `submit_result` tool (option A).** This keeps it to a single agent. The tool's arguments *are* the typed output.
 - **Validation:**
   - **Valid:** the run ends.
-  - **Invalid:** the errors go back to the LLM. Failed validations count against **the same 3-attempt counter**.
+  - **Invalid:** the errors go back to the LLM. Code allows **3 failed submissions**, counted on their own. The 3 attempts per problem (section 3.3) are an instruction in `SKILL.md`, not counted by code. *(Corrected 2026-12-21.)*
 - **No submission:** if the LLM stops without calling `submit_result`, it gets one reminder (cheap), then the run returns a failure status.
 
 ### 3.5 Output (`AgentSubmission` → `GridResult`)
@@ -156,7 +157,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
 - **The loop is plain Python, not LangGraph:** model → tools → model.
   - **`submit_result` called:** validate it, then end, or send the errors back.
   - **No tool call:** remind once, then fail.
-  - **The cap is 70 tool calls** in total (40 until v0.3.1; `AGENT3_MAX_TOOL_CALLS`). Hitting it gives `step_limit_reached` plus partial results.
+  - **The cap is 70 tool calls** in total (40 until v0.3.1; `AGENT3_MAX_TOOL_CALLS`). Hitting it gives `step_limit_reached` with no snapshots: only the connection plan is returned, and the tool results stay in the run folder. *(Corrected 2026-12-21.)*
   - The loop plugs into the outer LangGraph later through a node wrapper. It can be turned into a LangGraph graph if the debugger or checkpointing is wanted.
 - **LLM:** LangChain `init_chat_model`, with the model chosen in configuration. Start with `anthropic:claude-sonnet-5-5`. **API key only**, from the project `.env`.
   - Not a system-wide `ANTHROPIC_API_KEY`: Claude Code would then bill your usage to the API instead of your Pro plan.
@@ -328,7 +329,7 @@ With the Agent 3 environment active (setup in `README.md`), from the repo root, 
 | `runs/tests/pytest/` | Older pytest runs, moved here on 2026-11-08. New pytest runs go to pytest's temporary folder (`tmp_path_factory`) and are cleaned up automatically |
 | `runs/archive/v0.1.0/` | The old `agent3/runs/`, moved untouched |
 
-Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optional `runs_root`, which defaults to `runs/`. **Since 2026-11-09 it also takes an optional `run_dir`,** the exact transcript folder; the Orchestrator uses it for `runs/<run_id>/agent3/attempt_N/` on reruns. Without it, the folder is `<runs_root>/<run_id>/agent3/` as before.
+Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optional `runs_root`, which defaults to `runs/`. **Since 2026-11-09 it also takes an optional `run_dir`,** the exact transcript folder; the Orchestrator uses it for `runs/<run_id>/agent3/attempt_N/` after a reroute to Agent 3. Without it, the folder is `<runs_root>/<run_id>/agent3/` as before.
 
 **Test cases:**
 
@@ -443,11 +444,11 @@ Run IDs keep their format (`<UTC stamp>_<hex>`). `run_grid_agent` takes an optio
 
 ## 11. References
 - **The 0.95–1.05 pu band:**
-  - **Main basis:** the NY DPS interconnection study criteria (overvoltage < 105%, undervoltage > 95%, at primary nodes, compared with and without the new system, regulators in service): https://dps.ny.gov/itwg-cesir-analysis-evaluation-initiative-v5-industry-followup
+  - **Basis:** ANSI C84.1 Range A for the values, applied at every node on the feeder as in the Sandia study (both below).
   - **ANSI C84.1, 120–600 V service:** Range A 114–126 V, Range B 110–127 V on a 120 V base. Quoted from C84.1-2011 in USDA RUS Bulletin 1724D-113: https://rd.usda.gov/sites/default/files/UEP_Bulletin_1724D-113.pdf
   - **ANSI C84.1, service above 600 V** (2.4–34.5 kV): Range A 97.5–105%, Range B 95–105.8%. Pacific Power Engineering Handbook 1C.2.1: https://www.pacificpower.net/content/dam/pcorp/documents/en/pp-rmp/power-quality-standards/1C_2_1_PF.pdf
   - Vermont Electric Cooperative planning criteria (114 V = 0.95 pu, 126 V = 1.05 pu): https://vermontelectric.coop/client_media/files/VEC_Planning_Criteria_07122024.pdf
-  - Sandia (OSTI 1107705), an OpenDSS hosting-capacity study using ANSI Range A and 100% of the normal line rating: https://www.osti.gov/servlets/purl/1107705
+  - **Applying Range A at every node, and the 100% thermal limit:** K. Coogan, M. J. Reno and S. Grijalva, "Locational Dependence of PV Hosting Capacity Correlated with Feeder Load," Sandia report SAND2013-7058C: https://www.osti.gov/servlets/purl/1107705. An OpenDSS study that counts any voltage outside Range A anywhere on the feeder as a violation, and sets the line-overload threshold at 100% of the normal line rating.
   - PG&E, Voltage Tolerance: https://PGE.com/assets/pge/docs/contact-us/report-an-issue/Voltage_Tolerance.pdf
 - **OpenDSS Load properties** (`conn` defaults to wye; `model=1` constant power is the default; `Vminpu` / `Vmaxpu` revert the load to constant impedance): https://opendss.epri.com/Properties7.html
 - **Agent Skills format:** agentskills.io (open standard, December 2025).
@@ -530,7 +531,7 @@ Two small changes to Agent 3, made for the Orchestrator. The procedure (SKILL.md
    - **A validator allows it only with status `unexpected_error`.**
    - **Why:** `unexpected_error` with `failed_stage = agent_loop` also covers no submission after the reminder, a bad server command and missing tools. The Orchestrator retries only real LLM-call failures (rule `R-A3-UNEXPECTED-LLM-CALL`). Before this field, it would have had to match the reason text, which a rewording would silently break.
    - **Old results still load,** since the field defaults to false.
-2. **An optional `run_dir` argument to `run_grid_agent`.** If given, it's the exact folder for the transcript. The Orchestrator passes `runs/<run_id>/agent3/attempt_N/` for a rerun, so nothing is overwritten. Without it, the behaviour is unchanged (`<runs_root>/<run_id>/agent3/`).
+2. **An optional `run_dir` argument to `run_grid_agent`.** If given, it's the exact folder for the transcript. The Orchestrator passes `runs/<run_id>/agent3/attempt_N/` after a reroute to Agent 3, so nothing is overwritten. Without it, the behaviour is unchanged (`<runs_root>/<run_id>/agent3/`).
 
 **Verified (free checks only):** pytest 58 passed: the 53 earlier tests unchanged, plus 5 new ones. They check that the marker is set on an LLM failure, isn't set on other `agent_loop` failures, is only valid with `unexpected_error`, and isn't in the LLM's schema; and that `run_dir` overrides the folder. The stand-in checklist: 37/37.
 
@@ -700,7 +701,7 @@ Built by Claude Code (Opus) from `agent3_v0.3.0_wrapper_prompt.md` on branch `ag
 - **Cost:** **$0.7697** (Agent 3 $0.5432; Agent 4 $0.1007, 41,713 input tokens; Agent 5 $0.1258, 50,317 input tokens).
 
 **Findings from the 8500 full run** (for the large-feeder study setup):
-1. **The limiting factor is a secondary (120 V) node,** and most of the new undervoltages are at secondaries. At a 120 V service, ANSI C84.1 Range A is 114–126 V = 0.95–1.05 pu, so the band is directly sourced there. The current main basis, the NY DPS criteria, applies at primary nodes. Which nodes are checked, and on what basis, is a decision still to make. On primary nodes alone, undervoltages rose from 48 to 117.
+1. **The limiting factor is a secondary (120 V) node,** and most of the new undervoltages are at secondaries. At a 120 V service, ANSI C84.1 Range A is 114–126 V = 0.95–1.05 pu, so the band is directly sourced there. The main basis at the time applied at primary nodes only *(replaced 2026-12-21 by ANSI C84.1 Range A at both levels)*. Which nodes are checked, and on what basis, is a decision still to make. On primary nodes alone, undervoltages rose from 48 to 117.
 2. **C04 warned on a value that is probably real.** 0.9158 pu at a 120 V service node is below Range B (0.9167), which is a real service-voltage problem, but it lowered confidence through C-2. With real secondaries, C04 mixes up "implausible" and "severe" (a design point for Agents 4 and 5).
 3. **Substation buses appear as new overvoltages** (`_hvmv_sub_lsb.2` at 1.0526 pu; the source is set at 1.05).
 4. **Agents 4 and 5 receive the full violation lists** (193 and 334 entries here). Their cost grows with the number of violations. Option: pass counts plus the worst-10 tables instead (a change to Agents 4 and 5).
@@ -731,7 +732,7 @@ Decided by Taha (2026-11-16) after the 8500 full run (section 13, "Findings"). B
 | Level | Line-to-line kV (`kv_base` × √3) | Band | Basis |
 |---|---|---|---|
 | `service` | ≤ 1.0 | the request's limits (0.95–1.05) | ANSI C84.1 Range A at the service point (114–126 V on 120 V) |
-| `primary` | > 1.0 and < 100 | the request's limits | NY DPS interconnection criteria at primary nodes |
+| `primary` | > 1.0 and < 100 | the request's limits | The same ANSI C84.1 Range A limits, applied at primary nodes |
 | `not_assessed` | ≥ 100 | none | outside a distribution study |
 | `unknown` | `kv_base` missing or 0 | the request's limits | assessed, with a code `other` caveat giving the count |
 
@@ -909,8 +910,8 @@ Planned in `docs/businesss_l2_and_service_transformer_build_plan.md` (all decisi
 
 | Chosen bus | DC fast | Business Level 2 |
 |---|---|---|
-| Above 33 kV | stop `bus_level_not_supported` | same |
-| Feeder bus (> 1, ≤ 33 kV), not 3 wires | `phase_mismatch` | `phase_mismatch` |
+| Above 27 kV | stop `bus_level_not_supported` | same |
+| Feeder bus (> 1, ≤ 27 kV), not 3 wires | `phase_mismatch` | `phase_mismatch` |
 | Feeder bus, 3 wires | new pad-mount to a new 480 V building bus | 1 suitable existing transformer (3-phase, high side on the bus, 208 V wye low side): use its building bus · several: stop `multiple_service_transformers` (lists the building buses) · none: new pad-mount to a new 208 V building bus |
 | Low voltage (≤ 1 kV) | stop `bus_level_not_supported` | ≤ 240 V, 3 wires: direct · > 240 V and ≤ 600 V, 3 wires: new dry-type step-down to a new 208 V bus · > 600 V: stop `bus_level_not_supported` · not 3 wires: `phase_mismatch` |
 

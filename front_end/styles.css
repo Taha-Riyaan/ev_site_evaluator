@@ -129,6 +129,20 @@ main {
   color: #728078;
 }
 
+.points {
+  margin: 0 0 10px;
+  padding-left: 20px;
+}
+
+.points li + li {
+  margin-top: 4px;
+}
+
+.result-output .rules {
+  margin-top: 14px;
+  font-size: 13px;
+}
+
 .table-wrap {
   overflow-x: auto;
 }

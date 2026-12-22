@@ -5,7 +5,7 @@
 This contract defines what Agent 5 receives, how its verdict is constrained and what it returns, so it can be built without knowing how the other agents work inside.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
 - **The escalation logic** that sits in the Orchestrator: `claude/agent_contracts/agent1_orchestrator.md`.
-- **The inputs it reads:** Agent 3's `GridResult` (`claude/Agent3_Grid_Agent_Record.md`) and Agent 4's `CheckResult` (`claude/agent_contracts/agent4_result_checker.md`).
+- **The inputs it reads:** Agent 3's `GridResult` (`claude/agent_contracts/agent3_grid_agent.md`; history in `claude/Agent3_Grid_Agent_Record.md`) and Agent 4's `CheckResult` (`claude/agent_contracts/agent4_result_checker.md`).
 
 **Format.** Each field is listed with its name, type, whether it's required, its meaning and an example. Every field is meant to map one-to-one onto a Pydantic model.
 
@@ -53,11 +53,11 @@ It must not invent numbers or claim causes the data doesn't support.
    - **Nothing feeder-specific is written into the module.** The Reviewer can import the same module later.
 4. **Attempts: up to 3,** each with the exact error from the previous one. This matches Agent 3, and is our convention, not a sourced number.
 5. **If all 3 fail,** Agent 5 returns a **failure report** (section 9) to the Orchestrator. **Escalation is the Orchestrator's job.**
-6. **Two optional inputs, for an Orchestrator-driven rerun:**
+6. **Two optional inputs, for a reroute to Agent 5:**
    - **`guidance`:** a corrective note
    - **a model override**
 
-   Agent 5 stays stateless: a rerun is a fresh call with these filled in. **The rule check still applies to every rerun,** and the guidance can't override it.
+   Agent 5 stays stateless: a reroute to Agent 5 is a fresh call with these filled in. **The rule check still applies after every reroute,** and the guidance can't override it.
 
 ### Future work (recorded, not now)
 *(2026-12-07: the Reviewer is built. What it checks and may change is in its own contract, `claude/agent_contracts/agent6_reviewer.md` §4 and §6; the split below is how it was scoped.)*
@@ -85,9 +85,9 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 
 | ID | When this happens | Rule out | Basis |
 |---|---|---|---|
-| V-A1 | A **new** voltage violation (outside the request's limits, 0.95–1.05 pu) | good | NY DPS interconnection criteria: a new violation needs mitigation before connecting |
-| V-A2 | A voltage violation **made worse** by the charger | good | Same reasoning: the charger adds to a violation. "Made worse" uses Agent 3's thresholds: more than 0.001 pu |
-| V-A3 | A **new** thermal overload (over 100% of the normal rating), **only if the ratings are real**, i.e. no `placeholder_line_ratings` caveat | good | Our thermal limit (normal rating) |
+| V-A1 | A **new** voltage violation (outside the request's limits, 0.95–1.05 pu) | good | Violates the study's voltage limits (0.95–1.05 pu) |
+| V-A2 | A voltage violation **made worse** by the charger | good | Extends V-A1 to violations the station makes worse; the 0.001 pu threshold is a convention |
+| V-A3 | A **new** thermal overload (over 100% of the normal rating), **only if the ratings are real**, i.e. no `placeholder_line_ratings` caveat | good | Violates the study's thermal limit (100% of the normal rating), the threshold the Sandia hosting-capacity study (SAND2013-7058C) uses for lines |
 | V-A4 | A thermal overload **made worse**, same condition as V-A3 | good | Same reasoning as V-A3. "Made worse" means more than 1 percentage point |
 | V-C2 | Agent 4 set **`needs_review`** (the LLM rated the numbers implausible) | good | **Assumption:** a "good" verdict on numbers flagged as doubtful contradicts that flag |
 | V-C3 | Agent 3's caveat **`controls_not_settled`** | good | **Assumption:** the results may not be final. No source found |
@@ -156,7 +156,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 | `grid_result` | Agent 3's `GridResult` | yes | Read from Agent 3's slot. Its `status` must be `ok` | — |
 | `check_result` | Agent 4's `CheckResult` | yes | Read from Agent 4's slot. Its `outcome` must be `proceed` or `proceed_with_warnings` | — |
 | `station_profile` | `StationProfile` | yes | Defined in the Orchestrator contract §4.1 (code: `station.py`) | — |
-| `guidance` | text | no | The Orchestrator's corrective note for a rerun. It may only point to data already in the input, not add new facts or numbers | `Your verdict 'good' isn't allowed: V-A1 fired...` |
+| `guidance` | text | no | The Orchestrator's corrective note for a reroute to Agent 5. It may only point to data already in the input, not add new facts or numbers | `Your verdict 'good' isn't allowed: V-A1 fired...` |
 | `llm_model` | text | no | A model override for this call. Without it, `AGENT5_LLM_MODEL` is used, then `FLOW_LLM_MODEL` | `anthropic:claude-sonnet-5-5` |
 
 **How the data gets here:** the node wrapper reads `grid_result`, `check_result` and `station_profile` from their slots in the shared run state. Agent 5 never touches the run state.
@@ -361,7 +361,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 ## 11. Tracing
 
 - **The run folder:** `runs/<run_id>/agent5/transcript.jsonl`, holding the `RuleEvaluation`, `RelativeFacts`, every LLM prompt and reply, and every check result.
-- **On a rerun:** `attempt_N/`, so nothing is overwritten.
+- **After a reroute to Agent 5:** `attempt_N/`, so nothing is overwritten.
 
 ## 12. Testing plan
 
@@ -448,7 +448,7 @@ Three levels for now. **Possible later:** splitting bad into "minor fix" and "ma
 1. **`llm_note` and `source` on caveats** (with Agent 3 v0.3.0). One line in `INTERPRET_PROMPT.md`: a caveat has a `source` (`code` or `llm`) and may carry an `llm_note`. A code caveat is a fact; an `llm_note` is Agent 3's comment on it, not a fact.
 2. **Voltage levels** (with Agent 3 v0.3.2). Each voltage violation has a level from ANSI C84.1's system-voltage classes:
    - **`service`** (≤ 1 kV; basis ANSI Range A at the service point);
-   - **`primary`** (> 1 kV and < 100 kV; basis the NY DPS criteria);
+   - **`primary`** (> 1 kV and < 100 kV; the same ANSI C84.1 Range A limits applied);
    - nodes ≥ 100 kV are in `voltage_not_assessed`, context only.
 
    A short prompt paragraph tells the LLM to **name the level** when describing voltage violations and the limiting factor. The counts by level are in `comparison.violation_counts_by_level`. No rules or code changed: V-A1 and V-A2 already act on the comparison, which now leaves out not-assessed nodes.

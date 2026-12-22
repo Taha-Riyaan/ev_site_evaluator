@@ -4,8 +4,9 @@
     plus: escalate (Agent 5's ladder), route_llm (the bounded LLM), reruns and back_to moves (including the
     review-driven Agent 5 rerun after Agent 6's first review)
 
-Every node sets `next_node`; one conditional edge per node follows it. The run ID (Agent 3's format,
-<UTC stamp>_<6 hex>) is the checkpoint thread ID, so a run interrupted by a failure can resume with
+Every node sets `next_node`; one conditional edge per node follows it, and its possible next nodes come from
+next_nodes() (the routing table, plus the escalation ladder's and the bounded LLM's moves). The run ID
+(Agent 3's format, <UTC stamp>_<6 hex>) is the checkpoint thread ID, so a run interrupted by a failure can resume with
 `resume_evaluation(run_id)` from its last completed step, without paying for Agent 3 again.
 
     final = (await run_evaluation(form)).final_output
@@ -31,7 +32,8 @@ from agent1.intake import intake
 from agent1.load_levels import (
     LEVEL_SETS, LevelRun, LoadLevelError, derived_master, level_label, levels_record, run_id_suffix,
 )
-from agent1.nodes import Nodes
+from agent1.nodes import Nodes, route_llm_next_nodes
+from agent1.routing import ROUTING_TABLE
 from agent1.settings import Agent1Settings, load_settings
 from agent3 import models as m3
 from agent3.runner import utc_stamp
@@ -59,16 +61,31 @@ def new_run_id() -> str:
     return utc_stamp() + "_" + uuid.uuid4().hex[:6]
 
 
+def next_nodes() -> dict[str, set[str]]:
+    """Every node each node can send the run to. LangGraph checks each move against this (a move not listed is an
+    error) and draws the graph from it.
+    - intake and the agents: their routing table rows, plus finish (a stop or a limit) and route_llm (no matching rule)
+    - escalate: Nodes.ESCALATE_NEXT; route_llm: the agents named in the bounded LLM's allowed moves, plus finish"""
+    nexts = {n: {"finish", "route_llm"} for n in ("intake", *st.AGENT_ORDER)}
+    for rule in ROUTING_TABLE:
+        src = "intake" if rule.agent == "orchestrator" else rule.agent
+        if rule.action == "escalate":
+            nexts[src].add("escalate")
+        elif rule.target not in (None, "end"):          # "end" and stops go to finish, already listed
+            nexts[src].add(rule.target)
+    nexts["escalate"] = set(Nodes.ESCALATE_NEXT)
+    nexts["route_llm"] = route_llm_next_nodes()
+    return nexts
+
+
 def build_graph(settings: Agent1Settings, agents: Agents, checkpointer=None):
     nodes = Nodes(settings, agents)
     g = StateGraph(st.RunState)
     for name in NODES:
         g.add_node(name, getattr(nodes, name))
     g.add_edge(START, "intake")
-    targets = {n: n for n in NODES if n != "intake"}
-    for name in NODES:
-        if name != "finish":
-            g.add_conditional_edges(name, lambda s: s.next_node, targets)
+    for name, targets in next_nodes().items():
+        g.add_conditional_edges(name, lambda s: s.next_node, {t: t for t in sorted(targets)})
     g.add_edge("finish", END)
     return g.compile(checkpointer=checkpointer)
 

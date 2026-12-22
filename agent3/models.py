@@ -109,12 +109,17 @@ class Limits(_Strict):
     """Study limits. Filled from configuration, passed explicitly to the tools."""
 
     v_min_pu: float = Field(
-        default=0.95, description="NY DPS interconnection criteria: undervoltage > 95% / overvoltage < 105% at primary nodes."
+        default=0.95, description="ANSI C84.1 Range A, lower limit (114 V on a 120 V base). Applied at every node on "
+        "the feeder, primary nodes included, as in Sandia SAND2013-7058C (full citation: config.py)."
     )
     v_max_pu: float = Field(
-        default=1.05, description="NY DPS interconnection criteria: undervoltage > 95% / overvoltage < 105% at primary nodes."
+        default=1.05, description="ANSI C84.1 Range A, upper limit (126 V on a 120 V base). Applied at every node on "
+        "the feeder, primary nodes included, as in Sandia SAND2013-7058C (full citation: config.py)."
     )
-    thermal_limit_pct: float = Field(default=100.0, description="Percent of the element's rating.")
+    thermal_limit_pct: float = Field(
+        default=100.0, description="Percent of the element's rating. 100% of the normal rating, as in Sandia "
+        "SAND2013-7058C (full citation: config.py)."
+    )
     current_limit_type: Literal["norm_amps"] = Field(
         default="norm_amps", description="Normal rating. Emergency rating is a future option."
     )
@@ -280,7 +285,7 @@ class ConnectionPlan(_Strict):
 
     chosen_bus: str = Field(description="The bus from the form.")
     chosen_bus_kv_ll: float = Field(description="Its kV line-to-line (kv_base x sqrt(3)).")
-    chosen_bus_level: BusLevel = Field(description="low_voltage: <= 1 kV line-to-line; feeder: > 1 and <= 33 kV.")
+    chosen_bus_level: BusLevel = Field(description="low_voltage: <= 1 kV line-to-line; feeder: > 1 and <= 27 kV.")
     action: ConnectionAction
     building_bus: str = Field(description="The low-voltage bus the station's loads connect to.")
     building_bus_kv_ll: float
@@ -334,7 +339,7 @@ class VoltageViolation(_Strict):
         default="primary",
         description="Voltage level of the node's bus, by its line-to-line kV (kv_base x sqrt(3)): 'service' (<= 1 kV, "
         "ANSI low voltage, ANSI C84.1 Range A at the service point), 'primary' (> 1 and < 100 kV, medium voltage, "
-        "NY DPS criteria at primary nodes), 'not_assessed' (>= 100 kV), 'unknown' (kv_base missing or 0). "
+        "the same Range A limits, as in Sandia SAND2013-7058C), 'not_assessed' (>= 100 kV), 'unknown' (kv_base missing or 0). "
         "Default 'primary': results from before this field existed.",
     )
 

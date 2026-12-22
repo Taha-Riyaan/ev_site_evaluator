@@ -58,8 +58,8 @@ class Agent3Settings(FlowSettings):
     primary_max_kv_ll: float = Field(
         default=DEFAULT_PRIMARY_MAX_KV_LL, validation_alias="AGENT3_PRIMARY_MAX_KV_LL",
         description="Buses above the service boundary and strictly below this line-to-line kV are 'primary' level "
-        "(ANSI C84.1 medium voltage, 1 to 100 kV; NY DPS criteria). At or above it: high voltage and above, "
-        "'not_assessed' (outside a distribution study).",
+        "(ANSI C84.1 medium voltage, 1 to 100 kV; the same Range A limits, as in Sandia SAND2013-7058C). At or above "
+        "it: high voltage and above, 'not_assessed' (outside a distribution study).",
     )
 
     skill_path: Path = Field(

@@ -16,8 +16,8 @@ An agentic tool that evaluates **one EV charging site** a user enters. It checks
 
 ## Design records (read before changing architecture)
 - `docs/design_decisions.md`: system-wide decisions. **Authoritative**: where anything conflicts with it, it wins.
-- `docs/agent_contracts/`: the contracts between agents (Orchestrator, Result Checker, Interpreter, Reviewer).
-- `docs/agent3_record.md`: everything decided and found for Agent 3.
+- `docs/agent_contracts/`: the contracts between agents (Orchestrator, Grid Agent, Result Checker, Interpreter, Reviewer).
+- `docs/agent3_record.md`: everything decided and found for Agent 3 (its contract, `agent_contracts/agent3_grid_agent.md`, is the current summary).
 - `docs/ui_record.md`: the web UI and HTTP API.
 - `docs/grid_data_sources.md`: data sources (utilities don't publish usable distribution models, so synthetic and IEEE test feeders are used).
 - `docs/powermcp_tool_inventory.md`: PowerMCP tools (OpenDSS section in full).

@@ -4,7 +4,7 @@
 
 This contract records what the Orchestrator takes in, how it routes the run and what it returns.
 - **System-wide rules:** `claude/EV_Siting_Design_Decisions.md` (protected, authoritative).
-- **The agents it calls:** Agent 3 (`claude/Agent3_Grid_Agent_Record.md`), Agent 4 (`claude/agent_contracts/agent4_result_checker.md`), Agent 5 (`claude/agent_contracts/agent5_interpreter.md`), Agent 6 (`claude/agent_contracts/agent6_reviewer.md`).
+- **The agents it calls:** Agent 3 (`claude/agent_contracts/agent3_grid_agent.md`; history in `claude/Agent3_Grid_Agent_Record.md`), Agent 4 (`claude/agent_contracts/agent4_result_checker.md`), Agent 5 (`claude/agent_contracts/agent5_interpreter.md`), Agent 6 (`claude/agent_contracts/agent6_reviewer.md`).
 - **The web form and HTTP API around it:** `claude/UI_Record.md` (summary in §2.13).
 
 **Format.** Field tables use the same layout as the Agent 4 and 5 contracts: name, type, whether it's required, meaning, example. Every field is meant to map one-to-one onto a Pydantic model.
@@ -50,18 +50,18 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | Agent 3 `bus_not_found` | **Stop with `bus_not_found`.** Since 2026-11-22 Agent 3's code preflight finds it before any LLM call ($0) |
 | Agent 3 `phase_mismatch` | Back to the user, with the reason. **Never pick another bus automatically:** that would silently change the user's site. (Suggesting a nearby three-phase bus was an Agent 2 idea; out of scope.) Since 2026-11-22 found in Agent 3's code preflight ($0) |
 | Agent 3 `multiple_service_transformers` *(2026-11-30)* | **Stop** (`R-A3-MULTIPLE-TRANSFORMERS`): the bus feeds several buildings; the message lists their building buses. Never pick one automatically. Found in Agent 3's code preflight ($0) |
-| Agent 3 `bus_level_not_supported` *(2026-11-30)* | **Stop** (`R-A3-BUS-LEVEL`): the bus's voltage doesn't suit the station (DC fast on a low-voltage bus, any bus above 33 kV, a Level 2 step-down above 600 V). Preflight, $0 |
-| Agent 3 `station_too_large` *(2026-11-30)* | **Stop** (`R-A3-STATION-TOO-LARGE`): above the largest standard transformer. Preflight, $0 |
-| Agent 3 `charger_add_failed`, `step_limit_reached` | Rerun Agent 3 **once**, then stop |
+| Agent 3 `bus_level_not_supported` *(2026-11-30)* | **Stop** (`R-A3-BUS-LEVEL`): the bus's voltage doesn't suit the station (DC fast on a low-voltage bus, any bus above 27 kV, a Level 2 step-down above 600 V). Preflight, $0 |
+| Agent 3 `station_too_large` *(2026-11-30)* | **Stop** (`R-A3-STATION-TOO-LARGE`): above the largest listed transformer size (outside what this tool models). Preflight, $0 |
+| Agent 3 `charger_add_failed`, `step_limit_reached` | Reroute to Agent 3 **once**, then stop |
 | Agent 3 `base_not_converged` | Stop: the feeder itself doesn't solve, and Agent 3 already retried |
 | Agent 3 `charger_not_converged` | **Report to the user that the feeder couldn't be solved with this charger, with no verdict and no stated cause.** The cause is unknown until it's investigated: it could be a real "load too large" result or purely numerical. A natural case for follow-up studies (D) later |
-| Agent 3 `unexpected_error` | It also covers non-service failures: three invalid submissions, no submission, a bad server command, missing tools, and (since 2026-11-22) the preflight's buses table failing twice. **Retry once, after a wait, only when the LLM call itself failed** (a service problem), which Agent 3 marks with **`GridResult.llm_call_failed`** (set by its runner, never by the LLM; added in phase 4, replacing a match on the reason text). Otherwise stop without a retry, with stop reason `grid_study_failed`, since a rerun costs about $1.2–1.4 (measured v0.2.0, §6; about $0.4–0.5 since v0.3; **about $0.12–0.16 with prompt caching since 2026-11-23**) and can't help *(decided in phase 0; marker phase 4; cost updated 2026-11-15)* |
+| Agent 3 `unexpected_error` | It also covers non-service failures: three invalid submissions, no submission, a bad server command, missing tools, and (since 2026-11-22) the preflight's buses table failing twice. **Retry once, after a wait, only when the LLM call itself failed** (a service problem), which Agent 3 marks with **`GridResult.llm_call_failed`** (set by its runner, never by the LLM; added in phase 4, replacing a match on the reason text). Otherwise stop without a retry, with stop reason `grid_study_failed`, since a reroute to Agent 3 costs about $1.2–1.4 (measured v0.2.0, §6; about $0.4–0.5 since v0.3; **about $0.12–0.16 with prompt caching since 2026-11-23**) and can't help *(decided in phase 0; marker phase 4; cost updated 2026-11-15)* |
 | Agent 4 `proceed` / `proceed_with_warnings` | On to Agent 5. `needs_review` must appear in the final output |
-| Agent 4 `blocked` | Rerun Agent 3 **once** (most likely a copying slip). **If the rerun is blocked again, stop with `blocked_by_checker`** (not `limit_reached`) *(phase 3)*. Agent 4's `suggested_next` is advice only |
+| Agent 4 `blocked` | Reroute to Agent 3 **once** (most likely a copying slip). **If the new result is blocked again, stop with `blocked_by_checker`** (not `limit_reached`) *(phase 3)*. Agent 4's `suggested_next` is advice only |
 | Agent 5 `ok` *(2026-12-07)* | On to Agent 6, pass 1 (`R-A5-OK`) |
 | Agent 5 failure | The escalation ladder (2.5) |
-| The review-driven Agent 5 rerun fails (all its attempts), after a **major issue** *(2026-12-07)* | The final output with the response Agent 6 flagged on pass 1 and the notice `review_flagged_issue`. No escalation, no further reruns (`R-A5-REVIEW-RERUN-FAILED`) |
-| The review-driven Agent 5 rerun fails, after a **failed review** *(2026-12-07)* | The final output with the pass-1 response and the notice `review_unavailable` (`R-A5-REVIEW-RERUN-FAILED-NO-REVIEW`) |
+| The review-driven reroute to Agent 5 fails (all its attempts), after a **major issue** *(2026-12-07)* | The final output with the response Agent 6 flagged on pass 1 and the notice `review_flagged_issue`. No escalation, no further reroutes (`R-A5-REVIEW-RERUN-FAILED`) |
+| The review-driven reroute to Agent 5 fails, after a **failed review** *(2026-12-07)* | The final output with the pass-1 response and the notice `review_unavailable` (`R-A5-REVIEW-RERUN-FAILED-NO-REVIEW`) |
 | Agent 6 `approved` / `edited`, either pass *(2026-12-07)* | The final output, with `ReviewResult.interpretation` (`R-A6-APPROVED`, `R-A6-EDITED`) |
 | Agent 6 `major_issue`, pass 1 *(2026-12-07)* | Back to Agent 5 once, with the issue's reason as guidance (after the number check, 2.7), then Agent 6 pass 2 (`R-A6-ISSUE-PASS1`). Past a limit: the pass-1 response with `review_flagged_issue` |
 | Agent 6 `failed`, pass 1 *(2026-12-07)* | Back to Agent 5 once, with the template note "Agent 6 could not produce a valid review of this response; write it again, clearly and checked against the data." (not number-checked), then Agent 6 pass 2 (`R-A6-FAILED-PASS1`). Past a limit: the pass-1 response with `review_unavailable` |
@@ -75,15 +75,15 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 - **`notice`:** the notice the rule adds to the final output when it ends the run;
 - **`on_limit_notice`:** when set, a move past a limit doesn't stop the run; it ends with the pass-1 response and this notice.
 
-`review_flagged_issue` only follows a real major issue; a failed review always gives `review_unavailable` (Taha, 2026-12-07). The rule a failed review-driven rerun takes is chosen from the last Agent 6 history entry, since the review slot is cleared by then.
+`review_flagged_issue` only follows a real major issue; a failed review always gives `review_unavailable` (Taha, 2026-12-07). When the review-driven reroute to Agent 5 fails, the rule is chosen from the last Agent 6 history entry, since the review slot is cleared by then.
 
-**Later (medium priority):** rerunning Agent 3 once when Agent 4's LLM rates a result `implausible`, instead of only flagging it (Agent 4 contract §13).
+**Later (medium priority):** a reroute to Agent 3 when Agent 4's LLM rates a result `implausible`, instead of only flagging it (Agent 4 contract §13).
 
 ### 2.5 Agent 5 escalation
 - **Agent 5 makes up to 3 attempts itself.** If they all fail, it returns a failure report: the type of failure (service or output), the error from each attempt, its last output, and which rules fired.
 - **The Orchestrator then decides:**
-  - **A service problem** (API, rate limit, network): wait, then rerun Agent 5. That's cheap, since the grid results are kept. **The wait is `AGENT1_RETRY_WAIT_SECONDS`, default 10 s:** the builder's choice, a convention rather than a sourced number.
-  - **An output problem:** rerun Agent 5 with a **different model** (`AGENT1_ESCALATION_MODEL`, optional) and/or a **corrective note** (`guidance`), e.g. *"Your verdict 'good' isn't allowed: rule V-A1 fired (new overvoltage at 150r). Choose marginal or bad, and explain why."*
+  - **A service problem** (API, rate limit, network): wait, then reroute to Agent 5. That's cheap, since the grid results are kept. **The wait is `AGENT1_RETRY_WAIT_SECONDS`, default 10 s:** the builder's choice, a convention rather than a sourced number.
+  - **An output problem:** reroute to Agent 5 with a **different model** (`AGENT1_ESCALATION_MODEL`, optional) and/or a **corrective note** (`guidance`), e.g. *"Your verdict 'good' isn't allowed: rule V-A1 fired (new overvoltage at 150r). Choose marginal or bad, and explain why."*
   - **A problem upstream** (data missing or inconsistent): reroute to Agent 4 or Agent 3. **No code rule detects this,** since Agent 5's failure report has no "upstream" field. **It's left to the bounded LLM** (2.7), which may pick `back_to_agent3/4` when Agent 5 fails *(phase 3; `back_to_agent2` removed 2026-11-22)*.
   - **No template fits and no escalation model is set:** the bounded LLM decides.
   - **Last resort** *(refined in phase 0)*:
@@ -91,24 +91,25 @@ This contract records what the Orchestrator takes in, how it routes the run and 
     - **If only V-C2 or V-C3 fired, or none:** no verdict. Stop with `interpretation_failed` (or `service_unavailable` if the failures were service ones). V-C2 and V-C3 aren't violations, so they can't justify "bad".
     - **A stopped run keeps Agent 5's failure report in the `interpretation` slot,** for tracing *(phase 3)*.
 - **Guardrails:**
-  1. The guidance can't override the rules; Agent 5's rule check applies on every rerun.
+  1. The guidance can't override the rules; Agent 5's rule check applies after every reroute to it.
   2. The guidance must not add new facts or numbers.
-  3. Who writes the note: a code template for known failures, the Orchestrator's LLM only for unusual ones (2.7). When the bounded LLM reruns Agent 5, its optional `note` becomes the guidance. The note is checked in code for new numbers before use (2.7; closed in phase 5).
+  3. Who writes the note: a code template for known failures, the Orchestrator's LLM only for unusual ones (2.7). When the bounded LLM reroutes to Agent 5, its optional `note` becomes the guidance. The note is checked in code for new numbers before use (2.7; closed in phase 5).
 
 ### 2.6 Limits
-- **Conventions, not sourced numbers** (settings with the `AGENT1_` prefix):
-  - Agent 3 reruns: at most 1 per run
-  - Orchestrator-driven Agent 5 reruns: at most 2
-  - total reroutes: at most 3
-- **Reaching a limit stops the run,** with the stop reason `limit_reached`. **The `user_message` names the last underlying failure,** so the real reason isn't hidden. A failed Agent 3 rerun also ends in `limit_reached`, **except a second Agent 4 block, which ends in `blocked_by_checker`** (2.4).
-- **What counts as a reroute:** every move that isn't forward along the normal path. A rerun counts against its own agent's limit **and** against the total *(decided in phase 0)*.
-- **The review-driven Agent 5 rerun** *(2026-12-07)*: at most one per run. It counts against the Agent 5 reruns (2) and the total (3). **Past a limit it doesn't stop the run:** the pass-1 response goes to the user with its notice (`on_limit_notice`, 2.4).
+- **A reroute** is any move off the normal path: running the agent that just ran again, going back to an earlier agent, or waiting and retrying. All three are handled the same way. **"Rerun" means the same thing as reroute;** the code still uses it in names (`rerun_<agent>`, `agent3_reruns`, `agent5_reruns`, `AGENT1_MAX_AGENT3_RERUNS`, `AGENT1_MAX_AGENT5_RERUNS`).
+- **Limits per run** (settings with the `AGENT1_` prefix; conventions, not sourced numbers):
+  - reroutes in total: at most 3
+  - reroutes to Agent 3: at most 1
+  - reroutes to Agent 5: at most 2 (Agent 5's own attempts aren't counted)
+- **Counting** *(decided in phase 0)*: each reroute adds 1 to the total, and 1 to its target's limit if the target is Agent 3 or 5. Agents 4 and 6 have no limit of their own, so only the total caps reroutes to them. Forward moves and stops aren't counted.
+- **Reaching a limit stops the run,** with the stop reason `limit_reached`. **The `user_message` names the last underlying failure,** so the real reason isn't hidden. A failed reroute to Agent 3 also ends in `limit_reached`, **except a second Agent 4 block, which ends in `blocked_by_checker`** (2.4).
+- **The review-driven reroute to Agent 5** *(2026-12-07)*: at most one per run. It counts against the Agent 5 limit (2) and the total (3). **Past a limit it doesn't stop the run:** the pass-1 response goes to the user with its notice (`on_limit_notice`, 2.4).
 - **A cost ceiling per run is deferred** (low priority). The Orchestrator **logs the token use of every step from the start** (4.5), so the ceiling can come from real data.
 
 ### 2.7 Code first, with a bounded LLM
 - **Code handles every known outcome:** the routing table, the form intake, the template notes.
 - **The LLM is consulted only when no rule matches an outcome,** and **it picks from a fixed list of allowed actions:**
-  - rerun the agent that just ran
+  - reroute to the agent that just ran
   - go back to an earlier agent
   - stop and report
 
@@ -118,24 +119,24 @@ This contract records what the Orchestrator takes in, how it routes the run and 
   - **A pick outside the list, or a failed call, stops the run.**
   - When it stops a run, the stop reason depends on which agent just ran: Agent 3 → `grid_study_failed`, Agent 4 → `blocked_by_checker`, Agent 5 → `interpretation_failed`.
   - Its model is `AGENT1_LLM_MODEL` (default: `FLOW_LLM_MODEL`).
-  - **Its note is checked in code before Agent 5 sees it** *(phase 5)*: any number not found in Agent 5's failure report or the `GridResult` rejects the note, and Agent 5 reruns without guidance. This closes the guardrail 2 gap (2.5).
+  - **Its note is checked in code before Agent 5 sees it** *(phase 5)*: any number not found in Agent 5's failure report or the `GridResult` rejects the note, and the reroute to Agent 5 goes ahead without guidance. This closes the guardrail 2 gap (2.5).
 - **Agent 6's major-issue reason gets the same check, with two differences** *(2026-12-07)*:
   - checked against Agent 5's whole input (`GridResult`, `CheckResult`, station profile and `RelativeFacts`);
   - a number passes if it equals a data value or its magnitude (sign dropped), exactly or rounded to the digits shown;
   - digits inside identifiers don't count: agent names ("Agent 4"), rule and check IDs (V-A1, C04, Q2), and element or node names in the input.
-  - A rejected reason means Agent 5 reruns without guidance; the route says so. The bounded LLM's note check stays exact.
+  - A rejected reason means the reroute to Agent 5 goes ahead without guidance; the route says so. The bounded LLM's note check stays exact.
 - **The LLM also writes unusual corrective notes.**
 
 ### 2.8 Reroute invalidation
 - **When the run goes back to an earlier agent, every later slot in the state is cleared.**
 - **The full history stays on disk** (`attempt_N/` folders are never overwritten).
-- **Clearing only ever goes downstream:** a cheap Agent 5 rerun never clears Agent 3's or Agent 4's results.
-- **The target's own slot stays until its rerun replaces it** *(phase 4)*.
-- **The review-driven Agent 5 rerun** clears the `review` slot. The pass-1 response is kept in `flagged_interpretation` (4.4), outside the cleared slots; the pass-1 review stays on disk (`agent6/`, pass 2 in `agent6/attempt_2/`) *(2026-12-07)*.
+- **Clearing only ever goes downstream:** a cheap reroute to Agent 5 never clears Agent 3's or Agent 4's results.
+- **The target's own slot stays until the reroute's new result replaces it** *(phase 4)*.
+- **The review-driven reroute to Agent 5** clears the `review` slot. The pass-1 response is kept in `flagged_interpretation` (4.4), outside the cleared slots; the pass-1 review stays on disk (`agent6/`, pass 2 in `agent6/attempt_2/`) *(2026-12-07)*.
 
 ### 2.9 Run bookkeeping
 - **The Orchestrator creates the run ID** (the current format, `<UTC stamp>_<hex>`) and passes it to every agent. Agent 3 already accepts one.
-- **One folder per run,** with a subfolder per agent: `agentN/` on the first run, `agentN/attempt_N/` on reruns *(decided in phase 0)*.
+- **One folder per run,** with a subfolder per agent: `agentN/` on the first run, `agentN/attempt_N/` after a reroute to it *(decided in phase 0)*.
   - **Agents 4 and 5** take an optional `attempt` argument for this.
   - **Agent 3** takes an optional `run_dir` argument (approved; added in phase 4; default behaviour unchanged).
 - **A history log entry per step** (4.5).
@@ -253,8 +254,8 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 - `form`: the form as entered, which may be invalid;
 - routing bookkeeping: `next_node`, `attempts`, `stop` (`StopInfo`), `assignment` (the rule-assigned verdict), `pending_choice` (`PendingChoice`, the bounded LLM's question), `agent5_guidance`, `agent5_model`.
 - *(2026-12-07, Agent 6)*:
-  - `review_pass`: 1 or 2, the pass of the next review; 2 once the review-driven Agent 5 rerun has been ordered;
-  - `flagged_interpretation`: the pass-1 response, kept outside the cleared slots, delivered if the review-driven rerun fails;
+  - `review_pass`: 1 or 2, the pass of the next review; 2 once the review-driven reroute to Agent 5 has been ordered;
+  - `flagged_interpretation`: the pass-1 response, kept outside the cleared slots, delivered if the review-driven reroute fails;
   - `review_notice`: the review notice for the final output, set by the rule that ends the run.
 
 ### 4.5 The history log: `HistoryEntry`
@@ -263,14 +264,14 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 |---|---|---|---|---|
 | `step` | whole number | yes | Order in the run | `3` |
 | `agent` | one of `orchestrator` / `agent3` … `agent6` *(`agent2` removed 2026-11-22)* | yes | Who ran | `agent3` |
-| `attempt` | whole number | yes | 1 for the first run of that agent, 2 for a rerun… | `1` |
+| `attempt` | whole number | yes | 1 for the first run of that agent, 2 after a reroute to it… | `1` |
 | `started_at`, `ended_at` | timestamps | yes | — | — |
 | `outcome` | text | yes | The agent's status or outcome | `ok` |
 | `route` | text | yes | Where the run went next, and the rule that sent it there (a table row, or `llm_choice`) | `→ agent4 (normal path)` |
 | `llm_model` | text, or empty | no | The model that used the tokens, needed to price them *(added in phase 3)*. Several models in one step are joined, e.g. `a+b`. A run stopped in Agent 3's preflight still carries the configured model, though no LLM ran | `claude-sonnet-5-5` |
 | `input_tokens`, `output_tokens` | whole numbers, or empty | no | Token use, from LangChain's usage report. Empty for steps without an LLM. **`input_tokens` is the total, including cache reads and writes** | `1400000`, `9000` |
 | `tokens_by_model` | `{model: {input_tokens, output_tokens, cache_read_tokens, cache_write_tokens}}`, or empty | no | Token use per model, as the provider names it. **Prices are matched on these keys** (not on `llm_model`), and a step with several models is priced per model and summed *(phase 5)*. **The cache fields** *(2026-11-23)* come from LangChain's `input_token_details`: `cache_read_tokens` = `cache_read`; `cache_write_tokens` = `ephemeral_5m_input_tokens` if present, otherwise `cache_creation` (1-hour writes are never requested). Default 0, so older logs still load and price as before | `{"claude-sonnet-5-5": {...}}` |
-| `note` | text | no | e.g. the guidance used for an Agent 5 rerun | — |
+| `note` | text | no | e.g. the guidance used for a reroute to Agent 5 | — |
 
 **Cost is worked out from the tokens** with a price table in configuration, so a price change doesn't change the logs.
 - **The price table is the setting `FLOW_LLM_PRICES`:** `{"<model name>": {"input_usd_per_mtok": …, "output_usd_per_mtok": …, "cache_read_usd_per_mtok": …, "cache_write_usd_per_mtok": …}}`. The two cache fields are optional *(added 2026-11-23)*; `cache_write_usd_per_mtok` is the **5-minute** write price.
@@ -346,10 +347,10 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
 1. ~~**The routing table as code**~~ **Done** (phases 3–4; 2.4).
 2. ~~**The test plan**~~ **Done offline** (phase 4): every route in 2.4 run through the graph with stand-in agents, plus the limits, clearing, escalation, the bounded LLM and resuming from a checkpoint.
 3. ~~**Phase 5**~~ **Done.** The entry point is `python -m agent1.run` (`--bus`, `--model-file`, the station options e.g. `--station-type dc_fast --ports 4 --kw-per-port 150`, `--form`, `--resume`, `--load-levels standard`, `--standin` for a free full run; exit codes 0 completed, 2 stopped, 1 failed). *(`--demo` removed 2026-11-22.)* 368 offline tests passed at the time. *(The second entry point, the HTTP API, came 2026-11-22: 2.13.)*
-   - **First live run** (2026-11-09, run `20261109T111420Z_46a68d`, `demo_site_a`, 4 × 150 kW `dc_fast`): `completed` on the first attempt, no reruns. **Marginal, limited confidence** (only C-1 fired). Notices `not_reviewed`, `illustrative_mapping`.
+   - **First live run** (2026-11-09, run `20261109T111420Z_46a68d`, `demo_site_a`, 4 × 150 kW `dc_fast`): `completed` on the first attempt, no reroutes. **Marginal, limited confidence** (only C-1 fired). Notices `not_reviewed`, `illustrative_mapping`.
    - **Tokens and cost** (at $2 / $10 per million): Agent 3 634,432 in / 4,992 out, $1.32; Agent 4 $0.02; Agent 5 $0.04; **total $1.38**.
    - **Fixed after that run** (Agent 5 contract §15): placeholder thermal results no longer drive the verdict; Agent 5's check 7 (rule IDs must have fired); no calculated numbers in sentences; `method="json_schema"` everywhere, with `Point.values` as a list. **Live recheck of Agents 4–5** (`python -m agent1.recheck`, run `20261109T112913Z_aecbe6`): good, limited confidence, no warnings, $0.056. 389 offline tests pass.
-4. **Live runs, 2026-11-15** (Toronto time; the run IDs are UTC, so they read 2026-11-16. All on the IEEE 123-bus, `dc_fast` at 150 kW per port; costs at $2 / $10 per million). Every run took the expected route with no reruns. *(History: demo mode and the LLM bus check have since been removed; see item 7.)*
+4. **Live runs, 2026-11-15** (Toronto time; the run IDs are UTC, so they read 2026-11-16. All on the IEEE 123-bus, `dc_fast` at 150 kW per port; costs at $2 / $10 per million). Every run took the expected route with no reroutes. *(History: demo mode and the LLM bus check have since been removed; see item 7.)*
 
 | Run | Site | Load | Result | Agent 3 (in / out tokens, cost) | Agent 4 | Agent 5 | Total |
 |---|---|---|---|---|---|---|---|
@@ -365,10 +366,10 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
    Notices: `not_reviewed` on every run, plus `illustrative_mapping` on the two demo-mode runs. All the expected verdicts in the contracts held (600 kW good, 3 MW bad on 150r.2).
    - **Measured cost:** a completed run costs **$1.26–1.48** (five runs, including 2026-11-09), and Agent 3 is about 95% of it: $1.21–1.36 at 480–600 kW, $1.41 at 3 MW. Agents 4 and 5 together cost $0.06–0.07. A stop at Agent 3's bus check cost **$0.18** (three runs; **$0 since 2026-11-22**, when the check moved to the code preflight). A missing model file costs **$0**.
 5. **First full run on a large feeder** (2026-11-16, run `20261116T090135Z_3d4b23`, Agent 3 v0.3.1): IEEE 8500-node, `--bus m1047325 --model-file …\8500-Node\Master.dss`, `dc_fast` 4 × 150 kW.
-   - **Outcome:** `completed` on the first attempt, no reruns. Route: R-A3-OK → R-A4-PROCEED-WITH-WARNINGS (C04) → R-A5-OK.
+   - **Outcome:** `completed` on the first attempt, no reroutes. Route: R-A3-OK → R-A4-PROCEED-WITH-WARNINGS (C04) → R-A5-OK.
    - **Verdict:** **bad, limited**. V-A1 to V-A4 and C-2 fired. Limiting factor `sx2748781a.1` (undervoltage, 0.9158 pu). Notice `not_reviewed`.
    - **Cost:** $0.7697 (Agent 3 251,254 / 4,066 tokens, $0.5432; Agent 4 41,713 / 1,726, $0.1007; Agent 5 50,317 / 2,520, $0.1258). Agents 4 and 5 cost more than on the 123-bus because they receive the full violation lists. Findings: Agent 3 record §13.
-6. **First live run at `--load-levels standard`** (2026-11-22, run `20261122T182118Z_1a033f`, Agent 3 v0.3.3): IEEE 8500-node, 600 kW `dc_fast` at `m1047325`. Every level `completed` on the first attempt, no reruns; notice `not_reviewed` on each.
+6. **First live run at `--load-levels standard`** (2026-11-22, run `20261122T182118Z_1a033f`, Agent 3 v0.3.3): IEEE 8500-node, 600 kW `dc_fast` at `m1047325`. Every level `completed` on the first attempt, no reroutes; notice `not_reviewed` on each.
 
 | Level | Child run | Route | Verdict | Agent 3 (in / out, cost) | Agent 4 | Agent 5 | Total |
 |---|---|---|---|---|---|---|---|
@@ -383,7 +384,7 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
    - **Stand-in pipeline runs** (`--station-type dc_fast --ports 4 --kw-per-port 150 --standin`): bus 60 completed (good, limited, 4 steps); bus 26 stopped with `phase_mismatch` (exit 2); bus 999 stopped with `bus_not_found` (exit 2).
    - **Choices made in the build:** `bus` and `model_file` are stripped and must not be blank (blank bus → `invalid_input`, where Agent 2 used to give `site_not_resolved`); the "bounded LLM goes back to an earlier agent" test now uses Agent 5 → Agent 3; a run stopped in the preflight keeps `llm_model` set to the configured model (as existing preflight stops already did).
    - **Follow-up:** the UI (branch `origin/ui`) still sends `mode: "developer"`, which the form now rejects (every request fails with a 422). Fix: delete the `mode` line from `front_end/script.js` and from both payloads in `back_end/test_main.py`, and remove `"agent2", "agent2.testing"` from the UI's `pyproject.toml` package list. *(Done in the UI rework, 2026-11-22; UI record.)*
-8. **Agent 3 prompt caching and cache-aware cost logging** (2026-11-23; built by Claude Code; Agent 3 record §16). 568 offline tests pass (553 before); stand-in checklist 37/37. **Live runs, Agent 3 v0.3.4 with caching** (`dc_fast` 4 × 150 kW; no reruns; notice `not_reviewed`):
+8. **Agent 3 prompt caching and cache-aware cost logging** (2026-11-23; built by Claude Code; Agent 3 record §16). 568 offline tests pass (553 before); stand-in checklist 37/37. **Live runs, Agent 3 v0.3.4 with caching** (`dc_fast` 4 × 150 kW; no reroutes; notice `not_reviewed`):
 
 | Run | Feeder, bus | Result | Agent 3 (in / out, cost) | Agent 4 | Agent 5 | Total |
 |---|---|---|---|---|---|---|
@@ -395,7 +396,7 @@ Each slot is written only by its agent's node wrapper. Going back to an earlier 
    - **On the 8500, Agents 4 and 5 now cost more than Agent 3** ($0.25 of $0.42), because they receive the full violation lists (overview §7.3: counts plus worst-10 tables).
 9. **Agent 6 (Reviewer) wired in** (2026-12-07, built by Claude Code from `claude/agent_contracts/agent6_reviewer.md`; git by Taha). Routes 2.4, limits 2.6, number check 2.7, clearing 2.8, final output 2.11 and 4.6, state 4.4. Agent 6's own build notes and its live rechecks: Agent 6 contract §16.
    - **Tests:** 835 offline tests pass (710 before; Agent 6's own and the review routes through the graph among the new ones). Stand-in checklist **75/75**. Stand-in pipeline runs complete (5 steps, `R-A6-APPROVED`), plain and with `--load-levels standard`.
-   - **First full live run with Agent 6** (`dc_fast` 4 × 150 kW; no reruns; no notices):
+   - **First full live run with Agent 6** (`dc_fast` 4 × 150 kW; no reroutes; no notices):
 
 | Run | Feeder, bus | Result | Agent 3 (in / out, cost) | Agent 4 | Agent 5 | Agent 6 | Total |
 |---|---|---|---|---|---|---|---|
