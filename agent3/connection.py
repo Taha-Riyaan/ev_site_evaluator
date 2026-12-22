@@ -35,9 +35,9 @@ KV_REL_TOL = 1e-9  # kv_base x sqrt(3) is rounded: a bus exactly on a boundary m
 
 # --- Bus levels (build plan §3.1). Line-to-line kV = kv_base x sqrt(3) ---
 # Low voltage: <= the project's 'service' level (AGENT3_SERVICE_MAX_KV_LL, default 1 kV, ANSI C84.1).
-# Feeder: above it and up to 33 kV: Con Edison's E-Mobility Interconnection Guide offers service only up to
-# 33 kV (its high-tension tier: 4, 13, 27 or 33 kV).
-FEEDER_MAX_KV_LL = 33.0
+# Feeder: above it and up to 27 kV: the highest primary voltage rating of Con Edison's pad-mounted transformers
+# (EO-6229, Rev 8, 2023, §3.2: 4, 13 or 27 kV, or 13/4 kV dual-rated). A bus above it is rejected.
+FEEDER_MAX_KV_LL = 27.0
 # Level 2 needs 208 or 240 V (NREL/TP-5400-74538, Bennett et al. 2019, §3.1): a three-phase low-voltage bus up to
 # 240 V line-to-line is the building bus itself.
 LEVEL2_DIRECT_MAX_KV_LL = 0.240
@@ -201,7 +201,7 @@ def plan_connection(request: GridRequest, buses: dict, transformers: Optional[di
     kw_per_port = c.kw_per_port if c.kw_per_port is not None else c.kw
     full_load_kva = ports * kw_per_port  # a utility sizes for the peak: simultaneity not applied; pf 1.0 -> kVA = kW
 
-    # --- §3.1: above 33 kV -> reject ---
+    # --- §3.1: above 27 kV -> reject ---
     if not _le(kv_ll, FEEDER_MAX_KV_LL):
         return Stop("bus_level_not_supported",
                     f"bus '{request.bus}' is at {kv_ll!r} kV line-to-line, above {FEEDER_MAX_KV_LL} kV: pick a "
@@ -212,7 +212,7 @@ def plan_connection(request: GridRequest, buses: dict, transformers: Optional[di
     if station == "dc_fast" and level == "low_voltage":
         return Stop("bus_level_not_supported",
                     f"bus '{request.bus}' is a low-voltage bus ({kv_ll!r} kV line-to-line): a DC fast station "
-                    "needs a feeder bus (above 1 kV and up to 33 kV), where a new transformer is added")
+                    "needs a feeder bus (above 1 kV and up to 27 kV), where a new transformer is added")
     if not three:
         return Stop("phase_mismatch", f"bus '{request.bus}' has nodes {sorted(nodes)}; a three-phase site needs 1, 2, 3")
 
@@ -230,8 +230,8 @@ def plan_connection(request: GridRequest, buses: dict, transformers: Optional[di
             kind = "pad-mounted" if role == "feeder_to_building" else "low-voltage dry-type"
             return Stop("station_too_large",
                         f"the station's full load is {full_load_kva!r} kW ({ports} x {kw_per_port!r} kW), above the "
-                        f"largest standard {kind} transformer at {lv_kv * 1000:g} V ({max(sizes):g} kVA, "
-                        f"{size_basis}): the station is too large for a single transformer")
+                        f"largest {kind} transformer size listed at {lv_kv * 1000:g} V ({max(sizes):g} kVA, "
+                        f"{size_basis}): the station is outside what this tool models")
         return PlannedTransformer(name=_free(tx_name, taken_tx, changed), role=role, hv_bus=bus,
                                   lv_bus=_free(bus_name, taken_bus, changed), kv_hv_ll=kv_ll, kv_lv_ll=lv_kv, kva=kva,
                                   xhl_pct=XHL_PCT, size_basis=size_basis, impedance_basis=imp_basis)

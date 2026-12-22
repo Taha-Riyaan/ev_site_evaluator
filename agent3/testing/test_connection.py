@@ -4,7 +4,7 @@ buses and transformers tables, no server, no LLM.
 
     python -m pytest agent3/testing/test_connection.py -q
 
-Covers every row of build plan §3.2 (DC fast) and §3.3 (business Level 2), each stop and its message, the 33 kV
+Covers every row of build plan §3.2 (DC fast) and §3.3 (business Level 2), each stop and its message, the 27 kV
 limit, transformer sizing for both types (exact sizes, rounding up, above the largest), the wire-pair rotation and
 per-pair kW (1 to 6 ports, simultaneity 1.0 and below), name clashes, and the station model's text and checks
 (v0.4.1: the control-state lines; check (a) on a missing, extra, wrong or out-of-order line).
@@ -32,13 +32,13 @@ def ln(kv_ll: float) -> float:
 
 
 # A synthetic feeder: a 4.16 kV three-phase bus, a 4.16 kV two-wire bus, a 480 V three-phase bus, a 208 V
-# three-phase bus, a 120/240 V home secondary (not three-phase), a 33 kV bus, a 34.5 kV bus, a 0.9 kV bus and
+# three-phase bus, a 120/240 V home secondary (not three-phase), a 27 kV bus, a 33 kV bus, a 0.9 kV bus and
 # a bus with no voltage base.
 BUSES = {
-    "name": ["f1", "f2", "lv480", "lv208", "sec1", "hv33", "hv345", "lv900", "nokv", "bldg_a", "bldg_b", "bldg_c"],
+    "name": ["f1", "f2", "lv480", "lv208", "sec1", "hv27", "hv33", "lv900", "nokv", "bldg_a", "bldg_b", "bldg_c"],
     "nodes": [[1, 2, 3], [1, 3], [1, 2, 3], [1, 2, 3], [1, 2], [1, 2, 3], [1, 2, 3], [1, 2, 3], [1, 2, 3],
               [1, 2, 3], [1, 2, 3], [1, 2, 3]],
-    "kv_base": [ln(4.16), ln(4.16), ln(0.48), ln(0.208), 0.12, ln(33.0), ln(34.5), ln(0.9), 0,
+    "kv_base": [ln(4.16), ln(4.16), ln(0.48), ln(0.208), 0.12, ln(27.0), ln(33.0), ln(0.9), 0,
                 ln(0.208), ln(0.208), ln(0.208)],
 }
 
@@ -113,16 +113,16 @@ def test_dc_fast_ignores_an_existing_transformer():
     assert p.action == "new_transformer" and p.transformers[0].kv_lv_ll == 0.48
 
 
-# ---------------------------------------------------------------- §3.1 the 33 kV limit
+# ---------------------------------------------------------------- §3.1 the 27 kV limit
 
 
 @pytest.mark.parametrize("station", ["dc_fast", "level2_commercial"])
-def test_33_kv_is_a_feeder_bus_and_above_is_rejected(station):
-    assert isinstance(plan(req("hv33", station, ports=2, kw_per_port=7 if station != "dc_fast" else 150)),
+def test_27_kv_is_a_feeder_bus_and_above_is_rejected(station):
+    assert isinstance(plan(req("hv27", station, ports=2, kw_per_port=7 if station != "dc_fast" else 150)),
                       ConnectionPlan)
-    out = plan(req("hv345", station, ports=2, kw_per_port=7))
+    out = plan(req("hv33", station, ports=2, kw_per_port=7))
     assert stop(out) == ("bus_level_not_supported", "bus_check")
-    assert "above 33.0 kV: pick a distribution-level bus; stations aren't connected directly at this voltage" in \
+    assert "above 27.0 kV: pick a distribution-level bus; stations aren't connected directly at this voltage" in \
         out.reason
 
 
@@ -242,7 +242,7 @@ def test_sizing_uses_the_full_load_not_simultaneity():
 def test_above_the_largest_size_stops(request_, largest):
     out = plan(request_)
     assert stop(out) == ("station_too_large", "bus_check")
-    assert largest in out.reason and "too large for a single transformer" in out.reason
+    assert largest in out.reason and "outside what this tool models" in out.reason
 
 
 # ---------------------------------------------------------------- wire pairs (§5.2)

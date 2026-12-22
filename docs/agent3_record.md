@@ -1,6 +1,6 @@
 # Agent 3 (Grid Agent): Design Record
 
-2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · **v0.4.0 (2026-11-30 to 2026-12-06): business Level 2 per wire pair and service transformers; section 17** · **v0.4.1 (2026-12-16): the with-station solve starts from the baseline's settled state (Option B); section 18** · last edited 2026-12-16
+2026-11-02 · Taha Riyaan (with John Lopes) · v0.2.0 (2026-11-08; changes in section 12), plus two small changes for the Orchestrator on 2026-11-09 (end of section 12) · **v0.3.0 (2026-11-16): the tool-result wrapper, section 13** · v0.3.1 (2026-11-16): tool-call budget 70; 8500-node tests (end of section 13) · **v0.3.2–0.3.3 (2026-11-16): voltage levels, charger `status=fixed`, load levels, control-iteration limit 100; section 14** · **v0.3.4 (2026-11-22): the bus check moves into the code preflight (with Agent 2's removal); section 15** · **2026-11-23: prompt caching (runner only; procedure 0.3.4 unchanged); section 16** · **v0.4.0 (2026-11-30 to 2026-12-06): business Level 2 per wire pair and service transformers; section 17** · **v0.4.1 (2026-12-16): the with-station solve starts from the baseline's settled state (Option B); section 18** · last edited 2026-12-21
 
 This is the complete record of what was decided for Agent 3, what has been built, and everything noted for the future. For system-wide decisions, see `claude/EV_Siting_Design_Decisions.md`, which is protected and authoritative.
 
@@ -31,7 +31,7 @@ This is the complete record of what was decided for Agent 3, what has been built
 
 | File | What it is |
 |---|---|
-| `runner.py` | The plain loop (`submit_result`, the shared 3-attempt counter, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight (since v0.3.4 also the bus check, `bus_preflight`), one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call. **Since 2026-11-23 also prompt caching** (`with_prompt_cache`, section 16) |
+| `runner.py` | The plain loop (`submit_result`, the 3-attempt counter for failed submissions, one reminder, the tool-call cap: 40, raised to 70 in v0.3.1), preflight (since v0.3.4 also the bus check, `bus_preflight`), one stateful PowerMCP session, LLM errors returned as a failure result, and a log of every model turn and tool call. **Since 2026-11-23 also prompt caching** (`with_prompt_cache`, section 16) |
 | `config.py`, `.env.example` | All machine-specific settings, from `.env` |
 | `mcp_stdio_filter.py` | Keeps OpenDSS's plain-text prints off the MCP channel (section 9) |
 | `run_case.py` | Runs one case from the command line |
@@ -86,7 +86,7 @@ See section 9 for what was tested and found.
 - **A `submit_result` tool (option A).** This keeps it to a single agent. The tool's arguments *are* the typed output.
 - **Validation:**
   - **Valid:** the run ends.
-  - **Invalid:** the errors go back to the LLM. Failed validations count against **the same 3-attempt counter**.
+  - **Invalid:** the errors go back to the LLM. Code allows **3 failed submissions**, counted on their own. The 3 attempts per problem (section 3.3) are an instruction in `SKILL.md`, not counted by code. *(Corrected 2026-12-21.)*
 - **No submission:** if the LLM stops without calling `submit_result`, it gets one reminder (cheap), then the run returns a failure status.
 
 ### 3.5 Output (`AgentSubmission` → `GridResult`)
@@ -157,7 +157,7 @@ All ten steps are mandatory and in this order. The LLM is free in *how* it does 
 - **The loop is plain Python, not LangGraph:** model → tools → model.
   - **`submit_result` called:** validate it, then end, or send the errors back.
   - **No tool call:** remind once, then fail.
-  - **The cap is 70 tool calls** in total (40 until v0.3.1; `AGENT3_MAX_TOOL_CALLS`). Hitting it gives `step_limit_reached` plus partial results.
+  - **The cap is 70 tool calls** in total (40 until v0.3.1; `AGENT3_MAX_TOOL_CALLS`). Hitting it gives `step_limit_reached` with no snapshots: only the connection plan is returned, and the tool results stay in the run folder. *(Corrected 2026-12-21.)*
   - The loop plugs into the outer LangGraph later through a node wrapper. It can be turned into a LangGraph graph if the debugger or checkpointing is wanted.
 - **LLM:** LangChain `init_chat_model`, with the model chosen in configuration. Start with `anthropic:claude-sonnet-5-5`. **API key only**, from the project `.env`.
   - Not a system-wide `ANTHROPIC_API_KEY`: Claude Code would then bill your usage to the API instead of your Pro plan.
@@ -910,8 +910,8 @@ Planned in `docs/businesss_l2_and_service_transformer_build_plan.md` (all decisi
 
 | Chosen bus | DC fast | Business Level 2 |
 |---|---|---|
-| Above 33 kV | stop `bus_level_not_supported` | same |
-| Feeder bus (> 1, ≤ 33 kV), not 3 wires | `phase_mismatch` | `phase_mismatch` |
+| Above 27 kV | stop `bus_level_not_supported` | same |
+| Feeder bus (> 1, ≤ 27 kV), not 3 wires | `phase_mismatch` | `phase_mismatch` |
 | Feeder bus, 3 wires | new pad-mount to a new 480 V building bus | 1 suitable existing transformer (3-phase, high side on the bus, 208 V wye low side): use its building bus · several: stop `multiple_service_transformers` (lists the building buses) · none: new pad-mount to a new 208 V building bus |
 | Low voltage (≤ 1 kV) | stop `bus_level_not_supported` | ≤ 240 V, 3 wires: direct · > 240 V and ≤ 600 V, 3 wires: new dry-type step-down to a new 208 V bus · > 600 V: stop `bus_level_not_supported` · not 3 wires: `phase_mismatch` |
 

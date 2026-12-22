@@ -50,8 +50,8 @@ This contract records what the Orchestrator takes in, how it routes the run and 
 | Agent 3 `bus_not_found` | **Stop with `bus_not_found`.** Since 2026-11-22 Agent 3's code preflight finds it before any LLM call ($0) |
 | Agent 3 `phase_mismatch` | Back to the user, with the reason. **Never pick another bus automatically:** that would silently change the user's site. (Suggesting a nearby three-phase bus was an Agent 2 idea; out of scope.) Since 2026-11-22 found in Agent 3's code preflight ($0) |
 | Agent 3 `multiple_service_transformers` *(2026-11-30)* | **Stop** (`R-A3-MULTIPLE-TRANSFORMERS`): the bus feeds several buildings; the message lists their building buses. Never pick one automatically. Found in Agent 3's code preflight ($0) |
-| Agent 3 `bus_level_not_supported` *(2026-11-30)* | **Stop** (`R-A3-BUS-LEVEL`): the bus's voltage doesn't suit the station (DC fast on a low-voltage bus, any bus above 33 kV, a Level 2 step-down above 600 V). Preflight, $0 |
-| Agent 3 `station_too_large` *(2026-11-30)* | **Stop** (`R-A3-STATION-TOO-LARGE`): above the largest standard transformer. Preflight, $0 |
+| Agent 3 `bus_level_not_supported` *(2026-11-30)* | **Stop** (`R-A3-BUS-LEVEL`): the bus's voltage doesn't suit the station (DC fast on a low-voltage bus, any bus above 27 kV, a Level 2 step-down above 600 V). Preflight, $0 |
+| Agent 3 `station_too_large` *(2026-11-30)* | **Stop** (`R-A3-STATION-TOO-LARGE`): above the largest listed transformer size (outside what this tool models). Preflight, $0 |
 | Agent 3 `charger_add_failed`, `step_limit_reached` | Reroute to Agent 3 **once**, then stop |
 | Agent 3 `base_not_converged` | Stop: the feeder itself doesn't solve, and Agent 3 already retried |
 | Agent 3 `charger_not_converged` | **Report to the user that the feeder couldn't be solved with this charger, with no verdict and no stated cause.** The cause is unknown until it's investigated: it could be a real "load too large" result or purely numerical. A natural case for follow-up studies (D) later |

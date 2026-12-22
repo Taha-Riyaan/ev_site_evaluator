@@ -68,7 +68,7 @@ This contract defines what Agent 3 receives, how a run works and what it returns
 | `AGENT3_LLM_MODEL` | not set | Overrides `FLOW_LLM_MODEL` (default `anthropic:claude-sonnet-5-5`) for this agent |
 | `AGENT3_PROMPT_CACHE` | `true` | Anthropic prompt caching on the direct API (about −70% cost); other providers cache automatically |
 | `AGENT3_MAX_TOOL_CALLS` | 70 | The tool-call budget (`submit_result` and `read_artifact` count; preflight calls don't) |
-| `AGENT3_MAX_ATTEMPTS` | 3 | Attempts per problem, shared with failed submissions |
+| `AGENT3_MAX_ATTEMPTS` | 3 | Failed submissions allowed, counted by code. The limit of 3 attempts per solve or compile problem is an instruction in `SKILL.md`, not counted by code |
 | `AGENT3_MAX_CONTROL_ITER` | 100 | `max_control_iter` on every solve (OpenDSS default 10). **Placeholder;** precedent: the IEEE 9500 master |
 | `AGENT3_SERVICE_MAX_KV_LL`, `AGENT3_PRIMARY_MAX_KV_LL` | 1.0, 100 | Voltage-level boundaries, line-to-line kV (section 6.3) |
 | `AGENT3_VIEW_THRESHOLD_CHARS`, `AGENT3_VIEW_WORST_N`, `AGENT3_READ_DEFAULT_ROWS`, `AGENT3_READ_MAX_ROWS` | 8000, 10, 20, 100 | What the LLM sees of each tool result (section 5.4). Conventions |
@@ -92,12 +92,12 @@ A preflight stop never hands off to the LLM.
 
 | Chosen bus (line-to-line kV) | DC fast | Business Level 2 |
 |---|---|---|
-| Above 33 kV | stop `bus_level_not_supported` | same |
-| Feeder bus (> 1, ≤ 33 kV), not 3 wires | `phase_mismatch` | `phase_mismatch` |
+| Above 27 kV | stop `bus_level_not_supported` | same |
+| Feeder bus (> 1, ≤ 27 kV), not 3 wires | `phase_mismatch` | `phase_mismatch` |
 | Feeder bus, 3 wires | new pad-mount transformer to a new 480 V building bus | one suitable existing 208Y/120 transformer: use its building bus · several: stop `multiple_service_transformers` (lists them; the user picks) · none: new pad-mount to a new 208 V building bus |
 | Low voltage (≤ 1 kV) | stop `bus_level_not_supported` | ≤ 240 V, 3 wires: connect directly · 240–600 V, 3 wires: new dry-type step-down to a new 208 V bus · > 600 V: stop `bus_level_not_supported` · not 3 wires: `phase_mismatch` |
 
-- **Transformer size:** the smallest standard size ≥ the full load (ports × kW per port, simultaneity not applied, kVA = kW at pf 1.0). Pad-mount: Con Edison EO-6229 §4.8.6.1 (208 V: 150–1,000 kVA; 480 V: 500–2,500 kVA). Dry-type: US DOE 10 CFR 431.196 (15–1,000 kVA). Above the largest → stop `station_too_large`.
+- **Transformer size:** the smallest standard size ≥ the full load (ports × kW per port, simultaneity not applied, kVA = kW at pf 1.0). Pad-mount: Con Edison EO-6229 §4.8.6.1 (208 V: 150–1,000 kVA; 480 V: 500–2,500 kVA). Dry-type: US DOE 10 CFR 431.196 (15–1,000 kVA). Above the largest → stop `station_too_large`. The largest listed size is this tool's modelling limit, not a utility maximum.
 - **Transformer impedance:** 5.75% as `XHL` (EO-5015 Appendix D; DOE 431.192 Table 2). Resistance and winding connection at the OpenDSS defaults.
 - **Loads:** DC fast is one three-phase load at 0.48 kV. Business Level 2 is one single-phase load per wire pair at 0.208 kV, with ports rotating A-B, B-C, C-A. All `model=1`, pf 1.0, `status=fixed`, so a load multiplier doesn't scale them.
 - **Names:** `ev_tx_<bus>`, `ev_tx208_<bus>`, `ev_bldg_<bus>`, `ev_bldg208_<bus>`, loads `ev_charger_<bus>` (`_ab`, `_bc`, `_ca`). A taken name gets `_2`, `_3` and the caveat `charger_name_changed`.
@@ -139,7 +139,7 @@ All nine steps are mandatory and in this order:
 
 - **`submit_result` takes pointers:** feeder IDs; per snapshot, the solve, summary, voltage violations, loading, voltages, transformers and capacitor IDs, plus 4 headline numbers (feeder kW, losses kW, min V, max V); station IDs; recovery actions; the LLM's own caveats (`value_unavailable`, `other` only); notes on code caveats.
 - **Checked on submission** (errors go back to the LLM and count against its 3 attempts): each pointer exists, comes from the right tool, succeeded and was taken in the right state and solve; the headline numbers match exactly; every capacitor and station load has one pointer; violation and loading calls used the study's limits; station loads and transformers read back as planned.
-- **The run ends** on a valid submission; after 3 failed attempts (`unexpected_error`); after one reminder if the LLM stops without submitting (`unexpected_error`); or at the 70-call budget (`step_limit_reached`, with partial results).
+- **The run ends** on a valid submission; after 3 failed attempts (`unexpected_error`); after one reminder if the LLM stops without submitting (`unexpected_error`); or at the 70-call budget (`step_limit_reached`: no snapshots; only the connection plan is returned, and the tool results stay in the run folder).
 
 ## 6. Output: `GridResult`
 
@@ -151,7 +151,7 @@ All nine steps are mandatory and in this order:
 | `failed_stage` | one of `compile` / `bus_check` / `baseline` / `charger_add` / `charger_run` / `submission` / `agent_loop` | when not `ok` | Where it failed | `bus_check` |
 | `reason` | text | when not `ok` | One line | `bus '999' not found among 132 buses` |
 | `run_facts` | `RunFacts` | yes | Facts about the run (6.1) | — |
-| `baseline` | `Snapshot` | when `ok`; also on a failure, whenever the baseline solved | The feeder without the station (6.2) | — |
+| `baseline` | `Snapshot` | when `ok`; also on a failure, whenever the baseline solved, unless the run ended without a valid submission (5.5) | The feeder without the station (6.2) | — |
 | `with_charger` | `Snapshot` | when `ok` | The feeder with the station | — |
 | `largest_voltage_drop` | `{node, baseline_pu, with_charger_pu}`, or empty | when `ok` (or a `value_unavailable` caveat) | The node whose LN voltage fell most, computed by code | `83.1` |
 | `comparison` | `Comparison` | when `ok`; never otherwise | Computed by code from the two snapshots (6.3) | — |
@@ -246,11 +246,11 @@ Each caveat has a `code`, a one-line `detail` with the numbers, a `source` (`cod
 | `phase_mismatch` | preflight | `bus_check` | The bus doesn't have the 3 phases or wires the station needs | stop, back to the user |
 | `multiple_service_transformers` | preflight | `bus_check` | Several suitable building transformers; the reason lists them | stop |
 | `bus_level_not_supported` | preflight | `bus_check` | The bus's voltage doesn't suit the station (5.2) | stop |
-| `station_too_large` | preflight | `bus_check` | Above the largest standard transformer | stop |
+| `station_too_large` | preflight | `bus_check` | Above the largest listed transformer size: outside what this tool models | stop |
 | `charger_add_failed` | LLM | `charger_add` | The station model wouldn't compile, or a load wouldn't read back right, after 3 attempts | reroute to Agent 3 once |
 | `base_not_converged` | LLM | `baseline` | The feeder doesn't solve even without the station | stop |
 | `charger_not_converged` | LLM | `charger_run` | It doesn't solve with the station; baseline included. Cause unknown | stop, no verdict |
-| `step_limit_reached` | runner | `agent_loop` | The 70-call budget ran out; partial results | reroute to Agent 3 once |
+| `step_limit_reached` | runner | `agent_loop` | The 70-call budget ran out; no snapshots, only the connection plan | reroute to Agent 3 once |
 | `unexpected_error` | runner or LLM | any | The LLM call failed (`llm_call_failed`), no submission after a reminder, 3 invalid submissions, an extraction or integrity check failed, the server or tools missing, or anything the procedure doesn't cover | wait and retry once **only if `llm_call_failed`**; otherwise stop (`grid_study_failed`) |
 
 ## 8. Guarantees (checked by code; downstream agents don't re-check)

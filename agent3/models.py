@@ -285,7 +285,7 @@ class ConnectionPlan(_Strict):
 
     chosen_bus: str = Field(description="The bus from the form.")
     chosen_bus_kv_ll: float = Field(description="Its kV line-to-line (kv_base x sqrt(3)).")
-    chosen_bus_level: BusLevel = Field(description="low_voltage: <= 1 kV line-to-line; feeder: > 1 and <= 33 kV.")
+    chosen_bus_level: BusLevel = Field(description="low_voltage: <= 1 kV line-to-line; feeder: > 1 and <= 27 kV.")
     action: ConnectionAction
     building_bus: str = Field(description="The low-voltage bus the station's loads connect to.")
     building_bus_kv_ll: float
